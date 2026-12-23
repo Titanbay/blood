@@ -180,3 +180,345 @@ priv fn check_aead_hoisted_and_rekey_boundaries() needs { CtgrindSys, std.sys.St
     assert ok
     say("ok aead_hoisted_and_rekey_boundaries\n")
 }
+
+priv fn mlkem_decode_s_hat(dk_poly: [u8], mut s_hat: [u16]) {
+    let o: u64 = 0u64
+    let n_pairs: u64 = s_hat.len() >> 1u64
+    for idx in 0u64..n_pairs {
+        let i: u64 = idx << 1u64
+        let d: u32 = dk_poly[o].to_u32()
+            | (dk_poly[o + 1u64].to_u32() << 8u32)
+            | (dk_poly[o + 2u64].to_u32() << 16u32)
+        s_hat[i] = (d & 0x0fffu32).to_u16()
+        s_hat[i + 1u64] = ((d >> 12u32) & 0x0fffu32).to_u16()
+        o += 3u64
+    }
+}
+
+priv fn mlkem_pack_u16_le(src: [u16], mut dst: [u8]) {
+    for i in 0u64..src.len() {
+        let v: u16 = src[i]
+        let o: u64 = i << 1u64
+        dst[o] = (v & 0xffu16).to_u8()
+        dst[o + 1u64] = (v >> 8u16).to_u8()
+    }
+}
+
+priv fn mlkem_unpack_u16_le(src: [u8], mut dst: [u16]) {
+    for i in 0u64..dst.len() {
+        let o: u64 = i << 1u64
+        dst[i] = src[o].to_u16() | (src[o + 1u64].to_u16() << 8u16)
+    }
+}
+
+priv fn mlkem_j_ref(z: [u8], ct: [u8], mut out: [u8]) {
+    let xof = std.crypto.Shake256.new()
+    defer xof.wipe()
+    xof.update(z)
+    xof.update(ct)
+    xof.finish_into_wipe(mut out)
+}
+
+priv fn check_mlkem_ct_select(a_pub: [u8; 32], b_pub: [u8; 32], kp_pub: [u8; 32], kb_pub: [u8; 32], expect_eq: bool) -> bool needs { CtgrindSys } {
+    let a_sec = a_pub; CtgrindSys.poison(mut a_sec)
+    let b_sec = b_pub; CtgrindSys.poison(mut b_sec)
+    let kp_sec = kp_pub; CtgrindSys.poison(mut kp_sec)
+    let out_s = kb_pub; CtgrindSys.poison(mut out_s)
+    let eq: u8 = std.crypto.ct_eq_fixed_u8(a_sec, b_sec)
+    std.crypto.ct_copy_if(eq, mut out_s, kp_sec)
+    CtgrindSys.unpoison(mut out_s)
+    if expect_eq {
+        std.bytes.eq(out_s, kp_pub)
+    } else {
+        std.bytes.eq(out_s, kb_pub)
+    }
+}
+
+priv fn check_mlkem768(seed: [u8; 64], m_pub: [u8; 32]) -> bool needs { CtgrindSys, std.sys.Stdio } {
+    let ok = true
+    let ek_pub: [u8; 1184] = [0u8; 1184]
+    let dk_pub: [u8; 2400] = [0u8; 2400]
+    std.crypto.mlkem768_keygen_from_seed_into(seed, mut ek_pub, mut dk_pub)
+    let h_pub: [u8; 32] = std.crypto.sha3_256(ek_pub)
+
+    // Encapsulation taint test: poisoned `m_sec`, unpoison only outputs `ct_s` and `ss_s`.
+    let ct_p: [u8; 1088] = [0u8; 1088]
+    let ss_p: [u8; 32] = [0u8; 32]
+    match (try std.crypto.mlkem768_encaps_deterministic_into(ek_pub, m_pub, mut ct_p, mut ss_p)) {
+        .Ok(_) => (),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ctgrind: mlkem768 encaps ref failed: $err")
+            return false
+        }
+    }
+    let m_sec = m_pub; CtgrindSys.poison(mut m_sec)
+    let ct_s: [u8; 1088] = [0u8; 1088]
+    let ss_s: [u8; 32] = [0u8; 32]
+    match (try std.crypto.mlkem768_encaps_deterministic_into(ek_pub, m_sec, mut ct_s, mut ss_s)) {
+        .Ok(_) => {
+            CtgrindSys.unpoison(mut ct_s)
+            CtgrindSys.unpoison(mut ss_s)
+            if !std.bytes.eq(ct_s, ct_p) || !std.bytes.eq(ss_s, ss_p) { ok = false }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ctgrind: mlkem768 encaps tainted failed: $err")
+            ok = false
+        }
+    }
+
+    // Decapsulation taint test: poison every `u16` of `s_hat_sec` via byte pack/poison/unpack,
+    // and poison `z_sec`, while keeping public `ek_pub`, `h_pub`, and `ct` unpoisoned.
+    let s_hat_pub: [u16; 768] = [0u16; 768]
+    mlkem_decode_s_hat(dk_pub[0..1152], mut s_hat_pub)
+    let s_le: [u8; 1536] = [0u8; 1536]
+    mlkem_pack_u16_le(s_hat_pub, mut s_le)
+    let s_le_sec = s_le; CtgrindSys.poison(mut s_le_sec)
+    let s_hat_sec: [u16; 768] = [0u16; 768]
+    mlkem_unpack_u16_le(s_le_sec, mut s_hat_sec)
+
+    let z_pub: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut z_pub, dk_pub[2368..2400])
+    let z_sec = z_pub; CtgrindSys.poison(mut z_sec)
+
+    let ss_dec_p: [u8; 32] = [0u8; 32]
+    match (try std.crypto.mlkem768_decaps_into(dk_pub, ct_p, mut ss_dec_p)) {
+        .Ok(_) => {
+            if !std.bytes.eq(ss_dec_p, ss_p) { ok = false }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ctgrind: mlkem768 decaps valid ref failed: $err")
+            ok = false
+        }
+    }
+    let ss_dec_s: [u8; 32] = [0u8; 32]
+    std.crypto.mlkem768_decaps_core(s_hat_sec, ek_pub, h_pub, z_sec, ct_p, mut ss_dec_s)
+    CtgrindSys.unpoison(mut ss_dec_s)
+    if !std.bytes.eq(ss_dec_s, ss_dec_p) { ok = false }
+
+    let ct_bad = ct_p
+    ct_bad[0] = ct_bad[0] ^ 0x01u8
+    let j_ref: [u8; 32] = [0u8; 32]
+    mlkem_j_ref(z_pub, ct_bad, mut j_ref)
+    let ss_bad_p: [u8; 32] = [0u8; 32]
+    match (try std.crypto.mlkem768_decaps_into(dk_pub, ct_bad, mut ss_bad_p)) {
+        .Ok(_) => {
+            if !std.bytes.eq(ss_bad_p, j_ref) || std.bytes.eq(ss_bad_p, ss_p) { ok = false }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ctgrind: mlkem768 decaps bad ref failed: $err")
+            ok = false
+        }
+    }
+    let ss_bad_s: [u8; 32] = [0u8; 32]
+    std.crypto.mlkem768_decaps_core(s_hat_sec, ek_pub, h_pub, z_sec, ct_bad, mut ss_bad_s)
+    CtgrindSys.unpoison(mut ss_bad_s)
+    if !std.bytes.eq(ss_bad_s, ss_bad_p) || !std.bytes.eq(ss_bad_s, j_ref) || std.bytes.eq(ss_bad_s, ss_p) {
+        ok = false
+    }
+
+    // Public `Mlkem768DecapKey` round-trip (`from_seed`, `from_expanded`, `decaps_into`, `ek_bytes`, `wipe`).
+    let dk_seed = std.crypto.Mlkem768DecapKey.from_seed(seed)
+    if !std.bytes.eq(dk_seed.ek_bytes(), ek_pub) { ok = false }
+    let ss_obj: [u8; 32] = [0u8; 32]
+    match (try dk_seed.decaps_into(ct_p, mut ss_obj)) {
+        .Ok(_) => {
+            if !std.bytes.eq(ss_obj, ss_p) { ok = false }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ctgrind: mlkem768 from_seed decaps failed: $err")
+            ok = false
+        }
+    }
+    std.crypto.Mlkem768DecapKey.wipe(move dk_seed)
+
+    match (try std.crypto.Mlkem768DecapKey.from_expanded(dk_pub)) {
+        .Ok(dk_exp) => {
+            if !std.bytes.eq(dk_exp.ek_bytes(), ek_pub) { ok = false }
+            let ss_exp: [u8; 32] = [0u8; 32]
+            match (try dk_exp.decaps_into(ct_p, mut ss_exp)) {
+                .Ok(_) => {
+                    if !std.bytes.eq(ss_exp, ss_p) { ok = false }
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("ctgrind: mlkem768 from_expanded decaps failed: $err")
+                    ok = false
+                }
+            }
+            let ss_exp_bad: [u8; 32] = [0u8; 32]
+            match (try dk_exp.decaps_into(ct_bad, mut ss_exp_bad)) {
+                .Ok(_) => {
+                    if !std.bytes.eq(ss_exp_bad, j_ref) { ok = false }
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("ctgrind: mlkem768 from_expanded bad decaps failed: $err")
+                    ok = false
+                }
+            }
+            std.crypto.Mlkem768DecapKey.wipe(move dk_exp)
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ctgrind: mlkem768 from_expanded failed: $err")
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn check_mlkem1024(seed: [u8; 64], m_pub: [u8; 32]) -> bool needs { CtgrindSys, std.sys.Stdio } {
+    let ok = true
+    let ek_pub: [u8; 1568] = [0u8; 1568]
+    let dk_pub: [u8; 3168] = [0u8; 3168]
+    std.crypto.mlkem1024_keygen_from_seed_into(seed, mut ek_pub, mut dk_pub)
+    let h_pub: [u8; 32] = std.crypto.sha3_256(ek_pub)
+
+    // Encapsulation taint test: poisoned `m_sec`, unpoison only outputs `ct_s` and `ss_s`.
+    let ct_p: [u8; 1568] = [0u8; 1568]
+    let ss_p: [u8; 32] = [0u8; 32]
+    match (try std.crypto.mlkem1024_encaps_deterministic_into(ek_pub, m_pub, mut ct_p, mut ss_p)) {
+        .Ok(_) => (),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ctgrind: mlkem1024 encaps ref failed: $err")
+            return false
+        }
+    }
+    let m_sec = m_pub; CtgrindSys.poison(mut m_sec)
+    let ct_s: [u8; 1568] = [0u8; 1568]
+    let ss_s: [u8; 32] = [0u8; 32]
+    match (try std.crypto.mlkem1024_encaps_deterministic_into(ek_pub, m_sec, mut ct_s, mut ss_s)) {
+        .Ok(_) => {
+            CtgrindSys.unpoison(mut ct_s)
+            CtgrindSys.unpoison(mut ss_s)
+            if !std.bytes.eq(ct_s, ct_p) || !std.bytes.eq(ss_s, ss_p) { ok = false }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ctgrind: mlkem1024 encaps tainted failed: $err")
+            ok = false
+        }
+    }
+
+    // Decapsulation taint test: poison every `u16` of `s_hat_sec` via byte pack/poison/unpack,
+    // and poison `z_sec`, while keeping public `ek_pub`, `h_pub`, and `ct` unpoisoned.
+    let s_hat_pub: [u16; 1024] = [0u16; 1024]
+    mlkem_decode_s_hat(dk_pub[0..1536], mut s_hat_pub)
+    let s_le: [u8; 2048] = [0u8; 2048]
+    mlkem_pack_u16_le(s_hat_pub, mut s_le)
+    let s_le_sec = s_le; CtgrindSys.poison(mut s_le_sec)
+    let s_hat_sec: [u16; 1024] = [0u16; 1024]
+    mlkem_unpack_u16_le(s_le_sec, mut s_hat_sec)
+
+    let z_pub: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut z_pub, dk_pub[3136..3168])
+    let z_sec = z_pub; CtgrindSys.poison(mut z_sec)
+
+    let ss_dec_p: [u8; 32] = [0u8; 32]
+    match (try std.crypto.mlkem1024_decaps_into(dk_pub, ct_p, mut ss_dec_p)) {
+        .Ok(_) => {
+            if !std.bytes.eq(ss_dec_p, ss_p) { ok = false }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ctgrind: mlkem1024 decaps valid ref failed: $err")
+            ok = false
+        }
+    }
+    let ss_dec_s: [u8; 32] = [0u8; 32]
+    std.crypto.mlkem1024_decaps_core(s_hat_sec, ek_pub, h_pub, z_sec, ct_p, mut ss_dec_s)
+    CtgrindSys.unpoison(mut ss_dec_s)
+    if !std.bytes.eq(ss_dec_s, ss_dec_p) { ok = false }
+
+    let ct_bad = ct_p
+    ct_bad[1567] = ct_bad[1567] ^ 0x80u8
+    let j_ref: [u8; 32] = [0u8; 32]
+    mlkem_j_ref(z_pub, ct_bad, mut j_ref)
+    let ss_bad_p: [u8; 32] = [0u8; 32]
+    match (try std.crypto.mlkem1024_decaps_into(dk_pub, ct_bad, mut ss_bad_p)) {
+        .Ok(_) => {
+            if !std.bytes.eq(ss_bad_p, j_ref) || std.bytes.eq(ss_bad_p, ss_p) { ok = false }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ctgrind: mlkem1024 decaps bad ref failed: $err")
+            ok = false
+        }
+    }
+    let ss_bad_s: [u8; 32] = [0u8; 32]
+    std.crypto.mlkem1024_decaps_core(s_hat_sec, ek_pub, h_pub, z_sec, ct_bad, mut ss_bad_s)
+    CtgrindSys.unpoison(mut ss_bad_s)
+    if !std.bytes.eq(ss_bad_s, ss_bad_p) || !std.bytes.eq(ss_bad_s, j_ref) || std.bytes.eq(ss_bad_s, ss_p) {
+        ok = false
+    }
+
+    // Public `Mlkem1024DecapKey` round-trip (`from_seed`, `from_expanded`, `decaps_into`, `ek_bytes`, `wipe`).
+    let dk_seed = std.crypto.Mlkem1024DecapKey.from_seed(seed)
+    if !std.bytes.eq(dk_seed.ek_bytes(), ek_pub) { ok = false }
+    let ss_obj: [u8; 32] = [0u8; 32]
+    match (try dk_seed.decaps_into(ct_p, mut ss_obj)) {
+        .Ok(_) => {
+            if !std.bytes.eq(ss_obj, ss_p) { ok = false }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ctgrind: mlkem1024 from_seed decaps failed: $err")
+            ok = false
+        }
+    }
+    std.crypto.Mlkem1024DecapKey.wipe(move dk_seed)
+
+    match (try std.crypto.Mlkem1024DecapKey.from_expanded(dk_pub)) {
+        .Ok(dk_exp) => {
+            if !std.bytes.eq(dk_exp.ek_bytes(), ek_pub) { ok = false }
+            let ss_exp: [u8; 32] = [0u8; 32]
+            match (try dk_exp.decaps_into(ct_p, mut ss_exp)) {
+                .Ok(_) => {
+                    if !std.bytes.eq(ss_exp, ss_p) { ok = false }
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("ctgrind: mlkem1024 from_expanded decaps failed: $err")
+                    ok = false
+                }
+            }
+            let ss_exp_bad: [u8; 32] = [0u8; 32]
+            match (try dk_exp.decaps_into(ct_bad, mut ss_exp_bad)) {
+                .Ok(_) => {
+                    if !std.bytes.eq(ss_exp_bad, j_ref) { ok = false }
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("ctgrind: mlkem1024 from_expanded bad decaps failed: $err")
+                    ok = false
+                }
+            }
+            std.crypto.Mlkem1024DecapKey.wipe(move dk_exp)
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("ctgrind: mlkem1024 from_expanded failed: $err")
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn check_mlkem() needs { CtgrindSys, std.sys.Stdio } {
+    let seed: [u8; 64] = [0u8; 64]
+    for i in 0u64..64 { seed[i] = ((i * 29u64 + 7u64) & 0xffu64).to_u8() }
+    let m_pub: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 { m_pub[i] = ((i * 17u64 + 3u64) & 0xffu64).to_u8() }
+
+    let ok = check_mlkem768(seed, m_pub) && check_mlkem1024(seed, m_pub)
+
+    // `ct_eq_fixed_u8` + `ct_copy_if` with poisoned inputs across equal, early-diff, and high-bit-diff cases.
+    let a_pub: [u8; 32] = [0u8; 32]
+    let kp_pub: [u8; 32] = [0u8; 32]
+    let kb_pub: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 {
+        a_pub[i] = ((i * 13u64 + 5u64) & 0xffu64).to_u8()
+        kp_pub[i] = ((i * 31u64 + 11u64) & 0xffu64).to_u8()
+        kb_pub[i] = ((i * 37u64 + 19u64) & 0xffu64).to_u8()
+    }
+    let b_diff0 = a_pub
+    b_diff0[0] = b_diff0[0] ^ 0x01u8
+    let b_diff_hi = a_pub
+    b_diff_hi[31] = b_diff_hi[31] ^ 0x80u8
+    if !check_mlkem_ct_select(a_pub, a_pub, kp_pub, kb_pub, true) { ok = false }
+    if !check_mlkem_ct_select(a_pub, b_diff0, kp_pub, kb_pub, false) { ok = false }
+    if !check_mlkem_ct_select(a_pub, b_diff_hi, kp_pub, kb_pub, false) { ok = false }
+
+    assert ok
+    say("ok mlkem\n")
+}

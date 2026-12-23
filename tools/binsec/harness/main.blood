@@ -1077,6 +1077,12 @@ pub fn ct_tls_derive_secret_sha384(secret: [u8], transcript: [u8], mut out: [u8]
     1u64
 }
 
+/// Helper checking a `ct_*` wrapper returned `1u64` and produced non-zero bytes (keeps `main()`
+/// comfortably under the seed compiler's per-definition size limit).
+priv fn ok_nz(rc: u64, out: [u8], z: [u8]) -> bool {
+    rc == 1u64 && !std.crypto.ct_eq_fixed(out, z)
+}
+
 /// Anchors every `@export` entry point for `blood build --export-rt` and verifies functional
 /// behavior on independent zero-initialized buffers so a wrapper cannot silently become a no-op.
 pub fn main() -> () {
@@ -2097,43 +2103,43 @@ pub fn main() -> () {
         assert ct_tls_hkdf_extract_sha256(k[0..32], m[0..32], mut o[0..32]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..32], z[0..32]); o = [0u8; 96]
         assert ct_tls_hkdf_extract_sha384(k[0..48], m[0..48], mut o[0..48]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..48], z[0..48]); o = [0u8; 96]
         assert ct_tls_hkdf_extract_sha512(k, m, mut o[0..64]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..64], z[0..64]); o = [0u8; 96]
-        assert ct_tls_hkdf_expand_sha256_64(k[0..32], m[0..16], mut o[0..64]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..64], z[0..64]); o = [0u8; 96]
-        assert ct_tls_hkdf_expand_sha384_96(k[0..48], m[0..16], mut o) == 1u64 && !std.crypto.ct_eq_fixed(o, z)
+        assert ok_nz(ct_tls_hkdf_expand_sha256_64(k[0..32], m[0..16], mut o[0..64]), o[0..64], z[0..64]); o = [0u8; 96]
+        assert ok_nz(ct_tls_hkdf_expand_sha384_96(k[0..48], m[0..16], mut o), o, z)
     }
     {
         let k: [u8; 64] = [0x4bu8; 64]; let m: [u8; 16] = [0x19u8; 16]; let o: [u8; 128] = [0u8; 128]; let z: [u8; 128] = [0u8; 128]
-        assert ct_tls_hkdf_expand_sha512_128(k, m, mut o) == 1u64 && !std.crypto.ct_eq_fixed(o, z); o = [0u8; 128]
-        assert ct_tls_hkdf_expand_sha256_empty_info(k[0..32], mut o[0..32]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..32], z[0..32]); o = [0u8; 128]
-        assert ct_tls_hkdf_expand_sha384_empty_info(k[0..48], mut o[0..48]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..48], z[0..48]); o = [0u8; 128]
-        assert ct_tls_hkdf_expand_sha512_empty_info(k, mut o[0..64]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..64], z[0..64]); o = [0u8; 128]
-        assert ct_tls_hkdf_extract_sha256_empty_salt(k[0..32], mut o[0..32]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..32], z[0..32]); o = [0u8; 128]
-        assert ct_tls_hkdf_extract_sha384_empty_salt(k[0..48], mut o[0..48]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..48], z[0..48]); o = [0u8; 128]
-        assert ct_tls_hkdf_extract_sha512_empty_salt(k, mut o[0..64]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..64], z[0..64]); o = [0u8; 128]
-        assert ct_tls_hmac_sha256_empty_msg(k[0..32], mut o[0..32]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..32], z[0..32]); o = [0u8; 128]
-        assert ct_tls_hmac_sha384_empty_msg(k[0..48], mut o[0..48]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..48], z[0..48]); o = [0u8; 128]
-        assert ct_tls_hmac_sha512_empty_msg(k, mut o[0..64]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..64], z[0..64])
+        assert ok_nz(ct_tls_hkdf_expand_sha512_128(k, m, mut o), o, z); o = [0u8; 128]
+        assert ok_nz(ct_tls_hkdf_expand_sha256_empty_info(k[0..32], mut o[0..32]), o[0..32], z[0..32]); o = [0u8; 128]
+        assert ok_nz(ct_tls_hkdf_expand_sha384_empty_info(k[0..48], mut o[0..48]), o[0..48], z[0..48]); o = [0u8; 128]
+        assert ok_nz(ct_tls_hkdf_expand_sha512_empty_info(k, mut o[0..64]), o[0..64], z[0..64]); o = [0u8; 128]
+        assert ok_nz(ct_tls_hkdf_extract_sha256_empty_salt(k[0..32], mut o[0..32]), o[0..32], z[0..32]); o = [0u8; 128]
+        assert ok_nz(ct_tls_hkdf_extract_sha384_empty_salt(k[0..48], mut o[0..48]), o[0..48], z[0..48]); o = [0u8; 128]
+        assert ok_nz(ct_tls_hkdf_extract_sha512_empty_salt(k, mut o[0..64]), o[0..64], z[0..64]); o = [0u8; 128]
+        assert ok_nz(ct_tls_hmac_sha256_empty_msg(k[0..32], mut o[0..32]), o[0..32], z[0..32]); o = [0u8; 128]
+        assert ok_nz(ct_tls_hmac_sha384_empty_msg(k[0..48], mut o[0..48]), o[0..48], z[0..48]); o = [0u8; 128]
+        assert ok_nz(ct_tls_hmac_sha512_empty_msg(k, mut o[0..64]), o[0..64], z[0..64])
     }
     {
         let k: [u8; 136] = [0x7au8; 136]; let m: [u8; 16] = [0x31u8; 16]; let o: [u8; 64] = [0u8; 64]; let z: [u8; 64] = [0u8; 64]
-        assert ct_tls_hmac_sha256_long_key(k[0..65], m, mut o[0..32]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..32], z[0..32]); o = [0u8; 64]
-        assert ct_tls_hmac_sha384_long_key(k[0..129], m, mut o[0..48]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..48], z[0..48]); o = [0u8; 64]
-        assert ct_tls_hmac_sha512_long_key(k[0..129], m, mut o) == 1u64 && !std.crypto.ct_eq_fixed(o, z); o = [0u8; 64]
-        assert ct_tls_hmac_sha256_stream_long_key(k[0..65], m, mut o[0..32]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..32], z[0..32]); o = [0u8; 64]
-        assert ct_tls_hash_sha256_pad56(k[0..56], mut o[0..32]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..32], z[0..32]); o = [0u8; 64]
-        assert ct_tls_hash_sha384_pad112(k[0..112], mut o[0..48]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..48], z[0..48]); o = [0u8; 64]
-        assert ct_tls_hash_sha512_pad112(k[0..112], mut o) == 1u64 && !std.crypto.ct_eq_fixed(o, z); o = [0u8; 64]
-        assert ct_tls_sha256_split_block(k[0..68], mut o[0..32]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..32], z[0..32]); o = [0u8; 64]
-        assert ct_tls_sha384_split_block(k, mut o[0..48]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..48], z[0..48]); o = [0u8; 64]
-        assert ct_tls_sha512_split_block(k, mut o) == 1u64 && !std.crypto.ct_eq_fixed(o, z)
+        assert ok_nz(ct_tls_hmac_sha256_long_key(k[0..65], m, mut o[0..32]), o[0..32], z[0..32]); o = [0u8; 64]
+        assert ok_nz(ct_tls_hmac_sha384_long_key(k[0..129], m, mut o[0..48]), o[0..48], z[0..48]); o = [0u8; 64]
+        assert ok_nz(ct_tls_hmac_sha512_long_key(k[0..129], m, mut o), o, z); o = [0u8; 64]
+        assert ok_nz(ct_tls_hmac_sha256_stream_long_key(k[0..65], m, mut o[0..32]), o[0..32], z[0..32]); o = [0u8; 64]
+        assert ok_nz(ct_tls_hash_sha256_pad56(k[0..56], mut o[0..32]), o[0..32], z[0..32]); o = [0u8; 64]
+        assert ok_nz(ct_tls_hash_sha384_pad112(k[0..112], mut o[0..48]), o[0..48], z[0..48]); o = [0u8; 64]
+        assert ok_nz(ct_tls_hash_sha512_pad112(k[0..112], mut o), o, z); o = [0u8; 64]
+        assert ok_nz(ct_tls_sha256_split_block(k[0..68], mut o[0..32]), o[0..32], z[0..32]); o = [0u8; 64]
+        assert ok_nz(ct_tls_sha384_split_block(k, mut o[0..48]), o[0..48], z[0..48]); o = [0u8; 64]
+        assert ok_nz(ct_tls_sha512_split_block(k, mut o), o, z)
     }
     {
         let k: [u8; 64] = [0x2du8; 64]; let c: [u8; 107] = [0x63u8; 107]; let o: [u8; 64] = [0u8; 64]; let z: [u8; 64] = [0u8; 64]
-        assert ct_tls_hkdf_expand_label_sha256_info128(k[0..32], c[0..106], mut o[0..32]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..32], z[0..32]); o = [0u8; 64]
-        assert ct_tls_hkdf_expand_label_sha384_info128(k[0..48], c[0..106], mut o[0..48]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..48], z[0..48]); o = [0u8; 64]
-        assert ct_tls_hkdf_expand_label_sha512_info128(k, c[0..106], mut o) == 1u64 && !std.crypto.ct_eq_fixed(o, z); o = [0u8; 64]
-        assert ct_tls_hkdf_expand_label_sha256_info129(k[0..32], c, mut o[0..32]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..32], z[0..32]); o = [0u8; 64]
-        assert ct_tls_hkdf_expand_label_sha384_info129(k[0..48], c, mut o[0..48]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..48], z[0..48]); o = [0u8; 64]
-        assert ct_tls_hkdf_expand_label_sha512_info129(k, c, mut o) == 1u64 && !std.crypto.ct_eq_fixed(o, z); o = [0u8; 64]
+        assert ok_nz(ct_tls_hkdf_expand_label_sha256_info128(k[0..32], c[0..106], mut o[0..32]), o[0..32], z[0..32]); o = [0u8; 64]
+        assert ok_nz(ct_tls_hkdf_expand_label_sha384_info128(k[0..48], c[0..106], mut o[0..48]), o[0..48], z[0..48]); o = [0u8; 64]
+        assert ok_nz(ct_tls_hkdf_expand_label_sha512_info128(k, c[0..106], mut o), o, z); o = [0u8; 64]
+        assert ok_nz(ct_tls_hkdf_expand_label_sha256_info129(k[0..32], c, mut o[0..32]), o[0..32], z[0..32]); o = [0u8; 64]
+        assert ok_nz(ct_tls_hkdf_expand_label_sha384_info129(k[0..48], c, mut o[0..48]), o[0..48], z[0..48]); o = [0u8; 64]
+        assert ok_nz(ct_tls_hkdf_expand_label_sha512_info129(k, c, mut o), o, z); o = [0u8; 64]
         assert ct_tls_hkdf_expand_sha256_1(k[0..32], c[0..16], mut o[0..1]) == 1u64 && o[0] != 0u8; o[0] = 0u8
         assert ct_tls_hkdf_expand_sha384_1(k[0..48], c[0..16], mut o[0..1]) == 1u64 && o[0] != 0u8; o[0] = 0u8
         assert ct_tls_hkdf_expand_sha512_1(k, c[0..16], mut o[0..1]) == 1u64 && o[0] != 0u8
@@ -2141,13 +2147,46 @@ pub fn main() -> () {
     }
     {
         let k: [u8; 129] = [0x85u8; 129]; let m: [u8; 64] = [0x4eu8; 64]; let o: [u8; 64] = [0u8; 64]; let z: [u8; 64] = [0u8; 64]
-        assert ct_tls_hmac_sha384_stream_long_key(k, m[0..16], mut o[0..48]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..48], z[0..48]); o = [0u8; 64]
-        assert ct_tls_hmac_sha512_stream_long_key(k, m[0..16], mut o) == 1u64 && !std.crypto.ct_eq_fixed(o, z); o = [0u8; 64]
-        assert ct_tls_hmac_sha256_block_key(k[0..64], m[0..16], mut o[0..32]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..32], z[0..32]); o = [0u8; 64]
-        assert ct_tls_hmac_sha384_block_key(k[0..128], m[0..16], mut o[0..48]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..48], z[0..48]); o = [0u8; 64]
-        assert ct_tls_hmac_sha512_block_key(k[0..128], m[0..16], mut o) == 1u64 && !std.crypto.ct_eq_fixed(o, z); o = [0u8; 64]
-        assert ct_tls_hkdf_extract_sha256_long_salt(k[0..65], m[0..32], mut o[0..32]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..32], z[0..32]); o = [0u8; 64]
-        assert ct_tls_hkdf_extract_sha384_long_salt(k, m[0..48], mut o[0..48]) == 1u64 && !std.crypto.ct_eq_fixed(o[0..48], z[0..48]); o = [0u8; 64]
-        assert ct_tls_hkdf_extract_sha512_long_salt(k, m, mut o) == 1u64 && !std.crypto.ct_eq_fixed(o, z)
+        assert ok_nz(ct_tls_hmac_sha384_stream_long_key(k, m[0..16], mut o[0..48]), o[0..48], z[0..48]); o = [0u8; 64]
+        assert ok_nz(ct_tls_hmac_sha512_stream_long_key(k, m[0..16], mut o), o, z); o = [0u8; 64]
+        assert ok_nz(ct_tls_hmac_sha256_block_key(k[0..64], m[0..16], mut o[0..32]), o[0..32], z[0..32]); o = [0u8; 64]
+        assert ok_nz(ct_tls_hmac_sha384_block_key(k[0..128], m[0..16], mut o[0..48]), o[0..48], z[0..48]); o = [0u8; 64]
+        assert ok_nz(ct_tls_hmac_sha512_block_key(k[0..128], m[0..16], mut o), o, z); o = [0u8; 64]
+        assert ok_nz(ct_tls_hkdf_extract_sha256_long_salt(k[0..65], m[0..32], mut o[0..32]), o[0..32], z[0..32]); o = [0u8; 64]
+        assert ok_nz(ct_tls_hkdf_extract_sha384_long_salt(k, m[0..48], mut o[0..48]), o[0..48], z[0..48]); o = [0u8; 64]
+        assert ok_nz(ct_tls_hkdf_extract_sha512_long_salt(k, m, mut o), o, z)
+    }
+    {
+        let e1: [u8; 32] = [0x5au8; 32]; let e2: [u8; 32] = [0x5au8; 32]
+        assert ct_eq_fixed_u8_32(e1, e2) == 1u64
+        e2[31] = 0x5bu8
+        assert ct_eq_fixed_u8_32(e1, e2) == 0u64
+        assert ct_mlkem_barrett_reduce(0u32) == 0u64 && ct_mlkem_barrett_reduce(3329u32) == 0u64
+        assert ct_mlkem_barrett_reduce(3330u32) == 1u64 && ct_mlkem_barrett_reduce(11_082_241u32) == 0u64
+        assert ct_mlkem_compress_d(0u16) == 0u64
+        assert ct_mlkem_compress_d(1665u16) == (1u64 | (8u64 << 4u64) | (16u64 << 8u64) | (512u64 << 16u64) | (1024u64 << 32u64))
+        assert ct_mlkem_decompress_d(0u16) == 0u64
+        assert ct_mlkem_decompress_d(1u16) == (1665u64 | (208u64 << 12u64) | (104u64 << 24u64) | (3u64 << 36u64) | (2u64 << 48u64))
+        let p0: [u8; 512] = [0u8; 512]; let p1: [u8; 512] = [0u8; 512]; let po: [u8; 512] = [0u8; 512]
+        assert ct_mlkem_cbd2(e1, mut p0) == 1u64
+        for i: u64 in 0..256 {
+            let v: u16 = ((i * 13 + 7) % 3329).to_u16()
+            std.bytes.store_u16_le_slice(mut p0, i << 1u64, v)
+            std.bytes.store_u16_le_slice(mut p1, i << 1u64, v)
+        }
+        assert ct_mlkem_ntt(mut p0) == 1u64
+        assert !std.crypto.ct_eq_fixed(p0, p1)
+        assert ct_mlkem_inv_ntt(mut p0) == 1u64
+        assert std.crypto.ct_eq_fixed(p0, p1)
+        assert ct_mlkem_basemul(p0, p1, mut po) == 1u64
+        let s2048: [u8; 2048] = [0u8; 2048]; let ct1568: [u8; 1568] = [0u8; 1568]; let mo: [u8; 32] = [0u8; 32]
+        assert ct_mlkem768_kpke_decrypt(s2048[0..1536], ct1568[0..1088], mut mo) == 1u64
+        assert ct_mlkem1024_kpke_decrypt(s2048, ct1568, mut mo) == 1u64
+        let fo_sec: [u8; 1152] = [0u8; 1152]; let fo_ct: [u8; 1088] = [0u8; 1088]
+        for i: u64 in 0..32 { fo_sec[i] = (0x80 + i).to_u8(); fo_sec[32 + i] = (0xc0 + i).to_u8() }
+        for i: u64 in 0..1088 { let b: u8 = ((i * 29 + 3) & 0xff).to_u8(); fo_ct[i] = b; fo_sec[64 + i] = b }
+        assert ct_mlkem_fo_select(fo_sec, fo_ct, mut mo) == 1u64 && std.crypto.ct_eq_fixed(mo, fo_sec[0..32])
+        fo_sec[1151] = fo_sec[1151] ^ 1u8
+        assert ct_mlkem_fo_select(fo_sec, fo_ct, mut mo) == 1u64 && std.crypto.ct_eq_fixed(mo, fo_sec[32..64])
     }
 }

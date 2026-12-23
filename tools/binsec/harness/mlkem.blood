@@ -1,0 +1,158 @@
+/// BINSEC/Rel constant-time targets for decomposed `std.crypto` ML-KEM (FIPS 203) kernels and
+/// Fujisaki-Okamoto implicit-rejection selection.
+///
+/// Targets the branchless arithmetic, NTT, CBD2, K-PKE.Decrypt, and FO selection kernels directly
+/// rather than symbolic `SampleNTT(rho)` rejection sampling. All 16-bit polynomial coefficients are
+/// reduced branchlessly into `[0, 3329)` with `mlkem_barrett_reduce` before entering the kernels so
+/// arbitrary symbolic bytes satisfy kernel preconditions without introducing branches on secrets.
+namespace binsec_harness
+
+priv fn mlkem_load_poly_u16(src: [u8], mut dst: [u16]) {
+    let n: u64 = dst.len
+    for i: u64 in 0..n {
+        let raw: u16 = std.bytes.load_u16_le(src, i << 1u64)
+        dst[i] = std.crypto.mlkem_barrett_reduce(raw.to_u32())
+    }
+}
+
+priv fn mlkem_store_poly_u16(src: [u16], mut dst: [u8]) {
+    let n: u64 = src.len
+    for i: u64 in 0..n {
+        std.bytes.store_u16_le_slice(mut dst, i << 1u64, src[i])
+    }
+}
+
+/// Constant-time 32-byte equality returning `1u64` on match and `0u64` on mismatch.
+@export("ct_eq_fixed_u8_32")
+pub fn ct_eq_fixed_u8_32(a: [u8], b: [u8]) -> u64 {
+    assert a.len == 32u64 && b.len == 32u64
+    std.crypto.ct_eq_fixed_u8(a, b).to_u64()
+}
+
+/// Constant-time Barrett reduction of a secret `u32` masked below `2 * q^2` (`< 2^24`).
+@export("ct_mlkem_barrett_reduce")
+pub fn ct_mlkem_barrett_reduce(a: u32) -> u64 {
+    std.crypto.mlkem_barrett_reduce(a & 0x00ff_ffffu32).to_u64()
+}
+
+/// Constant-time `Compress_d(x)` across public `d in {1, 4, 5, 10, 11}` for canonical `x < 3329`.
+@export("ct_mlkem_compress_d")
+pub fn ct_mlkem_compress_d(x: u16) -> u64 {
+    let c: u16 = std.crypto.mlkem_barrett_reduce(x.to_u32())
+    let r1: u16 = std.crypto.mlkem_compress_d(c, 1u32)
+    let r4: u16 = std.crypto.mlkem_compress_d(c, 4u32)
+    let r5: u16 = std.crypto.mlkem_compress_d(c, 5u32)
+    let r10: u16 = std.crypto.mlkem_compress_d(c, 10u32)
+    let r11: u16 = std.crypto.mlkem_compress_d(c, 11u32)
+    r1.to_u64()
+        | (r4.to_u64() << 4u64)
+        | (r5.to_u64() << 8u64)
+        | (r10.to_u64() << 16u64)
+        | (r11.to_u64() << 32u64)
+}
+
+/// Constant-time `Decompress_d(y)` across public `d in {1, 4, 5, 10, 11}` for `y` masked to `d` bits.
+@export("ct_mlkem_decompress_d")
+pub fn ct_mlkem_decompress_d(y: u16) -> u64 {
+    let r1: u16 = std.crypto.mlkem_decompress_d(y & 0x0001u16, 1u32)
+    let r4: u16 = std.crypto.mlkem_decompress_d(y & 0x000fu16, 4u32)
+    let r5: u16 = std.crypto.mlkem_decompress_d(y & 0x001fu16, 5u32)
+    let r10: u16 = std.crypto.mlkem_decompress_d(y & 0x03ffu16, 10u32)
+    let r11: u16 = std.crypto.mlkem_decompress_d(y & 0x07ffu16, 11u32)
+    r1.to_u64()
+        | (r4.to_u64() << 12u64)
+        | (r5.to_u64() << 24u64)
+        | (r10.to_u64() << 36u64)
+        | (r11.to_u64() << 48u64)
+}
+
+/// Constant-time `CBD_2(PRF_2(sigma, 0))` from a 32-byte secret seed into a 512-byte output buffer.
+@export("ct_mlkem_cbd2")
+pub fn ct_mlkem_cbd2(sigma: [u8], mut out: [u8]) -> u64 {
+    assert sigma.len == 32u64 && out.len == 512u64
+    let poly: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut poly)
+    std.crypto.mlkem_cbd2(sigma, 0u8, mut poly)
+    mlkem_store_poly_u16(poly, mut out)
+    1u64
+}
+
+/// Constant-time forward NTT in place over 256 canonical `u16` coefficients packed in 512 bytes.
+@export("ct_mlkem_ntt")
+pub fn ct_mlkem_ntt(mut buf: [u8]) -> u64 {
+    assert buf.len == 512u64
+    let f: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut f)
+    mlkem_load_poly_u16(buf, mut f)
+    std.crypto.mlkem_ntt(mut f)
+    mlkem_store_poly_u16(f, mut buf)
+    1u64
+}
+
+/// Constant-time inverse NTT in place over 256 canonical `u16` coefficients packed in 512 bytes.
+@export("ct_mlkem_inv_ntt")
+pub fn ct_mlkem_inv_ntt(mut buf: [u8]) -> u64 {
+    assert buf.len == 512u64
+    let f: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut f)
+    mlkem_load_poly_u16(buf, mut f)
+    std.crypto.mlkem_inv_ntt(mut f)
+    mlkem_store_poly_u16(f, mut buf)
+    1u64
+}
+
+/// Constant-time NTT-domain `MultiplyNTTs(a, b)` over two 512-byte secret polynomials into 512 bytes.
+@export("ct_mlkem_basemul")
+pub fn ct_mlkem_basemul(a_buf: [u8], b_buf: [u8], mut out: [u8]) -> u64 {
+    assert a_buf.len == 512u64 && b_buf.len == 512u64 && out.len == 512u64
+    let a: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut a)
+    let b: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut b)
+    let res: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut res)
+    mlkem_load_poly_u16(a_buf, mut a)
+    mlkem_load_poly_u16(b_buf, mut b)
+    std.crypto.mlkem_basemul(a, b, mut res)
+    mlkem_store_poly_u16(res, mut out)
+    1u64
+}
+
+/// Constant-time ML-KEM-768 K-PKE.Decrypt over 768 secret `s_hat` coeffs (1536B) and public 1088B `ct`.
+@export("ct_mlkem768_kpke_decrypt")
+pub fn ct_mlkem768_kpke_decrypt(s_buf: [u8], ct: [u8], mut m_out: [u8]) -> u64 {
+    assert s_buf.len == 1536u64 && ct.len == std.crypto.MLKEM768_CT_LEN && m_out.len == 32u64
+    let s_hat: [u16; 768] = [0u16; 768]
+    defer std.mem.volatile_zero_slice(mut s_hat)
+    mlkem_load_poly_u16(s_buf, mut s_hat)
+    std.crypto.mlkem768_pke_decrypt_into(s_hat, ct, mut m_out)
+    1u64
+}
+
+/// Constant-time ML-KEM-1024 K-PKE.Decrypt over 1024 secret `s_hat` coeffs (2048B) and public 1568B `ct`.
+@export("ct_mlkem1024_kpke_decrypt")
+pub fn ct_mlkem1024_kpke_decrypt(s_buf: [u8], ct: [u8], mut m_out: [u8]) -> u64 {
+    assert s_buf.len == 2048u64 && ct.len == std.crypto.MLKEM1024_CT_LEN && m_out.len == 32u64
+    let s_hat: [u16; 1024] = [0u16; 1024]
+    defer std.mem.volatile_zero_slice(mut s_hat)
+    mlkem_load_poly_u16(s_buf, mut s_hat)
+    std.crypto.mlkem1024_pke_decrypt_into(s_hat, ct, mut m_out)
+    1u64
+}
+
+/// Constant-time Fujisaki-Okamoto implicit-rejection select.
+///
+/// Packs `k_prime[32] || k_bar[32] || c1[1088]` into `sec` (1152B secret) so all three slice
+/// parameters fit in `rdi..r9`. Copies `k_bar` to `out`, compares public `ct` against
+/// secret-derived `c1` via `ct_eq_fixed_u8`, and conditionally overwrites `out` with `k_prime`.
+@export("ct_mlkem_fo_select")
+pub fn ct_mlkem_fo_select(sec: [u8], ct: [u8], mut out: [u8]) -> u64 {
+    assert sec.len == 1152u64 && ct.len == std.crypto.MLKEM768_CT_LEN && out.len == 32u64
+    let k_prime: [u8] = sec[0..32]
+    let k_bar: [u8] = sec[32..64]
+    let c1: [u8] = sec[64..1152]
+    for i: u64 in 0..32 { out[i] = k_bar[i] }
+    let eq: u8 = std.crypto.ct_eq_fixed_u8(ct, c1)
+    std.crypto.ct_copy_if(eq, mut out, k_prime)
+    1u64
+}

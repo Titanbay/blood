@@ -66,6 +66,34 @@ priv struct MacGroup { priv keySize: u64 = 0, priv tagSize: u64 = 0, priv tests:
 @derive(std.Json, Default)
 priv struct MacCase { priv tcId: u64 = 0, priv key: str = "", priv msg: str = "", priv tag: str = "", priv result: str = "", priv flags: Vec<str> = [] }
 
+@derive(std.Json, Default)
+priv struct MlkemKeygenSeedFile { priv numberOfTests: u64 = 0, priv testGroups: Vec<MlkemKeygenSeedGroup> = [] }
+@derive(std.Json, Default)
+priv struct MlkemKeygenSeedGroup { priv parameterSet: str = "", priv tests: Vec<MlkemKeygenSeedCase> = [] }
+@derive(std.Json, Default)
+priv struct MlkemKeygenSeedCase { priv tcId: u64 = 0, priv seed: str = "", priv ek: str = "", priv dk: str = "", priv result: str = "" }
+
+@derive(std.Json, Default)
+priv struct MlkemEncapsFile { priv numberOfTests: u64 = 0, priv testGroups: Vec<MlkemEncapsGroup> = [] }
+@derive(std.Json, Default)
+priv struct MlkemEncapsGroup { priv parameterSet: str = "", priv tests: Vec<MlkemEncapsCase> = [] }
+@derive(std.Json, Default)
+priv struct MlkemEncapsCase { priv tcId: u64 = 0, priv ek: str = "", priv m: str = "", priv c: str = "", priv K: str = "", priv result: str = "", priv flags: Vec<str> = [] }
+
+@derive(std.Json, Default)
+priv struct MlkemSemiExpandedDecapsFile { priv numberOfTests: u64 = 0, priv testGroups: Vec<MlkemSemiExpandedDecapsGroup> = [] }
+@derive(std.Json, Default)
+priv struct MlkemSemiExpandedDecapsGroup { priv parameterSet: str = "", priv tests: Vec<MlkemSemiExpandedDecapsCase> = [] }
+@derive(std.Json, Default)
+priv struct MlkemSemiExpandedDecapsCase { priv tcId: u64 = 0, priv ek: str = "", priv dk: str = "", priv c: str = "", priv K: Option<str> = .None, priv result: str = "", priv flags: Vec<str> = [] }
+
+@derive(std.Json, Default)
+priv struct MlkemDecapsFile { priv numberOfTests: u64 = 0, priv testGroups: Vec<MlkemDecapsGroup> = [] }
+@derive(std.Json, Default)
+priv struct MlkemDecapsGroup { priv parameterSet: str = "", priv tests: Vec<MlkemDecapsCase> = [] }
+@derive(std.Json, Default)
+priv struct MlkemDecapsCase { priv tcId: u64 = 0, priv seed: str = "", priv ek: Option<str> = .None, priv c: str = "", priv K: str = "", priv result: str = "", priv flags: Vec<str> = [] }
+
 pub struct Counts {
     pub passed: u64 = 0,
     pub skipped: u64 = 0,
@@ -118,6 +146,13 @@ priv fn to_arr12(xs: [u8]) -> Option<[u8; 12]> {
 priv fn to_arr32(xs: [u8]) -> Option<[u8; 32]> {
     if xs.len() != 32 { return .None }
     let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, xs)
+    .Some(out)
+}
+
+priv fn to_arr64(xs: [u8]) -> Option<[u8; 64]> {
+    if xs.len() != 64 { return .None }
+    let out: [u8; 64] = [0; 64]
     let _ = std.slice.copy_bytes(mut out, xs)
     .Some(out)
 }

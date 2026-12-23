@@ -37,6 +37,14 @@ pub enum VectorKind {
     Hmac256,
     Hmac384,
     Hmac512,
+    Mlkem768,
+    Mlkem768KeygenSeed,
+    Mlkem768Encaps,
+    Mlkem768SemiExpandedDecaps,
+    Mlkem1024,
+    Mlkem1024KeygenSeed,
+    Mlkem1024Encaps,
+    Mlkem1024SemiExpandedDecaps,
     RsaPss,
     RsaPssParams,
     RsaPkcs1,
@@ -53,7 +61,7 @@ pub struct VectorFile {
 }
 
 /// Strictly sorted by `name`.
-pub const MANIFEST: [VectorFile; 57] = [
+pub const MANIFEST: [VectorFile; 65] = [
     VectorFile { name: "aes_gcm_test.json", kind: .AesGcm, sha256: "985e5ecc172e181eaf49e89508b9470dcf478002eb7e8559c707eb42dc97dfe7", expected_tests: 316, expected_skipped: 179 },
     VectorFile { name: "chacha20_counter_test.json", kind: .ChaCha20Counter, sha256: "9d6f49de8bbcd75f97c41911f8132a44b8b968fcf50129ee7fada261b6f75f01", expected_tests: 42, expected_skipped: 28 },
     VectorFile { name: "chacha20_poly1305_test.json", kind: .ChaCha20Poly1305, sha256: "fe61d25f90e1bde4461d00eafe61049e5f29bd999f36b766df9cda90906ad53d", expected_tests: 325, expected_skipped: 0 },
@@ -85,6 +93,14 @@ pub const MANIFEST: [VectorFile; 57] = [
     VectorFile { name: "hmac_sha256_test.json", kind: .Hmac256, sha256: "2d201cfa61d1bf95e6f5d07d96634b4a348b31e8eaa277ad7c8d09677b7a743f", expected_tests: 174, expected_skipped: 0 },
     VectorFile { name: "hmac_sha384_test.json", kind: .Hmac384, sha256: "28b9776e979dd755d852ca471043ea6cedce8b15f7a28abdf6ea9efd982b43c0", expected_tests: 174, expected_skipped: 0 },
     VectorFile { name: "hmac_sha512_test.json", kind: .Hmac512, sha256: "b6c90477bdb4a6fc8ee3d1f7b2c0b69a8dfffab34718abaa6cabd71cc2ba1207", expected_tests: 174, expected_skipped: 0 },
+    VectorFile { name: "mlkem_1024_encaps_test.json", kind: .Mlkem1024Encaps, sha256: "da41e8daf57e40a6b334a722e3f56067817352f5583fdb2434da1a2cd611358e", expected_tests: 269, expected_skipped: 0 },
+    VectorFile { name: "mlkem_1024_keygen_seed_test.json", kind: .Mlkem1024KeygenSeed, sha256: "cd9241bf5d65a78e005866ea2c660615c17f50caa9afc2b96fd1573cc65617b5", expected_tests: 100, expected_skipped: 0 },
+    VectorFile { name: "mlkem_1024_semi_expanded_decaps_test.json", kind: .Mlkem1024SemiExpandedDecaps, sha256: "a4a7c88152df3d8d4b3f33aad584167dfaff67195cfde08aac4b981030b4d05c", expected_tests: 9, expected_skipped: 0 },
+    VectorFile { name: "mlkem_1024_test.json", kind: .Mlkem1024, sha256: "17c5b764d78c05522f1980fcb41d82add573f11de5d13004ae0b83bf46d9c43a", expected_tests: 202, expected_skipped: 0 },
+    VectorFile { name: "mlkem_768_encaps_test.json", kind: .Mlkem768Encaps, sha256: "9d4381f94c40853bba430245b94968b7390d9175aacd9f1ae4e250a71c78b713", expected_tests: 265, expected_skipped: 0 },
+    VectorFile { name: "mlkem_768_keygen_seed_test.json", kind: .Mlkem768KeygenSeed, sha256: "fde5abe284396f4cb3c4610b90d680f0b57782e94c3365c97aee59e24881ebe4", expected_tests: 100, expected_skipped: 0 },
+    VectorFile { name: "mlkem_768_semi_expanded_decaps_test.json", kind: .Mlkem768SemiExpandedDecaps, sha256: "e4438ab7d4dd7b6ace7165e45aeed4403082f981f86300c8369f69d3d071060a", expected_tests: 9, expected_skipped: 0 },
+    VectorFile { name: "mlkem_768_test.json", kind: .Mlkem768, sha256: "c59c067ae794c343df575dd90f6f7458f51881b11a22d6e9d8677c8d9ee21e90", expected_tests: 201, expected_skipped: 0 },
     VectorFile { name: "rsa_pss_2048_sha256_mgf1_32_params_test.json", kind: .RsaPssParams, sha256: "d22d10a3ac770f8318a590a0ef1e41dd9b00538f57f6c446ce658e99528f89c9", expected_tests: 108, expected_skipped: 0 },
     VectorFile { name: "rsa_pss_2048_sha256_mgf1_32_test.json", kind: .RsaPss, sha256: "7f6efafc160f4816b96cbf1c12188a31051d7e3f001e27505d9edb5f2a0e325c", expected_tests: 108, expected_skipped: 0 },
     VectorFile { name: "rsa_pss_2048_sha384_mgf1_48_test.json", kind: .RsaPss, sha256: "66d464778b0b2f683a1d1a20e94f77e9472b8cc393b45f423fa08a48e677063c", expected_tests: 141, expected_skipped: 0 },
