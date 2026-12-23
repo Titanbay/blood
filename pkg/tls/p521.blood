@@ -1,0 +1,1014 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Dedicated constant-time 9-limb Mersenne field arithmetic (p = 2^521 - 1, radix 8x58 + 1x57),
+/// complete projective point arithmetic (Renes-Costello-Batina 2015 Algorithms 4 and 6, a = -3),
+/// and 9-limb Montgomery scalar-order arithmetic (reusing `mont.blood`) for NIST P-521
+/// (secp521r1; SEC 2 §2.7.1, FIPS 186-5).
+///
+/// Zero `unsafe`, zero `extern`, zero integer division/remainder. Secret-bearing field elements,
+/// scalars, and projective points are wiped in place via opaque volatile stores on exit
+/// (best-effort source-level erasure; compiler registers and spill slots may remain).
+namespace tls
+
+priv const P521_MASK58: u64 = 0x03ff_ffff_ffff_ffff
+priv const P521_MASK57: u64 = 0x01ff_ffff_ffff_ffff
+
+priv const P521_FE_ZERO: [u64; 9] = [0u64; 9]
+priv const P521_FE_ONE: [u64; 9] = [1u64, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Field prime `p = 2^521 - 1` in `(8x58 + 1x57)` radix (non-canonical zero representation).
+priv const P521_P: [u64; 9] = [
+    P521_MASK58, P521_MASK58, P521_MASK58,
+    P521_MASK58, P521_MASK58, P521_MASK58,
+    P521_MASK58, P521_MASK58, P521_MASK57,
+]
+
+/// SEC 2 §2.7.1 curve parameter `b` in `(8x58 + 1x57)` little-endian limbs:
+/// `0x0051953EB9618E1C9A1F929A21A0B68540EEA2DA725B99B315F3B8B489918EF109E156193951EC7E937B1652C0BD3BB1BF073573DF883D2C34F1EF451FD46B503F00`.
+priv const P521_B: [u64; 9] = [
+    0x03451fd46b503f00, 0x00f7e20f4b0d3c7b, 0x000bd3bb1bf07357,
+    0x0147b1fa4dec594b, 0x018ef109e1561939, 0x026cc57cee2d2264,
+    0x00540eea2da725b9, 0x02687e4a688682da, 0x0051953eb9618e1c,
+]
+
+/// `3 * b mod p` in `(8x58 + 1x57)` little-endian limbs (used by RCB 2015 Algorithms 4 and 6).
+priv const P521_B3: [u64; 9] = [
+    0x01cf5f7d41f0bd00, 0x02e7a62de127b573, 0x00237b3153d15a05,
+    0x03d715eee9c50be1, 0x00acd31da4024bab, 0x03465076ca87672d,
+    0x00fc2cbe88f5712c, 0x03397adf3993888e, 0x00f4bfbc2c24aa55,
+]
+
+/// SEC 2 §2.7.1 generator `Gx` in `(8x58 + 1x57)` little-endian limbs:
+/// `0x00C6858E06B70404E9CD9E3ECB662395B4429C648139053FB521F828AF606B4D3DBAA14B5E77EFE75928FE1DC127A2FFA8DE3348B3C1856A429BF97E7E31C2E5BD66`.
+priv const P521_GX: [u64; 9] = [
+    0x017e7e31c2e5bd66, 0x022cf0615a90a6fe, 0x00127a2ffa8de334,
+    0x01dfbf9d64a3f877, 0x006b4d3dbaa14b5e, 0x014fed487e0a2bd8,
+    0x015b4429c6481390, 0x03a73678fb2d988e, 0x00c6858e06b70404,
+]
+
+/// SEC 2 §2.7.1 generator `Gy` in `(8x58 + 1x57)` little-endian limbs:
+/// `0x011839296A789A3BC0045C8A5FB42C7D1BD998F54449579B446817AFBD17273E662C97EE72995EF42640C550B9013FAD0761353C7086A272C24088BE94769FD16650`.
+priv const P521_GY: [u64; 9] = [
+    0x00be94769fd16650, 0x031c21a89cb09022, 0x039013fad0761353,
+    0x02657bd099031542, 0x03273e662c97ee72, 0x01e6d11a05ebef45,
+    0x03d1bd998f544495, 0x03001172297ed0b1, 0x011839296a789a3b,
+]
+
+/// SEC 2 §2.7.1 group order `n` in 9 little-endian 64-bit limbs:
+/// `0x01FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA51868783BF2F966B7FCC0148F709A5D03BB5C9B8899C47AEBB6FB71E91386409`.
+priv const P521_N: [u64; 9] = [
+    0xbb6fb71e91386409, 0x3bb5c9b8899c47ae, 0x7fcc0148f709a5d0,
+    0x51868783bf2f966b, 0xfffffffffffffffa, 0xffffffffffffffff,
+    0xffffffffffffffff, 0xffffffffffffffff, 0x00000000000001ff,
+]
+
+/// `n - 2` in 9 little-endian 64-bit limbs (for Fermat inversion mod `n`).
+priv const P521_N_MINUS_2: [u64; 9] = [
+    0xbb6fb71e91386407, 0x3bb5c9b8899c47ae, 0x7fcc0148f709a5d0,
+    0x51868783bf2f966b, 0xfffffffffffffffa, 0xffffffffffffffff,
+    0xffffffffffffffff, 0xffffffffffffffff, 0x00000000000001ff,
+]
+
+/// `R mod n` where `R = 2^576` (Montgomery identity `1 * R mod n`).
+priv const P521_N_R: [u64; 9] = [
+    0xfb80000000000000, 0x28a2482470b763cd, 0x17e2251b23bb31dc,
+    0xca4019ff5b847b2d, 0x02d73cbc3e206834, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000, 0x0000000000000000,
+]
+
+/// `R^2 mod n` where `R = 2^576` (enters Montgomery form via `mont_mul(a, P521_N_RR)`).
+priv const P521_N_RR: [u64; 9] = [
+    0x137cd04dcf15dd04, 0xf707badce5547ea3, 0x12a78d38794573ff,
+    0xd3721ef557f75e06, 0xdd6e23d82e49c7db, 0xcff3d142b7756e3e,
+    0x5bcc6d61a8e567bc, 0x2d8e03d1492d0d45, 0x000000000000003d,
+]
+
+/// `-1 / P521_N[0] mod 2^64`.
+priv const P521_N0INV: u64 = mont_n0inv(P521_N[0])
+
+// --- 128-bit accumulator for 9-limb Mersenne field multiplication and squaring ---
+
+/// Unsigned 128-bit accumulator `{ hi, lo }` built from `u64.mul_wide` and `std.u64.carrying_add`.
+@derive(Copy)
+priv struct P521Acc { priv hi: u64, priv lo: u64 }
+
+/// Branchless `acc + a * b` (caller guarantees sum `< 2^128`).
+@inline(always)
+@overflow(wrap)
+priv fn p521_acc_mac(acc: P521Acc, a: u64, b: u64) -> P521Acc {
+    let p: std.u64.Wide = a.mul_wide(b)
+    let (lo, c) = std.u64.carrying_add(acc.lo, p.lo, false)
+    let (hi, _) = std.u64.carrying_add(acc.hi, p.hi, c)
+    P521Acc { hi, lo }
+}
+
+// --- 9-limb Mersenne field arithmetic mod p = 2^521 - 1 (radix 8x58 + 1x57) ---
+
+/// Overwrites a 9-limb field element or scalar in place via volatile zeroization.
+@inline
+priv fn p521_fe_wipe(mut a: [u64; 9]) { std.mem.volatile_zero_slice(mut a) }
+
+/// Constant-time selection: returns `a` when `bit == 1` and `b` when `bit == 0`.
+@inline(always)
+priv fn p521_fe_select(bit: u64, a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let m: u64 = std.crypto.ct_mask_u64(bit)
+    [
+        std.crypto.ct_pick_u64(m, a[0], b[0]),
+        std.crypto.ct_pick_u64(m, a[1], b[1]),
+        std.crypto.ct_pick_u64(m, a[2], b[2]),
+        std.crypto.ct_pick_u64(m, a[3], b[3]),
+        std.crypto.ct_pick_u64(m, a[4], b[4]),
+        std.crypto.ct_pick_u64(m, a[5], b[5]),
+        std.crypto.ct_pick_u64(m, a[6], b[6]),
+        std.crypto.ct_pick_u64(m, a[7], b[7]),
+        std.crypto.ct_pick_u64(m, a[8], b[8]),
+    ]
+}
+
+/// Constant-time canonicalization `p -> 0` for `a in [0, p]`: computes `t = a + 1` in `(8x58 + 1x57)`
+/// radix; bit 521 carries iff `a == p` (in which case `t == 0`), selecting `t` on carry else `a`.
+@inline(always)
+@overflow(wrap)
+priv fn p521_fe_canon(a: [u64; 9]) -> [u64; 9] {
+    let v0: u64 = a[0] + 1u64; let t0: u64 = v0 & P521_MASK58; let c: u64 = v0 >> 58
+    let v1: u64 = a[1] + c;    let t1: u64 = v1 & P521_MASK58; c = v1 >> 58
+    let v2: u64 = a[2] + c;    let t2: u64 = v2 & P521_MASK58; c = v2 >> 58
+    let v3: u64 = a[3] + c;    let t3: u64 = v3 & P521_MASK58; c = v3 >> 58
+    let v4: u64 = a[4] + c;    let t4: u64 = v4 & P521_MASK58; c = v4 >> 58
+    let v5: u64 = a[5] + c;    let t5: u64 = v5 & P521_MASK58; c = v5 >> 58
+    let v6: u64 = a[6] + c;    let t6: u64 = v6 & P521_MASK58; c = v6 >> 58
+    let v7: u64 = a[7] + c;    let t7: u64 = v7 & P521_MASK58; c = v7 >> 58
+    let v8: u64 = a[8] + c;    let t8: u64 = v8 & P521_MASK57; c = v8 >> 57
+    p521_fe_select(c, [t0, t1, t2, t3, t4, t5, t6, t7, t8], a)
+}
+
+/// Branchless check whether `a == p` (the non-canonical all-ones limb representation).
+@inline(always)
+priv fn p521_fe_is_p(a: [u64; 9]) -> bool {
+    let diff: u64 = (a[0] ^ P521_MASK58) | (a[1] ^ P521_MASK58) | (a[2] ^ P521_MASK58)
+        | (a[3] ^ P521_MASK58) | (a[4] ^ P521_MASK58) | (a[5] ^ P521_MASK58)
+        | (a[6] ^ P521_MASK58) | (a[7] ^ P521_MASK58) | (a[8] ^ P521_MASK57)
+    std.crypto.ct_is_zero_u64(diff) == 1u64
+}
+
+/// Returns `1` iff `a == 0 (mod p)` and `0` otherwise, canonicalizing `p -> 0` first.
+priv fn p521_fe_is_zero(a: [u64; 9]) -> u64 {
+    let c: [u64; 9] = p521_fe_canon(a)
+    let acc: u64 = c[0] | c[1] | c[2] | c[3] | c[4] | c[5] | c[6] | c[7] | c[8]
+    p521_fe_wipe(mut c)
+    std.crypto.ct_is_zero_u64(acc)
+}
+
+/// Constant-time field equality `a == b (mod p)`, canonicalizing both operands first.
+priv fn p521_fe_eq(a: [u64; 9], b: [u64; 9]) -> bool {
+    let ca: [u64; 9] = p521_fe_canon(a)
+    let cb: [u64; 9] = p521_fe_canon(b)
+    let diff: u64 = (ca[0] ^ cb[0]) | (ca[1] ^ cb[1]) | (ca[2] ^ cb[2])
+        | (ca[3] ^ cb[3]) | (ca[4] ^ cb[4]) | (ca[5] ^ cb[5])
+        | (ca[6] ^ cb[6]) | (ca[7] ^ cb[7]) | (ca[8] ^ cb[8])
+    p521_fe_wipe(mut ca)
+    p521_fe_wipe(mut cb)
+    std.crypto.ct_is_zero_u64(diff) == 1u64
+}
+
+/// Constant-time field addition `a + b mod p` preserving `out[0..8] <= MASK58, out[8] <= MASK57`.
+@inline(always)
+@overflow(wrap)
+priv fn p521_fe_add(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let s0: u64 = a[0] + b[0];      let r0: u64 = s0 & P521_MASK58; let c: u64 = s0 >> 58
+    let s1: u64 = a[1] + b[1] + c;  let r1: u64 = s1 & P521_MASK58; c = s1 >> 58
+    let s2: u64 = a[2] + b[2] + c;  let r2: u64 = s2 & P521_MASK58; c = s2 >> 58
+    let s3: u64 = a[3] + b[3] + c;  let r3: u64 = s3 & P521_MASK58; c = s3 >> 58
+    let s4: u64 = a[4] + b[4] + c;  let r4: u64 = s4 & P521_MASK58; c = s4 >> 58
+    let s5: u64 = a[5] + b[5] + c;  let r5: u64 = s5 & P521_MASK58; c = s5 >> 58
+    let s6: u64 = a[6] + b[6] + c;  let r6: u64 = s6 & P521_MASK58; c = s6 >> 58
+    let s7: u64 = a[7] + b[7] + c;  let r7: u64 = s7 & P521_MASK58; c = s7 >> 58
+    let s8: u64 = a[8] + b[8] + c;  let r8: u64 = s8 & P521_MASK57; c = s8 >> 57
+    // Fold `c in {0, 1}` (since `a + b <= 2p`, when `c == 1` we have `r <= p - 1`, so `r + c <= p`).
+    let t0: u64 = r0 + c;  let o0: u64 = t0 & P521_MASK58; c = t0 >> 58
+    let t1: u64 = r1 + c;  let o1: u64 = t1 & P521_MASK58; c = t1 >> 58
+    let t2: u64 = r2 + c;  let o2: u64 = t2 & P521_MASK58; c = t2 >> 58
+    let t3: u64 = r3 + c;  let o3: u64 = t3 & P521_MASK58; c = t3 >> 58
+    let t4: u64 = r4 + c;  let o4: u64 = t4 & P521_MASK58; c = t4 >> 58
+    let t5: u64 = r5 + c;  let o5: u64 = t5 & P521_MASK58; c = t5 >> 58
+    let t6: u64 = r6 + c;  let o6: u64 = t6 & P521_MASK58; c = t6 >> 58
+    let t7: u64 = r7 + c;  let o7: u64 = t7 & P521_MASK58; c = t7 >> 58
+    let o8: u64 = r8 + c
+    [o0, o1, o2, o3, o4, o5, o6, o7, o8]
+}
+
+/// Constant-time field subtraction `a - b mod p` via `a + p - b` bias (unsigned never underflows)
+/// followed by the same 2-pass carry fold as `p521_fe_add`.
+@inline(always)
+@overflow(wrap)
+priv fn p521_fe_sub(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let s0: u64 = a[0] + (P521_MASK58 - b[0]);      let r0: u64 = s0 & P521_MASK58; let c: u64 = s0 >> 58
+    let s1: u64 = a[1] + (P521_MASK58 - b[1]) + c;  let r1: u64 = s1 & P521_MASK58; c = s1 >> 58
+    let s2: u64 = a[2] + (P521_MASK58 - b[2]) + c;  let r2: u64 = s2 & P521_MASK58; c = s2 >> 58
+    let s3: u64 = a[3] + (P521_MASK58 - b[3]) + c;  let r3: u64 = s3 & P521_MASK58; c = s3 >> 58
+    let s4: u64 = a[4] + (P521_MASK58 - b[4]) + c;  let r4: u64 = s4 & P521_MASK58; c = s4 >> 58
+    let s5: u64 = a[5] + (P521_MASK58 - b[5]) + c;  let r5: u64 = s5 & P521_MASK58; c = s5 >> 58
+    let s6: u64 = a[6] + (P521_MASK58 - b[6]) + c;  let r6: u64 = s6 & P521_MASK58; c = s6 >> 58
+    let s7: u64 = a[7] + (P521_MASK58 - b[7]) + c;  let r7: u64 = s7 & P521_MASK58; c = s7 >> 58
+    let s8: u64 = a[8] + (P521_MASK57 - b[8]) + c;  let r8: u64 = s8 & P521_MASK57; c = s8 >> 57
+    let t0: u64 = r0 + c;  let o0: u64 = t0 & P521_MASK58; c = t0 >> 58
+    let t1: u64 = r1 + c;  let o1: u64 = t1 & P521_MASK58; c = t1 >> 58
+    let t2: u64 = r2 + c;  let o2: u64 = t2 & P521_MASK58; c = t2 >> 58
+    let t3: u64 = r3 + c;  let o3: u64 = t3 & P521_MASK58; c = t3 >> 58
+    let t4: u64 = r4 + c;  let o4: u64 = t4 & P521_MASK58; c = t4 >> 58
+    let t5: u64 = r5 + c;  let o5: u64 = t5 & P521_MASK58; c = t5 >> 58
+    let t6: u64 = r6 + c;  let o6: u64 = t6 & P521_MASK58; c = t6 >> 58
+    let t7: u64 = r7 + c;  let o7: u64 = t7 & P521_MASK58; c = t7 >> 58
+    let o8: u64 = r8 + c
+    [o0, o1, o2, o3, o4, o5, o6, o7, o8]
+}
+
+/// Constant-time field negation `p - a mod p`. Every limb stays strictly within mask bounds.
+@inline(always)
+@overflow(wrap)
+priv fn p521_fe_neg(a: [u64; 9]) -> [u64; 9] {
+    [
+        P521_MASK58 - a[0], P521_MASK58 - a[1], P521_MASK58 - a[2],
+        P521_MASK58 - a[3], P521_MASK58 - a[4], P521_MASK58 - a[5],
+        P521_MASK58 - a[6], P521_MASK58 - a[7], P521_MASK57 - a[8],
+    ]
+}
+
+@inline(always)
+priv fn p521_fe_dbl(a: [u64; 9]) -> [u64; 9] { p521_fe_add(a, a) }
+
+@inline(always)
+priv fn p521_fe_triple(a: [u64; 9]) -> [u64; 9] { p521_fe_add(p521_fe_add(a, a), a) }
+
+/// Finishes carry folding for `p521_fe_mul` / `p521_fe_sqr`: folds `carry < 2^63` from bit 521
+/// into `r0..r8` and propagates the single possible residual bit-521 carry (`0` or `1`) into `o0..o1`.
+@inline(always)
+@overflow(wrap)
+priv fn p521_fe_fold_carry(
+    r0: u64, r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64, r8: u64, top_carry: u64,
+) -> [u64; 9] {
+    let v0: u64 = r0 + top_carry;  let o0: u64 = v0 & P521_MASK58; let c: u64 = v0 >> 58
+    let v1: u64 = r1 + c;          let o1: u64 = v1 & P521_MASK58; c = v1 >> 58
+    let v2: u64 = r2 + c;          let o2: u64 = v2 & P521_MASK58; c = v2 >> 58
+    let v3: u64 = r3 + c;          let o3: u64 = v3 & P521_MASK58; c = v3 >> 58
+    let v4: u64 = r4 + c;          let o4: u64 = v4 & P521_MASK58; c = v4 >> 58
+    let v5: u64 = r5 + c;          let o5: u64 = v5 & P521_MASK58; c = v5 >> 58
+    let v6: u64 = r6 + c;          let o6: u64 = v6 & P521_MASK58; c = v6 >> 58
+    let v7: u64 = r7 + c;          let o7: u64 = v7 & P521_MASK58; c = v7 >> 58
+    let v8: u64 = r8 + c;          let o8: u64 = v8 & P521_MASK57; c = v8 >> 57
+    // If `c == 1`, the carry rippled all the way from limb 1..8, so `o1 <= 32` and `o1 + 1 <= MASK58`.
+    let f0: u64 = o0 + c
+    let u0: u64 = f0 & P521_MASK58
+    let u1: u64 = o1 + (f0 >> 58)
+    [u0, u1, o2, o3, o4, o5, o6, o7, o8]
+}
+
+/// Constant-time Mersenne field multiplication `a * b mod (2^521 - 1)`.
+/// Uses `58 * 9 = 522 = 521 + 1`, so `2^(58*(9+m)) == 2 * 2^(58*m) (mod 2^521 - 1)`.
+/// Every column sum + incoming carry is `< 2^121`, so 128-bit `P521Acc` never overflows and
+/// every shifted carry fits cleanly in `u64` (`< 2^63`).
+@overflow(wrap)
+priv fn p521_fe_mul(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let a0 = a[0]; let a1 = a[1]; let a2 = a[2]; let a3 = a[3]; let a4 = a[4]
+    let a5 = a[5]; let a6 = a[6]; let a7 = a[7]; let a8 = a[8]
+    let b0 = b[0]; let b1 = b[1]; let b2 = b[2]; let b3 = b[3]; let b4 = b[4]
+    let b5 = b[5]; let b6 = b[6]; let b7 = b[7]; let b8 = b[8]
+    let a1_2 = a1 << 1; let a2_2 = a2 << 1; let a3_2 = a3 << 1; let a4_2 = a4 << 1
+    let a5_2 = a5 << 1; let a6_2 = a6 << 1; let a7_2 = a7 << 1; let a8_2 = a8 << 1
+
+    // Column 0: a0*b0 + 2*(a1*b8 + a2*b7 + a3*b6 + a4*b5 + a5*b4 + a6*b3 + a7*b2 + a8*b1)
+    let acc = P521Acc { hi: 0u64, lo: 0u64 }
+    acc = p521_acc_mac(acc, a0, b0)
+    acc = p521_acc_mac(acc, a1_2, b8); acc = p521_acc_mac(acc, a2_2, b7)
+    acc = p521_acc_mac(acc, a3_2, b6); acc = p521_acc_mac(acc, a4_2, b5)
+    acc = p521_acc_mac(acc, a5_2, b4); acc = p521_acc_mac(acc, a6_2, b3)
+    acc = p521_acc_mac(acc, a7_2, b2); acc = p521_acc_mac(acc, a8_2, b1)
+    let r0: u64 = acc.lo & P521_MASK58
+    let carry: u64 = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 1
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0, b1); acc = p521_acc_mac(acc, a1, b0)
+    acc = p521_acc_mac(acc, a2_2, b8); acc = p521_acc_mac(acc, a3_2, b7)
+    acc = p521_acc_mac(acc, a4_2, b6); acc = p521_acc_mac(acc, a5_2, b5)
+    acc = p521_acc_mac(acc, a6_2, b4); acc = p521_acc_mac(acc, a7_2, b3)
+    acc = p521_acc_mac(acc, a8_2, b2)
+    let r1: u64 = acc.lo & P521_MASK58
+    carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 2
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0, b2); acc = p521_acc_mac(acc, a1, b1); acc = p521_acc_mac(acc, a2, b0)
+    acc = p521_acc_mac(acc, a3_2, b8); acc = p521_acc_mac(acc, a4_2, b7)
+    acc = p521_acc_mac(acc, a5_2, b6); acc = p521_acc_mac(acc, a6_2, b5)
+    acc = p521_acc_mac(acc, a7_2, b4); acc = p521_acc_mac(acc, a8_2, b3)
+    let r2: u64 = acc.lo & P521_MASK58
+    carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 3
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0, b3); acc = p521_acc_mac(acc, a1, b2)
+    acc = p521_acc_mac(acc, a2, b1); acc = p521_acc_mac(acc, a3, b0)
+    acc = p521_acc_mac(acc, a4_2, b8); acc = p521_acc_mac(acc, a5_2, b7)
+    acc = p521_acc_mac(acc, a6_2, b6); acc = p521_acc_mac(acc, a7_2, b5)
+    acc = p521_acc_mac(acc, a8_2, b4)
+    let r3: u64 = acc.lo & P521_MASK58
+    carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 4
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0, b4); acc = p521_acc_mac(acc, a1, b3)
+    acc = p521_acc_mac(acc, a2, b2); acc = p521_acc_mac(acc, a3, b1); acc = p521_acc_mac(acc, a4, b0)
+    acc = p521_acc_mac(acc, a5_2, b8); acc = p521_acc_mac(acc, a6_2, b7)
+    acc = p521_acc_mac(acc, a7_2, b6); acc = p521_acc_mac(acc, a8_2, b5)
+    let r4: u64 = acc.lo & P521_MASK58
+    carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 5
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0, b5); acc = p521_acc_mac(acc, a1, b4)
+    acc = p521_acc_mac(acc, a2, b3); acc = p521_acc_mac(acc, a3, b2)
+    acc = p521_acc_mac(acc, a4, b1); acc = p521_acc_mac(acc, a5, b0)
+    acc = p521_acc_mac(acc, a6_2, b8); acc = p521_acc_mac(acc, a7_2, b7)
+    acc = p521_acc_mac(acc, a8_2, b6)
+    let r5: u64 = acc.lo & P521_MASK58
+    carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 6
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0, b6); acc = p521_acc_mac(acc, a1, b5)
+    acc = p521_acc_mac(acc, a2, b4); acc = p521_acc_mac(acc, a3, b3)
+    acc = p521_acc_mac(acc, a4, b2); acc = p521_acc_mac(acc, a5, b1); acc = p521_acc_mac(acc, a6, b0)
+    acc = p521_acc_mac(acc, a7_2, b8); acc = p521_acc_mac(acc, a8_2, b7)
+    let r6: u64 = acc.lo & P521_MASK58
+    carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 7
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0, b7); acc = p521_acc_mac(acc, a1, b6)
+    acc = p521_acc_mac(acc, a2, b5); acc = p521_acc_mac(acc, a3, b4)
+    acc = p521_acc_mac(acc, a4, b3); acc = p521_acc_mac(acc, a5, b2)
+    acc = p521_acc_mac(acc, a6, b1); acc = p521_acc_mac(acc, a7, b0)
+    acc = p521_acc_mac(acc, a8_2, b8)
+    let r7: u64 = acc.lo & P521_MASK58
+    carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 8 (57-bit limb)
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0, b8); acc = p521_acc_mac(acc, a1, b7)
+    acc = p521_acc_mac(acc, a2, b6); acc = p521_acc_mac(acc, a3, b5)
+    acc = p521_acc_mac(acc, a4, b4); acc = p521_acc_mac(acc, a5, b3)
+    acc = p521_acc_mac(acc, a6, b2); acc = p521_acc_mac(acc, a7, b1); acc = p521_acc_mac(acc, a8, b0)
+    let r8: u64 = acc.lo & P521_MASK57
+    let top_carry: u64 = (acc.lo >> 57) | (acc.hi << 7)
+
+    p521_fe_fold_carry(r0, r1, r2, r3, r4, r5, r6, r7, r8, top_carry)
+}
+
+/// Constant-time Mersenne field squaring `a^2 mod (2^521 - 1)` (45 `mul_wide`s, 5 per column).
+@overflow(wrap)
+priv fn p521_fe_sqr(a: [u64; 9]) -> [u64; 9] {
+    let a0 = a[0]; let a1 = a[1]; let a2 = a[2]; let a3 = a[3]; let a4 = a[4]
+    let a5 = a[5]; let a6 = a[6]; let a7 = a[7]; let a8 = a[8]
+    let a0_2 = a0 << 1; let a1_2 = a1 << 1; let a2_2 = a2 << 1; let a3_2 = a3 << 1
+    let a5_2 = a5 << 1; let a6_2 = a6 << 1; let a7_2 = a7 << 1; let a8_2 = a8 << 1
+    let a1_4 = a1 << 2; let a2_4 = a2 << 2; let a3_4 = a3 << 2; let a4_4 = a4 << 2
+    let a5_4 = a5 << 2; let a6_4 = a6 << 2; let a7_4 = a7 << 2
+
+    // Column 0: a0^2 + 4*(a1*a8 + a2*a7 + a3*a6 + a4*a5)
+    let acc = P521Acc { hi: 0u64, lo: 0u64 }
+    acc = p521_acc_mac(acc, a0, a0)
+    acc = p521_acc_mac(acc, a1_4, a8); acc = p521_acc_mac(acc, a2_4, a7)
+    acc = p521_acc_mac(acc, a3_4, a6); acc = p521_acc_mac(acc, a4_4, a5)
+    let r0: u64 = acc.lo & P521_MASK58
+    let carry: u64 = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 1: 2*a0*a1 + 4*(a2*a8 + a3*a7 + a4*a6) + 2*a5^2
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0_2, a1)
+    acc = p521_acc_mac(acc, a2_4, a8); acc = p521_acc_mac(acc, a3_4, a7)
+    acc = p521_acc_mac(acc, a4_4, a6); acc = p521_acc_mac(acc, a5_2, a5)
+    let r1: u64 = acc.lo & P521_MASK58
+    carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 2: 2*a0*a2 + a1^2 + 4*(a3*a8 + a4*a7 + a5*a6)
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0_2, a2); acc = p521_acc_mac(acc, a1, a1)
+    acc = p521_acc_mac(acc, a3_4, a8); acc = p521_acc_mac(acc, a4_4, a7)
+    acc = p521_acc_mac(acc, a5_4, a6)
+    let r2: u64 = acc.lo & P521_MASK58
+    carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 3: 2*(a0*a3 + a1*a2) + 4*(a4*a8 + a5*a7) + 2*a6^2
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0_2, a3); acc = p521_acc_mac(acc, a1_2, a2)
+    acc = p521_acc_mac(acc, a4_4, a8); acc = p521_acc_mac(acc, a5_4, a7)
+    acc = p521_acc_mac(acc, a6_2, a6)
+    let r3: u64 = acc.lo & P521_MASK58
+    carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 4: 2*(a0*a4 + a1*a3) + a2^2 + 4*(a5*a8 + a6*a7)
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0_2, a4); acc = p521_acc_mac(acc, a1_2, a3)
+    acc = p521_acc_mac(acc, a2, a2)
+    acc = p521_acc_mac(acc, a5_4, a8); acc = p521_acc_mac(acc, a6_4, a7)
+    let r4: u64 = acc.lo & P521_MASK58
+    carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 5: 2*(a0*a5 + a1*a4 + a2*a3) + 4*a6*a8 + 2*a7^2
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0_2, a5); acc = p521_acc_mac(acc, a1_2, a4)
+    acc = p521_acc_mac(acc, a2_2, a3)
+    acc = p521_acc_mac(acc, a6_4, a8); acc = p521_acc_mac(acc, a7_2, a7)
+    let r5: u64 = acc.lo & P521_MASK58
+    carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 6: 2*(a0*a6 + a1*a5 + a2*a4) + a3^2 + 4*a7*a8
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0_2, a6); acc = p521_acc_mac(acc, a1_2, a5)
+    acc = p521_acc_mac(acc, a2_2, a4); acc = p521_acc_mac(acc, a3, a3)
+    acc = p521_acc_mac(acc, a7_4, a8)
+    let r6: u64 = acc.lo & P521_MASK58
+    carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 7: 2*(a0*a7 + a1*a6 + a2*a5 + a3*a4) + 2*a8^2
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0_2, a7); acc = p521_acc_mac(acc, a1_2, a6)
+    acc = p521_acc_mac(acc, a2_2, a5); acc = p521_acc_mac(acc, a3_2, a4)
+    acc = p521_acc_mac(acc, a8_2, a8)
+    let r7: u64 = acc.lo & P521_MASK58
+    carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    // Column 8 (57-bit limb): 2*(a0*a8 + a1*a7 + a2*a6 + a3*a5) + a4^2
+    acc = P521Acc { hi: 0u64, lo: carry }
+    acc = p521_acc_mac(acc, a0_2, a8); acc = p521_acc_mac(acc, a1_2, a7)
+    acc = p521_acc_mac(acc, a2_2, a6); acc = p521_acc_mac(acc, a3_2, a5)
+    acc = p521_acc_mac(acc, a4, a4)
+    let r8: u64 = acc.lo & P521_MASK57
+    let top_carry: u64 = (acc.lo >> 57) | (acc.hi << 7)
+
+    p521_fe_fold_carry(r0, r1, r2, r3, r4, r5, r6, r7, r8, top_carry)
+}
+
+/// Repeats `p521_fe_sqr` `n` times in place (public `n`) and wipes its loop accumulator.
+priv fn p521_fe_sqn_into(mut out: [u64; 9], n: u64) {
+    let r: [u64; 9] = out
+    for _: u64 in 0..n { r = p521_fe_sqr(r) }
+    out = r
+    p521_fe_wipe(mut r)
+}
+
+/// Constant-time Fermat inversion `a^(2^521 - 3) mod (2^521 - 1)` (520 squarings, 13 multiplies).
+/// Returns `0` for `a == 0 (mod p)`. Wipes all local intermediates before return.
+priv fn p521_fe_inv(a: [u64; 9], mut out: [u64; 9]) {
+    let x2: [u64; 9] = p521_fe_mul(p521_fe_sqr(a), a)          // 2^2 - 1
+    let x3: [u64; 9] = p521_fe_mul(p521_fe_sqr(x2), a)         // 2^3 - 1
+    let x4: [u64; 9] = p521_fe_mul(p521_fe_sqr(x3), a)         // 2^4 - 1
+    let t: [u64; 9] = x4
+    p521_fe_sqn_into(mut t, 3)
+    let x7: [u64; 9] = p521_fe_mul(t, x3)                      // 2^7 - 1
+    let x8: [u64; 9] = p521_fe_mul(p521_fe_sqr(x7), a)         // 2^8 - 1
+    t = x8; p521_fe_sqn_into(mut t, 8)
+    let x16: [u64; 9] = p521_fe_mul(t, x8)                     // 2^16 - 1
+    t = x16; p521_fe_sqn_into(mut t, 16)
+    let x32: [u64; 9] = p521_fe_mul(t, x16)                    // 2^32 - 1
+    t = x32; p521_fe_sqn_into(mut t, 32)
+    let x64: [u64; 9] = p521_fe_mul(t, x32)                    // 2^64 - 1
+    t = x64; p521_fe_sqn_into(mut t, 64)
+    let x128: [u64; 9] = p521_fe_mul(t, x64)                   // 2^128 - 1
+    t = x128; p521_fe_sqn_into(mut t, 128)
+    let x256: [u64; 9] = p521_fe_mul(t, x128)                  // 2^256 - 1
+    t = x256; p521_fe_sqn_into(mut t, 256)
+    let x512: [u64; 9] = p521_fe_mul(t, x256)                  // 2^512 - 1
+    t = x512; p521_fe_sqn_into(mut t, 7)
+    let x519: [u64; 9] = p521_fe_mul(t, x7)                    // 2^519 - 1
+    t = x519; p521_fe_sqn_into(mut t, 2)
+    out = p521_fe_mul(t, a)                                    // 2^521 - 3
+    p521_fe_wipe(mut x2); p521_fe_wipe(mut x3); p521_fe_wipe(mut x4)
+    p521_fe_wipe(mut x7); p521_fe_wipe(mut x8); p521_fe_wipe(mut x16)
+    p521_fe_wipe(mut x32); p521_fe_wipe(mut x64); p521_fe_wipe(mut x128)
+    p521_fe_wipe(mut x256); p521_fe_wipe(mut x512); p521_fe_wipe(mut x519)
+    p521_fe_wipe(mut t)
+}
+
+/// Decodes 66 big-endian bytes into `(8x58 + 1x57)` little-endian field limbs (low 521 bits).
+/// Preserves `p = 2^521 - 1` uncanonicalized so callers can reject `x == p` before canonicalizing.
+@overflow(wrap)
+priv fn p521_fe_from_be(src: [u8; 66]) -> [u64; 9] {
+    let w0: u64 = std.bytes.load_u64_be(src, 58)
+    let w1: u64 = std.bytes.load_u64_be(src, 50)
+    let w2: u64 = std.bytes.load_u64_be(src, 42)
+    let w3: u64 = std.bytes.load_u64_be(src, 34)
+    let w4: u64 = std.bytes.load_u64_be(src, 26)
+    let w5: u64 = std.bytes.load_u64_be(src, 18)
+    let w6: u64 = std.bytes.load_u64_be(src, 10)
+    let w7: u64 = std.bytes.load_u64_be(src, 2)
+    let w8: u64 = (src[0].to_u64() << 8) | src[1].to_u64()
+    [
+        w0 & P521_MASK58,
+        ((w0 >> 58) | (w1 << 6)) & P521_MASK58,
+        ((w1 >> 52) | (w2 << 12)) & P521_MASK58,
+        ((w2 >> 46) | (w3 << 18)) & P521_MASK58,
+        ((w3 >> 40) | (w4 << 24)) & P521_MASK58,
+        ((w4 >> 34) | (w5 << 30)) & P521_MASK58,
+        ((w5 >> 28) | (w6 << 36)) & P521_MASK58,
+        ((w6 >> 22) | (w7 << 42)) & P521_MASK58,
+        ((w7 >> 16) | (w8 << 48)) & P521_MASK57,
+    ]
+}
+
+/// Canonicalizes `a` (`p -> 0`) and encodes it into 66 big-endian bytes (`out[0] in {0, 1}`).
+@overflow(wrap)
+priv fn p521_fe_to_be(a: [u64; 9], mut out: [u8; 66]) {
+    let c: [u64; 9] = p521_fe_canon(a)
+    let w0: u64 = c[0] | (c[1] << 58)
+    let w1: u64 = (c[1] >> 6) | (c[2] << 52)
+    let w2: u64 = (c[2] >> 12) | (c[3] << 46)
+    let w3: u64 = (c[3] >> 18) | (c[4] << 40)
+    let w4: u64 = (c[4] >> 24) | (c[5] << 34)
+    let w5: u64 = (c[5] >> 30) | (c[6] << 28)
+    let w6: u64 = (c[6] >> 36) | (c[7] << 22)
+    let w7: u64 = (c[7] >> 42) | (c[8] << 16)
+    let w8: u64 = c[8] >> 48
+    out[0] = ((w8 >> 8) & 0xffu64).to_u8()
+    out[1] = (w8 & 0xffu64).to_u8()
+    std.bytes.store_u64_be_slice(mut out, 2, w7)
+    std.bytes.store_u64_be_slice(mut out, 10, w6)
+    std.bytes.store_u64_be_slice(mut out, 18, w5)
+    std.bytes.store_u64_be_slice(mut out, 26, w4)
+    std.bytes.store_u64_be_slice(mut out, 34, w3)
+    std.bytes.store_u64_be_slice(mut out, 42, w2)
+    std.bytes.store_u64_be_slice(mut out, 50, w1)
+    std.bytes.store_u64_be_slice(mut out, 58, w0)
+    p521_fe_wipe(mut c)
+}
+
+// --- Complete projective point arithmetic (Renes-Costello-Batina 2015, Algorithms 4 and 6) ---
+
+/// Projective P-521 point `(X : Y : Z)` representing affine `(X/Z, Y/Z)`.
+/// Point at infinity is `(0 : Y : 0)` with `Y != 0` (`p521_pt_inf()` uses `(0 : 1 : 0)`).
+/// Linear via `WipeGuard` so every secret-bearing point must be explicitly wiped and disarmed.
+priv linear struct P521Point {
+    priv guard: WipeGuard
+    priv x: [u64; 9]
+    priv y: [u64; 9]
+    priv z: [u64; 9]
+}
+
+priv fn p521_pt_inf() -> P521Point {
+    P521Point { guard: WipeGuard.new(), x: P521_FE_ZERO, y: P521_FE_ONE, z: P521_FE_ZERO }
+}
+
+priv fn p521_pt_gen() -> P521Point {
+    P521Point { guard: WipeGuard.new(), x: P521_GX, y: P521_GY, z: P521_FE_ONE }
+}
+
+priv fn p521_pt_wipe(mut p: P521Point) {
+    p521_fe_wipe(mut p.x)
+    p521_fe_wipe(mut p.y)
+    p521_fe_wipe(mut p.z)
+}
+
+priv fn p521_pt_disarm(move p: P521Point) {
+    let P521Point { guard, .. } = p
+    tls.internal.disarm_wipe_guard(move guard)
+}
+
+priv fn p521_pt_wipe_drop(move p: P521Point) {
+    p521_pt_wipe(mut p)
+    p521_pt_disarm(move p)
+}
+
+/// Constant-time point selection: writes `a` into `out` when `bit == 1` and `b` when `bit == 0`.
+priv fn p521_pt_select_into(bit: u64, a: P521Point, b: P521Point, mut out: P521Point) {
+    out.x = p521_fe_select(bit, a.x, b.x)
+    out.y = p521_fe_select(bit, a.y, b.y)
+    out.z = p521_fe_select(bit, a.z, b.z)
+}
+
+/// Complete projective point addition `out = p + q` for short Weierstrass `a = -3` using `P521_B3`
+/// (Renes-Costello-Batina 2015, Algorithm 4). Exception-free for `O`, equal points, and inverses.
+priv fn p521_pt_add(p: P521Point, q: P521Point, mut out: P521Point) {
+    let t0: [u64; 9] = p521_fe_mul(p.x, q.x)
+    let t1: [u64; 9] = p521_fe_mul(p.y, q.y)
+    let t2: [u64; 9] = p521_fe_mul(p.z, q.z)
+    let t3: [u64; 9] = p521_fe_add(p.x, p.y)
+    let t4: [u64; 9] = p521_fe_add(q.x, q.y)
+    t3 = p521_fe_mul(t3, t4)
+    t4 = p521_fe_add(t0, t1)
+    t3 = p521_fe_sub(t3, t4)                        // xy = X1*Y2 + X2*Y1
+    t4 = p521_fe_add(p.y, p.z)
+    let x3: [u64; 9] = p521_fe_add(q.y, q.z)
+    t4 = p521_fe_mul(t4, x3)
+    x3 = p521_fe_add(t1, t2)
+    t4 = p521_fe_sub(t4, x3)                        // yz = Y1*Z2 + Y2*Z1
+    x3 = p521_fe_add(p.x, p.z)
+    let y3: [u64; 9] = p521_fe_add(q.x, q.z)
+    x3 = p521_fe_mul(x3, y3)
+    y3 = p521_fe_add(t0, t2)
+    y3 = p521_fe_sub(x3, y3)                        // xz = X1*Z2 + X2*Z1
+    // s = 3*xz - b3*zz; u = yy + s; v = yy - s
+    let z3: [u64; 9] = p521_fe_mul(P521_B3, t2)     // b3*zz
+    x3 = p521_fe_triple(y3)                         // 3*xz
+    z3 = p521_fe_sub(z3, x3)                        // -s = b3*zz - 3*xz
+    x3 = p521_fe_sub(t1, z3)                        // u = yy + s
+    z3 = p521_fe_add(t1, z3)                        // v = yy - s
+    // w = b3*xz - 3*(3*zz + xx)
+    y3 = p521_fe_mul(P521_B3, y3)                   // b3*xz
+    t1 = p521_fe_triple(t2)                         // 3*zz
+    t2 = p521_fe_triple(p521_fe_add(t1, t0))        // 9*zz + 3*xx
+    y3 = p521_fe_sub(y3, t2)                        // w
+    // t = 3*(xx - zz)
+    t0 = p521_fe_sub(p521_fe_triple(t0), t1)        // t
+    // X3 = xy*u - yz*w; Y3 = u*v + t*w; Z3 = yz*v + xy*t
+    let a0: [u64; 9] = p521_fe_mul(t3, x3)
+    let a1: [u64; 9] = p521_fe_mul(t4, y3)
+    out.x = p521_fe_sub(a0, a1)
+    a0 = p521_fe_mul(x3, z3)
+    a1 = p521_fe_mul(t0, y3)
+    out.y = p521_fe_add(a0, a1)
+    a0 = p521_fe_mul(t4, z3)
+    a1 = p521_fe_mul(t3, t0)
+    out.z = p521_fe_add(a0, a1)
+    p521_fe_wipe(mut t0); p521_fe_wipe(mut t1); p521_fe_wipe(mut t2)
+    p521_fe_wipe(mut t3); p521_fe_wipe(mut t4)
+    p521_fe_wipe(mut x3); p521_fe_wipe(mut y3); p521_fe_wipe(mut z3)
+    p521_fe_wipe(mut a0); p521_fe_wipe(mut a1)
+}
+
+/// Complete projective point doubling `out = 2 * p` for short Weierstrass `a = -3` using `P521_B3`
+/// (Renes-Costello-Batina 2015, Algorithm 6). Maps `O = (0 : 1 : 0)` to `O = (0 : Y : 0)`.
+priv fn p521_pt_dbl(p: P521Point, mut out: P521Point) {
+    let t0: [u64; 9] = p521_fe_sqr(p.x)             // X^2
+    let t1: [u64; 9] = p521_fe_sqr(p.y)             // Y^2
+    let t2: [u64; 9] = p521_fe_sqr(p.z)             // Z^2
+    let t3: [u64; 9] = p521_fe_dbl(p521_fe_mul(p.x, p.y))   // 2*X*Y
+    let z3: [u64; 9] = p521_fe_dbl(p521_fe_mul(p.x, p.z))   // 2*X*Z
+    let y3: [u64; 9] = p521_fe_mul(P521_B3, t2)     // b3*Z^2
+    let x3: [u64; 9] = p521_fe_triple(z3)           // 3*(2*X*Z)
+    y3 = p521_fe_sub(y3, x3)                        // -s = b3*Z^2 - 6*X*Z
+    x3 = p521_fe_sub(t1, y3)                        // u = Y^2 + s
+    y3 = p521_fe_add(t1, y3)                        // v = Y^2 - s
+    y3 = p521_fe_mul(x3, y3)                        // u*v
+    x3 = p521_fe_mul(x3, t3)                        // 2*X*Y*u
+    t3 = p521_fe_triple(t2)                         // 3*Z^2
+    z3 = p521_fe_mul(P521_B3, z3)                   // b3*(2*X*Z)
+    t2 = p521_fe_triple(p521_fe_add(t3, t0))        // 9*Z^2 + 3*X^2
+    z3 = p521_fe_sub(z3, t2)                        // w
+    t0 = p521_fe_sub(p521_fe_triple(t0), t3)        // t = 3*(X^2 - Z^2)
+    t0 = p521_fe_mul(t0, z3)                        // t*w
+    y3 = p521_fe_add(y3, t0)                        // Y3 = u*v + t*w
+    t0 = p521_fe_dbl(p521_fe_mul(p.y, p.z))         // 2*Y*Z
+    z3 = p521_fe_mul(t0, z3)                        // 2*Y*Z*w
+    x3 = p521_fe_sub(x3, z3)                        // X3 = 2*X*Y*u - 2*Y*Z*w
+    z3 = p521_fe_mul(t0, t1)                        // 2*Y^3*Z
+    z3 = p521_fe_dbl(p521_fe_dbl(z3))               // Z3 = 8*Y^3*Z
+    out.x = x3
+    out.y = y3
+    out.z = z3
+    p521_fe_wipe(mut t0); p521_fe_wipe(mut t1); p521_fe_wipe(mut t2); p521_fe_wipe(mut t3)
+    p521_fe_wipe(mut x3); p521_fe_wipe(mut y3); p521_fe_wipe(mut z3)
+}
+
+/// Constant-time projective scalar multiplication `out = k * q` over the low 521 bits of `k`
+/// (bit 520 down to 0). Double-and-add-always with zero secret-dependent branches or table lookups.
+priv fn p521_pt_mul_proj(k: [u8; 66], q: P521Point, mut out: P521Point) {
+    let r: P521Point = p521_pt_inf()
+    let dbl: P521Point = p521_pt_inf()
+    let added: P521Point = p521_pt_inf()
+    for step: u64 in 0..521 {
+        let bit: u64 = 520u64 - step
+        let kb: u64 = (k[65u64 - (bit >> 3)].to_u64() >> (bit & 7u64)) & 1u64
+        p521_pt_dbl(r, mut dbl)
+        p521_pt_add(dbl, q, mut added)
+        p521_pt_select_into(kb, added, dbl, mut r)
+    }
+    out.x = r.x
+    out.y = r.y
+    out.z = r.z
+    p521_pt_wipe_drop(move r)
+    p521_pt_wipe_drop(move dbl)
+    p521_pt_wipe_drop(move added)
+}
+
+/// Constant-time affine scalar multiplication `(out_x, out_y) = k * q` over the low 521 bits of `k`.
+/// Canonicalizes `(out_x, out_y)` and wipes all temporary points and field elements.
+priv fn p521_pt_mul(k: [u8; 66], q: P521Point, mut out_x: [u64; 9], mut out_y: [u64; 9]) {
+    let r: P521Point = p521_pt_inf()
+    p521_pt_mul_proj(k, q, mut r)
+    let zinv: [u64; 9] = [0u64; 9]
+    p521_fe_inv(r.z, mut zinv)
+    out_x = p521_fe_canon(p521_fe_mul(r.x, zinv))
+    out_y = p521_fe_canon(p521_fe_mul(r.y, zinv))
+    p521_fe_wipe(mut zinv)
+    p521_pt_wipe_drop(move r)
+}
+
+/// Strict SEC 1 §2.3.3/§2.3.4 uncompressed point decoder for NIST P-521:
+/// rejects wrong length (`!= 133`), prefix `!= 0x04`, unused top 7 bits in `x` or `y`,
+/// non-canonical `x == p` or `y == p`, and off-curve coordinates (`y^2 != x^3 - 3x + b mod p`).
+priv fn p521_point_read(src: [u8]) -> Option<P521Point> {
+    if src.len != 133u64 { return .None }
+    if src[0] != 0x04u8 { return .None }
+    let xb: [u8; 66] = [0u8; 66]
+    let yb: [u8; 66] = [0u8; 66]
+    for i: u64 in 0..66 {
+        xb[i] = src[1u64 + i]
+        yb[i] = src[67u64 + i]
+    }
+    if (xb[0] & 0xfeu8) != 0u8 || (yb[0] & 0xfeu8) != 0u8 { return .None }
+    let x: [u64; 9] = p521_fe_from_be(xb)
+    let y: [u64; 9] = p521_fe_from_be(yb)
+    if p521_fe_is_p(x) || p521_fe_is_p(y) { return .None }
+    let y2: [u64; 9] = p521_fe_sqr(y)
+    let x2: [u64; 9] = p521_fe_sqr(x)
+    let x3: [u64; 9] = p521_fe_mul(x2, x)
+    let rhs: [u64; 9] = p521_fe_add(p521_fe_sub(x3, p521_fe_triple(x)), P521_B)
+    if p521_fe_eq(y2, rhs) {
+        Option.Some(P521Point { guard: WipeGuard.new(), x, y, z: P521_FE_ONE })
+    } else {
+        Option.None
+    }
+}
+
+// --- 9-limb scalar-order arithmetic mod n (reusing pkg/tls/mont.blood with k = 9) ---
+
+/// Loads a 66-byte big-endian unsigned integer into 9 little-endian 64-bit limbs.
+priv fn p521_n_load66(src: [u8; 66], mut out: [u64; 9]) {
+    mont_load_be(mut out, src)
+}
+
+/// Stores the low 66 bytes of a 9-limb integer in big-endian byte order.
+priv fn p521_n_store66(a: [u64; 9], mut out: [u8; 66]) {
+    mont_store_be_slice(a, mut out)
+}
+
+/// Constant-time conditional subtraction `a mod n` for `0 <= a < 2n`.
+priv fn p521_n_trim(a: [u64; 9]) -> [u64; 9] {
+    let diff: [u64; 9] = [0u64; 9]
+    let borrow: u64 = mont_sub_into(mut diff, a, P521_N, 9)
+    let out: [u64; 9] = [0u64; 9]
+    mont_select_into(borrow, mut out, a, diff, 9)
+    p521_fe_wipe(mut diff)
+    out
+}
+
+/// Constant-time modular addition `(a + b) mod n` for `a, b < n`.
+priv fn p521_n_add(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let sum: [u64; 9] = [0u64; 9]
+    let carry: u64 = mont_add_into(mut sum, a, b, 9)
+    let diff: [u64; 9] = [0u64; 9]
+    let borrow: u64 = mont_sub_into(mut diff, sum, P521_N, 9)
+    let out: [u64; 9] = [0u64; 9]
+    mont_select_into(carry | (borrow ^ 1u64), mut out, diff, sum, 9)
+    p521_fe_wipe(mut sum)
+    p521_fe_wipe(mut diff)
+    out
+}
+
+/// Constant-time 9-limb Montgomery product `out = a * b / 2^576 mod n` (at least one operand `< n`).
+/// Wipes the 10-limb CIOS scratch accumulator before return.
+priv fn p521_n_mul_into(a: [u64; 9], b: [u64; 9], mut out: [u64; 9]) {
+    let t: [u64; 10] = [0u64; 10]
+    mont_mul_raw(mut t, a, b, P521_N, 9, P521_N0INV)
+    mont_reduce(mut out, t, P521_N, 9)
+    std.mem.volatile_zero_slice(mut t)
+}
+
+/// Constant-time modular inverse `a_mont^(n - 2) mod n` in Montgomery form via branchless
+/// square-and-multiply over all 521 bits of `P521_N_MINUS_2`. Wipes all temporaries.
+priv fn p521_n_inv_into(a_mont: [u64; 9], mut out_mont: [u64; 9]) {
+    let acc: [u64; 9] = P521_N_R
+    let sq: [u64; 9] = [0u64; 9]
+    let prod: [u64; 9] = [0u64; 9]
+    for step: u64 in 0..521 {
+        let bit: u64 = 520u64 - step
+        let e_bit: u64 = (P521_N_MINUS_2[bit >> 6] >> (bit & 63u64)) & 1u64
+        p521_n_mul_into(acc, acc, mut sq)
+        p521_n_mul_into(sq, a_mont, mut prod)
+        mont_select_into(e_bit, mut acc, prod, sq, 9)
+    }
+    out_mont = acc
+    p521_fe_wipe(mut acc)
+    p521_fe_wipe(mut sq)
+    p521_fe_wipe(mut prod)
+}
+
+/// Public-input wrapper for modular inversion mod `n` (delegates directly to `p521_n_inv_into`).
+priv fn p521_n_inv_vt(a_mont: [u64; 9], mut out_mont: [u64; 9]) {
+    p521_n_inv_into(a_mont, mut out_mont)
+}
+
+/// Constant-time range check: returns `1` iff `1 <= k < n`, `0` otherwise.
+priv fn p521_n_scalar_in_range(k: [u64; 9]) -> u64 {
+    let borrow = false
+    for i: u64 in 0..9 {
+        let (_, b) = std.u64.borrowing_sub(k[i], P521_N[i], borrow)
+        borrow = b
+    }
+    let (lt_n, _) = std.u64.carrying_add(0u64, 0u64, borrow)
+    let nz: u64 = mont_is_zero(k, 9) ^ 1u64
+    (lt_n & nz).black_box()
+}
+
+/// Guard matching `ec_scalar_accepted`: traps if a caller skipped `p521_scalar_valid`.
+priv fn p521_scalar_accepted(valid: bool) requires valid { () }
+
+/// FIPS 186-5 §6.4.2 521-bit `bits2int` + reduction mod `n`:
+/// - `digest.len <= 65` (including 64-byte SHA-512): zero-pad on the left to 66 bytes (no shift;
+///   value `< 2^520 < n`).
+/// - `digest.len >= 66`: take leftmost 66 bytes, right-shift the 66-byte big-endian integer by 7
+///   bits to retain the leftmost 521 bits, then subtract `n` once if `>= n`.
+priv fn p521_digest_to_n(digest: [u8]) -> [u64; 9] {
+    let e: [u64; 9] = [0u64; 9]
+    if digest.len <= 65u64 {
+        mont_load_be(mut e, digest)
+        return p521_n_trim(e)
+    }
+    let z: [u8; 66] = [0u8; 66]
+    for i: u64 in 0..66 { z[i] = digest[i] }
+    let idx: u64 = 65u64
+    while idx > 0u64 {
+        z[idx] = (z[idx] >> 7) | ((z[idx - 1u64] & 0x7fu8) << 1)
+        idx -= 1u64
+    }
+    z[0] = z[0] >> 7
+    p521_n_load66(z, mut e)
+    p521_n_trim(e)
+}
+
+/// Computes `s = k^-1 * (e + r * d) mod n` for ECDSA P-521 signing (`e, r < n`; `1 <= d, k < n`).
+/// Mirrors `p256_scalar_sign`: keeps the numerator ordinary and multiplies by `k^-1 * R mod n` so
+/// `Mont(k^-1 * R, e + r*d) = s` directly. Wipes all secret temporaries before return.
+priv fn p521_scalar_sign(e: [u64; 9], r: [u64; 9], d: [u8; 66], k: [u8; 66], mut s: [u64; 9]) {
+    let dn: [u64; 9] = [0u64; 9]
+    let kn: [u64; 9] = [0u64; 9]
+    p521_n_load66(d, mut dn)
+    p521_n_load66(k, mut kn)
+    let rm: [u64; 9] = [0u64; 9]
+    let rd: [u64; 9] = [0u64; 9]
+    let km: [u64; 9] = [0u64; 9]
+    let kinv: [u64; 9] = [0u64; 9]
+    p521_n_mul_into(r, P521_N_RR, mut rm)
+    p521_n_mul_into(rm, dn, mut rd)
+    let sum: [u64; 9] = p521_n_add(e, rd)
+    p521_n_mul_into(kn, P521_N_RR, mut km)
+    p521_n_inv_into(km, mut kinv)
+    p521_n_mul_into(kinv, sum, mut s)
+    p521_fe_wipe(mut dn)
+    p521_fe_wipe(mut kn)
+    p521_fe_wipe(mut rm)
+    p521_fe_wipe(mut rd)
+    p521_fe_wipe(mut sum)
+    p521_fe_wipe(mut km)
+    p521_fe_wipe(mut kinv)
+}
+
+// --- Public NIST P-521 APIs ---
+
+/// Whether `d` is a valid NIST P-521 private scalar (`1 <= d < n`). Wipes its parsed copy.
+pub fn p521_scalar_valid(d: [u8; 66]) -> bool {
+    let k: [u64; 9] = [0u64; 9]
+    p521_n_load66(d, mut k)
+    let valid: bool = p521_n_scalar_in_range(k) == 1u64
+    p521_fe_wipe(mut k)
+    valid
+}
+
+/// Writes the 133-byte uncompressed public point `d * G` (`0x04 || X || Y`) into `out` for a
+/// scalar `d` accepted by `p521_scalar_valid` (traps otherwise).
+pub fn p521_public_into(d: [u8; 66], mut out: [u8]) requires out.len == 133 {
+    p521_scalar_accepted(p521_scalar_valid(d))
+    let g: P521Point = p521_pt_gen()
+    let ax: [u64; 9] = [0u64; 9]
+    let ay: [u64; 9] = [0u64; 9]
+    p521_pt_mul(d, g, mut ax, mut ay)
+    p521_pt_wipe_drop(move g)
+    let raw: [u8; 66] = [0u8; 66]
+    out[0] = 0x04u8
+    p521_fe_to_be(ax, mut raw)
+    for i: u64 in 0..66 { out[1u64 + i] = raw[i] }
+    p521_fe_to_be(ay, mut raw)
+    for i: u64 in 0..66 { out[67u64 + i] = raw[i] }
+    zeroize_bytes(mut raw)
+    p521_fe_wipe(mut ax)
+    p521_fe_wipe(mut ay)
+}
+
+/// Appends the 133-byte uncompressed public point `d * G` to `out` for a valid scalar `d`.
+pub fn p521_public(d: [u8; 66], mut out: std.bytes.Bytes) {
+    let buf: [u8; 133] = [0u8; 133]
+    p521_public_into(d, mut buf)
+    out.push_bytes(buf)
+}
+
+/// Raw NIST P-521 ECDH (SEC 1 §3.3.1): writes the 66-byte big-endian x-coordinate of `d * peer`
+/// into `out` and returns `true`. If `peer` fails strict uncompressed point validation, wipes
+/// `out` and returns `false`. Traps if `d` is not accepted by `p521_scalar_valid`.
+pub fn p521_ecdh_raw_into(d: [u8; 66], peer: [u8], mut out: [u8; 66]) -> bool {
+    let q: P521Point = match p521_point_read(peer) {
+        .Some(pt) => pt
+        .None => {
+            zeroize_bytes(mut out)
+            return false
+        }
+    }
+    p521_scalar_accepted(p521_scalar_valid(d))
+    let ax: [u64; 9] = [0u64; 9]
+    let ay: [u64; 9] = [0u64; 9]
+    p521_pt_mul(d, q, mut ax, mut ay)
+    p521_pt_wipe_drop(move q)
+    p521_fe_to_be(ax, mut out)
+    p521_fe_wipe(mut ax)
+    p521_fe_wipe(mut ay)
+    true
+}
+
+/// ECDH (SEC 1 §3.3.1; RFC 8446 §7.4.2) on P-521 for a `d` accepted by `p521_scalar_valid`
+/// (traps otherwise): writes the x-coordinate of `d * peer` directly into `out`. `peer` is
+/// refused unless `p521_point_valid(peer)` (RFC 8446 §4.2.8.2), wiping `out` on error.
+pub fn p521_shared_into(d: [u8; 66], peer: [u8], mut out: Secret66) fails { BadKeyShare } {
+    if !p521_ecdh_raw_into(d, peer, mut out.bytes) {
+        out.zeroize()
+        fail BadKeyShare { group: Group.Secp521r1 }
+    }
+}
+
+/// Computes ECDH (SEC 1 §3.3.1; RFC 8446 §7.4.2) on P-521 for a `d` accepted by
+/// `p521_scalar_valid` (traps otherwise), the x-coordinate of `d * peer`, and returns it.
+pub fn p521_shared(d: [u8; 66], peer: [u8]) -> Secret66 fails { BadKeyShare } {
+    let s = Secret66.from_array([0u8; 66])
+    try {
+        p521_shared_into(d, peer, mut s)?
+    } catch {
+        err => {
+            s.wipe()
+            fail err
+        }
+    }
+    s
+}
+
+/// Whether `point` is a valid 133-byte uncompressed NIST P-521 point (`0x04 || X || Y`).
+pub fn p521_point_valid(point: [u8]) -> bool {
+    match p521_point_read(point) {
+        .Some(pt) => { p521_pt_wipe_drop(move pt); true }
+        .None => false
+    }
+}
+
+/// Public-input ECDSA P-521 raw verification (FIPS 186-5 §6.4.2) over uncompressed `point`,
+/// `digest`, and big-endian magnitudes `r_bytes`, `s_bytes` (`<= 66` bytes each).
+pub fn p521_verify_raw(point: [u8], digest: [u8], r_bytes: [u8], s_bytes: [u8]) -> bool {
+    if r_bytes.len > 66u64 || s_bytes.len > 66u64 { return false }
+    let rn: [u64; 9] = [0u64; 9]
+    let sn: [u64; 9] = [0u64; 9]
+    mont_load_be(mut rn, r_bytes)
+    mont_load_be(mut sn, s_bytes)
+    if p521_n_scalar_in_range(rn) == 0u64 || p521_n_scalar_in_range(sn) == 0u64 { return false }
+    let q: P521Point = match p521_point_read(point) {
+        .Some(pt) => pt
+        .None => return false
+    }
+    let e: [u64; 9] = p521_digest_to_n(digest)
+    let sm: [u64; 9] = [0u64; 9]
+    let wm: [u64; 9] = [0u64; 9]
+    let u1: [u64; 9] = [0u64; 9]
+    let u2: [u64; 9] = [0u64; 9]
+    p521_n_mul_into(sn, P521_N_RR, mut sm)
+    p521_n_inv_vt(sm, mut wm)
+    p521_n_mul_into(e, wm, mut u1)
+    p521_n_mul_into(rn, wm, mut u2)
+
+    let u1_be: [u8; 66] = [0u8; 66]
+    let u2_be: [u8; 66] = [0u8; 66]
+    p521_n_store66(u1, mut u1_be)
+    p521_n_store66(u2, mut u2_be)
+
+    let g: P521Point = p521_pt_gen()
+    let p1: P521Point = p521_pt_inf()
+    let p2: P521Point = p521_pt_inf()
+    let pt: P521Point = p521_pt_inf()
+    p521_pt_mul_proj(u1_be, g, mut p1)
+    p521_pt_mul_proj(u2_be, q, mut p2)
+    p521_pt_add(p1, p2, mut pt)
+    p521_pt_wipe_drop(move g)
+    p521_pt_wipe_drop(move q)
+    p521_pt_wipe_drop(move p1)
+    p521_pt_wipe_drop(move p2)
+
+    if p521_fe_is_zero(pt.z) == 1u64 {
+        p521_pt_wipe_drop(move pt)
+        return false
+    }
+    let zinv: [u64; 9] = [0u64; 9]
+    p521_fe_inv(pt.z, mut zinv)
+    let rx_fe: [u64; 9] = p521_fe_canon(p521_fe_mul(pt.x, zinv))
+    p521_pt_wipe_drop(move pt)
+    let rx_be: [u8; 66] = [0u8; 66]
+    p521_fe_to_be(rx_fe, mut rx_be)
+    let rx_n: [u64; 9] = [0u64; 9]
+    p521_n_load66(rx_be, mut rx_n)
+    mont_eq(p521_n_trim(rx_n), rn, 9)
+}

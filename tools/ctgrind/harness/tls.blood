@@ -24,9 +24,18 @@ priv const P384_PRIV: str = "f30763866da73e1b123af9a235efb3d1b3c087e35cead29c25d
 priv const P384_PUB: str = "04d08a4b3b194365b0f44b71ca952f81c50d61bc3cfad734c85fdc9f8e331b003c4f2f9595fa79db60c630bb65530602f921f033178801d448524a7c5595bcf5286191ed9d0b81647a91d55cdc07ff15781a20bb658612bc76d957533443672985"
 priv const P384_DIGEST: str = "38e3be8d455e6ba3e2b2907d5f3596638b9a18c2da6b308872733ae30f8dc41e5407a64430e0ca7d65b8cc875c1bac37"
 priv const P384_SIG: str = "306602310088b82d42add02ca93ff0b274629bd5f3a9abc6ba1345c97d4757d21558f2c7fe4bce07643da5eb7ded7863689c384d5c023100993c63422b06e09485faa1fa0e83d9081acf73ee1684f17608af383239598fefc0313bf599f33d2b84813a372d149bbd"
+priv const P521_PRIV: str = "00fad06daa62ba3b25d2fb40133da757205de67f5bb0018fee8c86e1b68c7e75caa896eb32f1f47c70855836a6d16fcc1466f6d8fbec67db89ec0c08b0e996b83538"
+priv const P521_PUB: str = "0401894550d0785932e00eaa23b694f213f8c3121f86dc97a04e5a7167db4e5bcd371123d46e45db6b5d5370a7f20fb633155d38ffa16d2bd761dcac474b9a2f5023a400493101c962cd4d2fddf782285e64584139c2f91b47f87ff82354d6630f746a28a0db25741b5b34a828008b22acc23f924faafbd4d33f81ea66956dfeaa2bfdfcf5"
+priv const P521_GEN: str = "0400c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650"
 
 priv fn hex48(s: str) -> [u8; 48] {
     let out: [u8; 48] = [0; 48]
+    fill_hex(mut out, s)
+    out
+}
+
+priv fn hex66(s: str) -> [u8; 66] {
+    let out: [u8; 66] = [0; 66]
     fill_hex(mut out, s)
     out
 }
@@ -416,6 +425,37 @@ priv fn check_tls_ec_basic() needs { CtgrindSys, std.sys.Stdio } {
     CtgrindSys.poison(mut zero384)
     assert CtgrindSys.unpoison_bool(tls.p384_scalar_valid(d384))
     assert !CtgrindSys.unpoison_bool(tls.p384_scalar_valid(zero384))
+
+    // P-521 scalar range check on a poisoned RFC 6979 A.2.7 key, zero, and `n`. Only the returned
+    // bool is unpoisoned; `p521_scalar_valid` branches on no scalar bit.
+    let d521 = hex66(P521_PRIV)
+    let zero521: [u8; 66] = [0; 66]
+    let n521 = hex66("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409")
+    CtgrindSys.poison(mut d521)
+    CtgrindSys.poison(mut zero521)
+    CtgrindSys.poison(mut n521)
+    assert CtgrindSys.unpoison_bool(tls.p521_scalar_valid(d521))
+    assert !CtgrindSys.unpoison_bool(tls.p521_scalar_valid(zero521))
+    assert !CtgrindSys.unpoison_bool(tls.p521_scalar_valid(n521))
+
+    // Poisoned Memcheck coverage of P-521 scalar multiplication is deferred to Phase 6
+    // declassification, alongside P-256/P-384: `p521_public_into` and `p521_shared_into` branch on
+    // `requires valid` over `d`, so they run here unpoisoned. `p521_scalar_valid` is poisoned above,
+    // and `p521_public`/`p521_shared` symbolic CT is tracked in `tools/binsec`.
+    let kat521 = hex66(P521_PRIV)
+    let pub521: [u8; 133] = [0; 133]
+    tls.p521_public_into(kat521, mut pub521)
+    assert std.enc.hex_str(pub521) == P521_PUB
+    let gen521: [u8; 133] = [0; 133]
+    fill_hex(mut gen521, P521_GEN)
+    let slot521 = tls.Secret66.from_array([0; 66])
+    let into_res = try tls.p521_shared_into(kat521, gen521, mut slot521)
+    let into_ok = into_res is .Ok(_)
+    let x521 = slot521.expose()
+    slot521.wipe()
+    std.mem.volatile_zero(mut kat521)
+    assert into_ok
+    assert std.enc.hex_str(x521) == std.enc.hex_str(pub521[1..67])
 
     // `ServerKey.ed25519` + `duplicate` + `sign` with poisoned 32-byte seed.
     let ed_seed = hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")

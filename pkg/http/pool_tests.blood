@@ -371,7 +371,18 @@ priv fn pt_hex(s: str) -> Vec<u8> {
 
 priv fn pt_make_tls_session(move roots: tls.TrustStore, seed: [u8; 32], now: std.time.Timestamp, server_hs: [u8]) -> tls.Session
     fails { tls.Error, tls.BadServerName } {
-    let cfg = tls.ClientConfig { server_name: tls.ServerName.parse("example.test")?, roots, alpn: [] }
+    let cfg = tls.ClientConfig {
+        server_name: tls.ServerName.parse("example.test")?,
+        roots,
+        alpn: [],
+        suites: [tls.CipherSuite.Aes128GcmSha256, tls.CipherSuite.Aes256GcmSha384, tls.CipherSuite.ChaCha20Poly1305Sha256],
+        groups: [tls.Group.X25519, tls.Group.Secp256r1],
+        sig_schemes: [
+            tls.SigScheme.EcdsaP256Sha256, tls.SigScheme.EcdsaP384Sha384, tls.SigScheme.Ed25519,
+            tls.SigScheme.RsaPssRsaeSha256, tls.SigScheme.RsaPssRsaeSha384, tls.SigScheme.RsaPssRsaeSha512,
+            tls.SigScheme.RsaPssPssSha256, tls.SigScheme.RsaPssPssSha384, tls.SigScheme.RsaPssPssSha512,
+        ],
+    }
     let wire = std.bytes.Bytes.new()
     let tx_hs = std.bytes.Bytes.new()
     let hs1 = match tls.TlsHandshake.client(move cfg, seed, now).step(mut wire, mut tx_hs)? {

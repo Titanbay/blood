@@ -158,8 +158,9 @@ Each `run` writes per-target files under `--out` (uploaded as an Actions artifac
   ChaCha20-Poly1305 `open` remain future work because they need a zero-allocation `open_into` and
   a declassified accept bit, and `AesGcmKey.new` and `AesGcmKey.prepare_hoisted` are already
   covered), additional
-  primitives in `pkg/tls` (`p256_scalar_valid`, `p384_scalar_valid`, `p256_public`, `p256_shared`,
-  `p384_public`, `p384_shared`, `hkdf_expand_label`, `derive_secret`, `wipe_tls_aead_chacha20`,
+  primitives in `pkg/tls` (`p256_scalar_valid`, `p384_scalar_valid`, `p521_scalar_valid`,
+  `p256_public`, `p256_shared`, `p384_public`, `p384_shared`, `p521_public`, `p521_shared`,
+  `hkdf_expand_label`, `derive_secret`, `wipe_tls_aead_chacha20`,
   `wipe_tls_sha{256,384,512}`, `wipe_tls_hmac_sha{256,384,512}`, `tls_halfconn_chacha20`,
   `tls_halfconn_rekey_{chacha20,aes128,aes256}`, `tls_halfconn_aes{128,256}`, and
   `tls_key_schedule_sha{256,384}` are already covered), full compression-path secret erasure — as well as software

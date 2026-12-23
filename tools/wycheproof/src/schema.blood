@@ -147,6 +147,13 @@ priv fn to_scalar48(xs: [u8]) -> Option<[u8; 48]> {
     .Some(out)
 }
 
+/// Left-pads a minimal or sign-prefixed big-endian scalar into 66 bytes; returns `None` if > 66B.
+priv fn to_scalar66(xs: [u8]) -> Option<[u8; 66]> {
+    let out: [u8; 66] = [0; 66]
+    if !scalar_into(xs, mut out) { return .None }
+    .Some(out)
+}
+
 priv fn has_flag(flags: Vec<str>, want: str) -> bool {
     for f in flags { if f == want { return true } }
     false

@@ -289,7 +289,7 @@ priv enum EcdhOutcome {
     BadScalar,
 }
 
-priv fn ecdh_compute(curve: tls.Curve, priv_b: [u8], peer: [u8], mut got: [u8; 48]) -> EcdhOutcome {
+priv fn ecdh_compute(curve: tls.Curve, priv_b: [u8], peer: [u8], mut got: [u8; 66]) -> EcdhOutcome {
     match curve {
         tls.Curve.P256 => {
             let d = match to_scalar32(priv_b) {
@@ -319,6 +319,23 @@ priv fn ecdh_compute(curve: tls.Curve, priv_b: [u8], peer: [u8], mut got: [u8; 4
                 let bytes: [u8; 48] = sec.expose()
                 sec.wipe()
                 for i in 0..48 { got[i] = bytes[i] }
+                std.mem.volatile_zero(mut bytes)
+                .Ok
+            } catch {
+                tls.BadKeyShare { .. } => .BadPeer
+            }
+        }
+        tls.Curve.P521 => {
+            let d = match to_scalar66(priv_b) {
+                .Some(s) => s,
+                .None => return .BadScalar,
+            }
+            defer std.mem.volatile_zero(mut d)
+            try {
+                let sec = tls.p521_shared(d, peer)?
+                let bytes: [u8; 66] = sec.expose()
+                sec.wipe()
+                for i in 0..66 { got[i] = bytes[i] }
                 std.mem.volatile_zero(mut bytes)
                 .Ok
             } catch {
@@ -372,14 +389,14 @@ priv fn run_ecdh(suite: str, curve: tls.Curve, want_curve: str, raw: [u8], want_
             let peer = hex_to_bytes(pub_hex) ?? { note_fail(mut c, suite, tc.tcId, "bad public hex"); continue }
             let priv_b = hex_to_bytes(tc.private) ?? { note_fail(mut c, suite, tc.tcId, "bad private hex"); continue }
             let want_b = hex_to_bytes(tc.shared) ?? { note_fail(mut c, suite, tc.tcId, "bad shared hex"); continue }
-            let got: [u8; 48] = [0; 48]
+            let got: [u8; 66] = [0; 66]
             defer std.mem.volatile_zero(mut got)
             let ok: bool = match ecdh_compute(curve, priv_b.view_of(), peer.view_of(), mut got) {
                 .Ok => true,
                 .BadPeer => false,
                 .BadScalar => { note_fail(mut c, suite, tc.tcId, "scalar out of ${curve.len()}-byte range"); continue }
             }
-            // TLS 1.3 `p256_shared` / `p384_shared` accept only uncompressed SEC1 points.
+            // TLS 1.3 `p256_shared` / `p384_shared` / `p521_shared` accept only uncompressed SEC1 points.
             ecdh_check_verdict(mut c, suite, tc, ok, got[0..curve.len()], want_b.view_of(), ECDH_REJECT_FLAGS, "compressed point accepted")
         }
     }
@@ -395,6 +412,10 @@ priv fn spki_ec_point(curve: tls.Curve, key: tls.PublicKey) -> Option<std.bytes.
         }
         tls.Curve.P384 => match key {
             tls.PublicKey.P384 { point } => .Some(point),
+            _ => .None,
+        }
+        tls.Curve.P521 => match key {
+            tls.PublicKey.P521 { point } => .Some(point),
             _ => .None,
         }
     }
@@ -422,7 +443,7 @@ priv fn run_ecdh_asn(suite: str, curve: tls.Curve, want_curve: str, raw: [u8], w
             let spki = hex_to_bytes(pub_hex) ?? { note_fail(mut c, suite, tc.tcId, "bad public hex"); continue }
             let priv_b = hex_to_bytes(tc.private) ?? { note_fail(mut c, suite, tc.tcId, "bad private hex"); continue }
             let want_b = hex_to_bytes(tc.shared) ?? { note_fail(mut c, suite, tc.tcId, "bad shared hex"); continue }
-            let got: [u8; 48] = [0; 48]
+            let got: [u8; 66] = [0; 66]
             defer std.mem.volatile_zero(mut got)
             let ok: bool = match parse_spki_key(spki.view_of()) {
                 .Rejected => false,

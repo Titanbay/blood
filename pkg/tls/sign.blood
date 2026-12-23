@@ -1,8 +1,8 @@
 /// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
 /// APIs will change.
 ///
-/// Deterministic ECDSA P-256 and P-384 signing (RFC 6979 and FIPS 186-5) over the constant-time
-/// ladder. No random source, clock or I/O: identical key and digest produce identical DER.
+/// Deterministic ECDSA P-256, P-384, and P-521 signing (RFC 6979 and FIPS 186-5) over the
+/// constant-time ladder. No random source, clock or I/O: identical key and digest produce identical DER.
 namespace tls;
 
 pub linear struct SignNonce { priv guard: WipeGuard, priv alg: HashAlg, priv k: [u8; 64], priv v: [u8; 64] }
@@ -18,12 +18,12 @@ priv fn sign_advance(mut st: SignNonce) {
 }
 
 /// RFC 6979 §3.2 d-g and h.3. Stages `V || separator || int2octets(x) || bits2octets(H(m))` in a
-/// wiped fixed stack buffer (at most 64 + 1 + 48 + 48 = 161 bytes) and calls one-shot `hmac_into`,
+/// wiped fixed stack buffer (at most 64 + 1 + 66 + 66 = 197 bytes) and calls one-shot `hmac_into`,
 /// avoiding both heap allocation and by-value `Hmac` state returns. Retries omit both suffixes.
 priv fn sign_nonce_update(mut st: SignNonce, separator: u8, x: [u8], h1: [u8])
-    requires x.len <= 48 && h1.len <= 48 {
+    requires x.len <= 66 && h1.len <= 66 {
     let n = st.alg.len()
-    let buf: [u8; 192] = [0; 192]
+    let buf: [u8; 256] = [0; 256]
     let next: [u8; 64] = [0; 64]
     defer zeroize_bytes(mut buf)
     defer zeroize_bytes(mut next)
@@ -47,7 +47,7 @@ priv fn sign_nonce_update(mut st: SignNonce, separator: u8, x: [u8], h1: [u8])
 /// Seeds a freshly constructed caller-owned `SignNonce` (`k = 0x00*`, `v = 0x01*`) in place so the
 /// 128-byte RFC 6979 `(K, V)` state is never returned by value through a callee return slot.
 priv fn SignNonce.seed_in_place(mut st: SignNonce, x: [u8], h1: [u8])
-    requires x.len <= 48 && h1.len <= 48 {
+    requires x.len <= 66 && h1.len <= 66 {
     sign_nonce_update(mut st, 0, x, h1)
     sign_nonce_update(mut st, 1, x, h1)
 }
@@ -83,6 +83,32 @@ priv fn SignNonce.next48_into(mut st: SignNonce, retry: bool, mut k: [u8; 48]) {
             filled += take
         }
         if p384_scalar_valid(k) { return }
+        zeroize_bytes(mut k)
+        sign_nonce_update(mut st, 0, "", "")
+    }
+}
+
+/// Writes the next accepted P-521 nonce straight into the caller's `k`, which the caller wipes.
+priv fn SignNonce.next66_into(mut st: SignNonce, retry: bool, mut k: [u8; 66]) {
+    if retry { sign_nonce_update(mut st, 0, "", "") }
+    let n = st.alg.len()
+    loop {
+        // RFC 6979 §3.2 h.1-h.3: gather 66 bytes (528 bits) of V blocks, then shift right by 7 bits
+        // to keep the leftmost qlen = 521 bits.
+        let filled: u64 = 0
+        while filled < 66 {
+            sign_advance(mut st)
+            let take: u64 = if 66 - filled < n { 66 - filled } else { n }
+            for i in 0..take { k[filled + i] = st.v[i] }
+            filled += take
+        }
+        let i: u64 = 65
+        while i > 0 {
+            k[i] = (k[i] >> 7) | (k[i - 1] << 1)
+            i -= 1
+        }
+        k[0] >>= 7
+        if p521_scalar_valid(k) { return }
         zeroize_bytes(mut k)
         sign_nonce_update(mut st, 0, "", "")
     }
@@ -256,5 +282,76 @@ priv fn ecdsa_p384_sign_inner(d: [u8; 48], digest: [u8], force_retry: bool, mut 
         zeroize_bytes(mut k)
         ec_wipe_int(mut r)
         ec_wipe_int(mut s)
+    }
+}
+
+/// Signs `digest` with P-521 private scalar `d`, returning strict DER (short-form when body < 128B,
+/// long-form `0x81, len` when body >= 128B). The nonce is RFC 6979 using the hash matching
+/// `digest.len` (SHA-512 for 64 B, SHA-384 for 48 B, SHA-256 otherwise). Wipes all secret locals.
+pub fn ecdsa_p521_sign(d: [u8; 66], digest: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(139)
+    ecdsa_p521_sign_inner(d, digest, false, mut out)
+    out.into_vec()
+}
+
+priv fn ecdsa_p521_sign_into(d: [u8; 66], digest: [u8], mut out: std.bytes.Bytes) {
+    ecdsa_p521_sign_inner(d, digest, false, mut out)
+}
+
+priv fn ecdsa_p521_sign_inner(d: [u8; 66], digest: [u8], force_retry: bool, mut out: std.bytes.Bytes) {
+    p521_scalar_accepted(p521_scalar_valid(d))
+    let e: [u64; 9] = p521_digest_to_n(digest)
+    let h1: [u8; 66] = [0; 66]
+    p521_n_store66(e, mut h1)
+    let nonce = SignNonce { guard: WipeGuard.new(), alg: sign_alg_for_digest(digest.len), k: [0; 64], v: [1; 64] }
+    SignNonce.seed_in_place(mut nonce, d, h1)
+    let retry: bool = false
+    let forced: bool = force_retry
+    let k: [u8; 66] = [0; 66]
+    loop {
+        SignNonce.next66_into(mut nonce, retry, mut k)
+        retry = true
+        let g: P521Point = p521_pt_gen()
+        let rx_fe: [u64; 9] = [0; 9]
+        let ry_fe: [u64; 9] = [0; 9]
+        p521_pt_mul(k, g, mut rx_fe, mut ry_fe)
+        p521_pt_wipe_drop(move g)
+        let rx_be: [u8; 66] = [0; 66]
+        p521_fe_to_be(rx_fe, mut rx_be)
+        p521_fe_wipe(mut rx_fe)
+        p521_fe_wipe(mut ry_fe)
+        let r_raw: [u64; 9] = [0; 9]
+        p521_n_load66(rx_be, mut r_raw)
+        let r: [u64; 9] = p521_n_trim(r_raw)
+        zeroize_bytes(mut rx_be)
+        p521_fe_wipe(mut r_raw)
+        let s: [u64; 9] = [0; 9]
+        p521_scalar_sign(e, r, d, k, mut s)
+        let rejected: bool = (mont_is_zero(r, 9) | mont_is_zero(s, 9)) != 0 || forced
+        forced = false
+        if !rejected {
+            let rb: [u8; 66] = [0; 66]
+            let sb: [u8; 66] = [0; 66]
+            p521_n_store66(r, mut rb)
+            p521_n_store66(s, mut sb)
+            out.reserve(139)
+            let body: u64 = xw_open(mut out, DER_SEQUENCE)
+            sign_der_integer(mut out, rb)
+            sign_der_integer(mut out, sb)
+            xw_close(mut out, body)
+            zeroize_bytes(mut rb)
+            zeroize_bytes(mut sb)
+            zeroize_bytes(mut k)
+            zeroize_bytes(mut h1)
+            p521_fe_wipe(mut e)
+            p521_fe_wipe(mut r)
+            p521_fe_wipe(mut s)
+            nonce.zeroize()
+            nonce.disarm()
+            return
+        }
+        zeroize_bytes(mut k)
+        p521_fe_wipe(mut r)
+        p521_fe_wipe(mut s)
     }
 }

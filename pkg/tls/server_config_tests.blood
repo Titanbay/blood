@@ -244,7 +244,7 @@ test "configured group order and SNI name validation are enforced" {
     let shared: SharedServerConfig = srv_share_config(move cfg)
     let shares = ServerShares { x25519: .Some(HsReader { at: 0, end: 32 }), p256: .Some(HsReader { at: 32, end: 97 }) }
     let chosen: (Group, Option<HsReader>) = try {
-        srv_choose_group(shared, true, true, shares)?
+        srv_choose_group(shared, true, true, false, false, shares)?
     } catch {
         err => {
             srv_wipe_shared_config(move shared)
@@ -402,10 +402,10 @@ priv fn sct_config_with_groups(move groups: Vec<Group>) -> ServerConfig {
     cfg
 }
 
-priv fn sct_group_outcome(move cfg: ServerConfig, x: bool, p: bool, shares: ServerShares) -> Result<(Group, Option<HsReader>), RuleBroken> {
+priv fn sct_group_outcome(move cfg: ServerConfig, x: bool, p: bool, p384: bool, p521: bool, shares: ServerShares) -> Result<(Group, Option<HsReader>), RuleBroken> {
     let shared: SharedServerConfig = srv_share_config(move cfg)
     let result: Result<(Group, Option<HsReader>), RuleBroken> = try {
-        Result.Ok(srv_choose_group(shared, x, p, shares)?)
+        Result.Ok(srv_choose_group(shared, x, p, p384, p521, shares)?)
     } catch {
         err => Result.Err(err)
     }
@@ -439,7 +439,7 @@ test "group selection matches values and honors config order for every share sha
                     if group == Group.X25519 && x && shares.x25519 is Option.Some { expected = Option.Some(group) }
                     if group == Group.Secp256r1 && p && shares.p256 is Option.Some { expected = Option.Some(group) }
                 }
-                let outcome: Result<(Group, Option<HsReader>), RuleBroken> = sct_group_outcome(sct_config_with_groups(config.clone()), x, p, shares)
+                let outcome: Result<(Group, Option<HsReader>), RuleBroken> = sct_group_outcome(sct_config_with_groups(config.clone()), x, p, false, false, shares)
                 if expected is Option.Some(group) {
                     let .Ok((actual, share)) = outcome else { fail RuleBroken { rule: .NoCommonGroup } }
                     let .Some(selected) = share else { fail RuleBroken { rule: .BadKeyShare } }

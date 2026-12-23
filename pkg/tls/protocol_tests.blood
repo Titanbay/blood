@@ -3,10 +3,10 @@ namespace tls
 
 test "both roles agree and clear the private scalar on success, bad length and invalid point" {
     let seed: [u8; 32] = [0x29; 32]
-    let zeros: [u8; 65] = [0; 65]
+    let zeros: [u8; 133] = [0; 133]
     for group in GROUPS {
-        let client: [u8; 32] = [0; 32]
-        let server: [u8; 32] = [0; 32]
+        let client: [u8; 66] = [0; 66]
+        let server: [u8; 66] = [0; 66]
         hs_private_into(seed, group, .Client, mut client)
         hs_private_into(seed, group, .Server, mut server)
         assert !std.crypto.ct_eq(client, server)
@@ -14,7 +14,7 @@ test "both roles agree and clear the private scalar on success, bad length and i
         let b = std.bytes.Bytes.new()
         hs_push_share(client, group, mut a)
         hs_push_share(server, group, mut b)
-        let left = Secret32.from_array([0; 32])
+        let left = SharedSecret.from_slice([])
         try {
             hs_shared_into(mut client, group, b.view_of(), mut left)?
         } catch {
@@ -23,9 +23,9 @@ test "both roles agree and clear the private scalar on success, bad length and i
                 fail err
             }
         }
-        let expected = left.expose()
+        let (expected_buf, expected_len) = left.expose()
         left.wipe()
-        let right = Secret32.from_array([0; 32])
+        let right = SharedSecret.from_slice([])
         try {
             hs_shared_into(mut server, group, a.view_of(), mut right)?
         } catch {
@@ -34,14 +34,15 @@ test "both roles agree and clear the private scalar on success, bad length and i
                 fail err
             }
         }
-        let actual = right.expose()
+        let (actual_buf, actual_len) = right.expose()
         right.wipe()
-        assert std.crypto.ct_eq(expected, actual)
-        assert std.crypto.ct_eq(client, zeros[0..32]) && std.crypto.ct_eq(server, zeros[0..32])
+        assert expected_len == actual_len
+        assert std.crypto.ct_eq(expected_buf[0..expected_len.to_u64()], actual_buf[0..actual_len.to_u64()])
+        assert std.crypto.ct_eq(client, zeros[0..66]) && std.crypto.ct_eq(server, zeros[0..66])
         for n in [group.share_len() - 1, group.share_len()] {
-            let private: [u8; 32] = [0; 32]
+            let private: [u8; 66] = [0; 66]
             hs_private_into(seed, group, .Client, mut private)
-            let unexpected = Secret32.from_array([0; 32])
+            let unexpected = SharedSecret.from_slice([])
             let refused = try {
                 hs_shared_into(mut private, group, zeros[0..n], mut unexpected)?
                 false
@@ -49,7 +50,7 @@ test "both roles agree and clear the private scalar on success, bad length and i
                 RuleBroken { rule } => rule == Rule.BadKeyShare
             }
             unexpected.wipe()
-            assert refused && std.crypto.ct_eq(private, zeros[0..32])
+            assert refused && std.crypto.ct_eq(private, zeros[0..66])
         }
     }
 }

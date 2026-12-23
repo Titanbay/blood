@@ -40,6 +40,17 @@ test "hex and scalar decoding helpers handle edge inputs" {
     let padded_33: [u8; 33] = [0u8; 33]
     padded_33[32] = 7
     assert to_scalar32(padded_33) is .Some
+
+    let sc66 = to_scalar66([0u8, 1u8, 2u8])
+    assert sc66 is .Some
+    if sc66 is .Some(arr) {
+        assert arr[0] == 0 && arr[64] == 1 && arr[65] == 2
+    }
+    let too_long66: [u8; 67] = [1u8; 67]
+    assert to_scalar66(too_long66) is .None
+    let padded_67: [u8; 67] = [0u8; 67]
+    padded_67[66] = 7
+    assert to_scalar66(padded_67) is .Some
 }
 
 test "aes-gcm and chacha20-poly1305 inline vectors and skips" {

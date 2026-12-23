@@ -52,8 +52,8 @@ priv fn sht_drive(move first: ServerHandshake, client: [u8], chunk: u64, mut rx:
     }
 }
 
-priv fn sht_exchange_with(chunk: u64, move suites: Vec<CipherSuite>, move groups: Vec<Group>, want_suite: CipherSuite, want_group: Group, reject_ticket: bool, identity: u8) needs { std.test.Asserts } fails { Error, ServerConfigError } {
-    let listener: TlsServer = if identity == 1 { sht_server_p256(move suites, move groups)? } else { sht_server_with(move suites, move groups)? }
+priv fn sht_exchange_groups_hrr(chunk: u64, move suites: Vec<CipherSuite>, move client_groups: Vec<Group>, move server_groups: Vec<Group>, want_suite: CipherSuite, want_group: Group, reject_ticket: bool, identity: u8) -> bool needs { std.test.Asserts } fails { Error, ServerConfigError } {
+    let listener: TlsServer = if identity == 1 { sht_server_p256(move suites, move server_groups)? } else { sht_server_with(move suites, move server_groups)? }
     let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
     listener.close()
     let rx_c = std.bytes.Bytes.new()
@@ -61,8 +61,10 @@ priv fn sht_exchange_with(chunk: u64, move suites: Vec<CipherSuite>, move groups
     let tx_c = std.bytes.Bytes.new()
     let tx_s = std.bytes.Bytes.new()
 
+    let client_cfg: ClientConfig = hs_plain_cfg(if identity == 1 { [SHT_P256_ROOT] } else { [SHT_ROOT] })
+    if client_groups.len() > 0 { client_cfg.groups = client_groups }
     let client_progress_first: Progress = try {
-        (if identity == 1 { sht_client_p256() } else { sht_client() }).step(mut rx_c, mut tx_c)?
+        TlsHandshake.client(client_cfg, hex32(SHT_CLIENT_SEED), sht_now()).step(mut rx_c, mut tx_c)?
     } catch {
         err => {
             let _ = server_first.abort()
@@ -102,9 +104,11 @@ priv fn sht_exchange_with(chunk: u64, move suites: Vec<CipherSuite>, move groups
             fail err
         }
     }
+    let saw_hrr: bool = false
     let client: Session = match client_progress {
         Progress.Established { session, .. } => session
         Progress.NeedMore { hs: client_retry } => {
+            saw_hrr = true
             // One HRR means one more server flight before client Finished (RFC 8446 §4.1.4).
             tx_s.clear()
             let retry_progress: ServerProgress = try {
@@ -199,10 +203,19 @@ priv fn sht_exchange_with(chunk: u64, move suites: Vec<CipherSuite>, move groups
     }
     client.abort()
     server.abort()
+    saw_hrr
+}
+
+priv fn sht_exchange_groups(chunk: u64, move suites: Vec<CipherSuite>, move client_groups: Vec<Group>, move server_groups: Vec<Group>, want_suite: CipherSuite, want_group: Group, reject_ticket: bool, identity: u8) needs { std.test.Asserts } fails { Error, ServerConfigError } {
+    let _ = sht_exchange_groups_hrr(chunk, move suites, move client_groups, move server_groups, want_suite, want_group, reject_ticket, identity)?
+}
+
+priv fn sht_exchange_with(chunk: u64, move suites: Vec<CipherSuite>, move groups: Vec<Group>, want_suite: CipherSuite, want_group: Group, reject_ticket: bool, identity: u8) needs { std.test.Asserts } fails { Error, ServerConfigError } {
+    sht_exchange_groups(chunk, move suites, [], move groups, want_suite, want_group, reject_ticket, identity)?
 }
 
 priv fn sht_exchange(chunk: u64) needs { std.test.Asserts } fails { Error, ServerConfigError } {
-    sht_exchange_with(chunk, [], [], CipherSuite.Aes128GcmSha256, Group.X25519, false, 0)?
+    sht_exchange_with(chunk, [CipherSuite.Aes128GcmSha256], [], CipherSuite.Aes128GcmSha256, Group.X25519, false, 0)?
 }
 
 test "a Blood client and server complete a fragmented TLS 1.3 handshake" {
@@ -214,19 +227,39 @@ test "a Blood client and server exchange application data" {
 }
 
 test "a server refuses a client NewSessionTicket" {
-    sht_exchange_with(100000, [], [], CipherSuite.Aes128GcmSha256, Group.X25519, true, 0)?
+    sht_exchange_with(100000, [CipherSuite.Aes128GcmSha256], [], CipherSuite.Aes128GcmSha256, Group.X25519, true, 0)?
 }
 
 test "an in-repo P-256 handshake uses HRR and ECDSA" {
     sht_exchange_with(100000, [CipherSuite.Aes128GcmSha256], [Group.Secp256r1], CipherSuite.Aes128GcmSha256, Group.Secp256r1, false, 1)?
 }
 
-test "all suites and groups complete; P-256 uses one HRR" {
+test "all suites and groups complete; P-256, P-384, and P-521 use one HRR" {
     for suite in SUITES {
         for group in GROUPS {
-            sht_exchange_with(100000, [suite], [group], suite, group, false, 0)?
+            sht_exchange_groups(100000, [suite], [Group.X25519, Group.Secp256r1, Group.Secp384r1, Group.Secp521r1], [group], suite, group, false, 0)?
         }
     }
+}
+
+test "a P-384 direct handshake completes without HRR" {
+    let hrr: bool = sht_exchange_groups_hrr(100000, [CipherSuite.Aes256GcmSha384], [Group.Secp384r1], [Group.Secp384r1], CipherSuite.Aes256GcmSha384, Group.Secp384r1, false, 0)?
+    assert !hrr
+}
+
+test "a client offering X25519 and P-384 negotiates P-384 via HRR" {
+    let hrr: bool = sht_exchange_groups_hrr(100000, [CipherSuite.Aes256GcmSha384], [Group.X25519, Group.Secp384r1], [Group.Secp384r1], CipherSuite.Aes256GcmSha384, Group.Secp384r1, false, 0)?
+    assert hrr
+}
+
+test "a P-521 direct handshake completes without HRR" {
+    let hrr: bool = sht_exchange_groups_hrr(100000, [CipherSuite.Aes256GcmSha384], [Group.Secp521r1], [Group.Secp521r1], CipherSuite.Aes256GcmSha384, Group.Secp521r1, false, 0)?
+    assert !hrr
+}
+
+test "a client offering X25519 and P-521 negotiates P-521 via HRR" {
+    let hrr: bool = sht_exchange_groups_hrr(100000, [CipherSuite.Aes256GcmSha384], [Group.X25519, Group.Secp521r1], [Group.Secp521r1], CipherSuite.Aes256GcmSha384, Group.Secp521r1, false, 0)?
+    assert hrr
 }
 
 test "the server flight replays byte for byte from the same seed" {
@@ -283,6 +316,26 @@ priv fn sht_parse(msg: [u8]) -> ShtParse {
 priv fn sht_hello() -> Vec<u8> {
     let record: Vec<u8> = hex(HS_B_CLIENT_HELLO)
     std.slice.to_vec(record.view_of()[5..record.len()])
+}
+
+/// `sht_hello` with ChaCha20-Poly1305 offered first, then AES-128 and AES-256.
+priv fn sht_chacha_first() -> Vec<u8> {
+    let hello: Vec<u8> = sht_hello()
+    let order: [u8; 6] = [0x13, 0x03, 0x13, 0x01, 0x13, 0x02]
+    for i: u64 in 0..6 { hello[73 + i] = order[i] }
+    hello
+}
+
+/// The suite `srv_read_client_hello` picks from `hello` for a server configured with `suites` (empty
+/// for its default preference), or `None` when it refuses the hello.
+priv fn sht_suite_picked(move suites: Vec<CipherSuite>, hello: [u8]) -> Option<CipherSuite> {
+    let cfg: SharedServerConfig = srv_share_config(ServerConfig { identities: [ServerIdentity { chain: [], key: ServerKey.ed25519(hex32(SHT_KEY)), names: ["example.test"] }], fallback: Option.Some(0), suites })
+    let picked: Option<CipherSuite> = try {
+        let ch: ServerClientHello = srv_read_client_hello(cfg, hello, .None)?
+        Option.Some(ch.suite)
+    } catch { _ => Option.None }
+    srv_wipe_shared_config(move cfg)
+    picked
 }
 
 /// Appends an extension to the fixed ClientHello prefix; its extensions start at byte 83.
@@ -356,6 +409,22 @@ test "padding extension bytes are all zero or decode_error" {
     assert error.alert() == Option.Some(Alert.DecodeError)
 }
 
+test "a server with no suites configured answers a ChaCha20-first client with ChaCha20" {
+    let hello: Vec<u8> = sht_chacha_first()
+    assert sht_suite_picked([], hello.view_of()) == Option.Some(CipherSuite.ChaCha20Poly1305Sha256)
+}
+
+test "a server with no suites configured answers any other client with the first of default_suites()" {
+    let hello: Vec<u8> = sht_hello()
+    let d: [CipherSuite; 3] = default_suites()
+    assert sht_suite_picked([], hello.view_of()) == Option.Some(d[0])
+}
+
+test "a server's configured suites lead, whatever order the client offers" {
+    let hello: Vec<u8> = sht_chacha_first()
+    assert sht_suite_picked([CipherSuite.Aes256GcmSha384, CipherSuite.ChaCha20Poly1305Sha256], hello.view_of()) == Option.Some(CipherSuite.Aes256GcmSha384)
+}
+
 /// A server that has sent its flight and is waiting for the client Finished.
 priv fn sht_waiting() -> (ServerHandshake, std.bytes.Bytes) fails { Error, ServerConfigError } {
     let client_rx = std.bytes.Bytes.new()
@@ -397,6 +466,7 @@ priv fn sht_forged_finished(move flight: ServerFlight, app_data: bool, mut rx: s
 
 priv fn sht_forged_with_flight(move flight: ServerFlight, app_data: bool) -> Error needs { std.test.Asserts } fails { RuleBroken } {
     let app_write_secret: [u8; 48] = flight.write_secret
+    let suite: CipherSuite = flight.suite
     let rx = std.bytes.Bytes.new()
     let hs: ServerHandshake = sht_forged_finished(move flight, app_data, mut rx)
     let tx = std.bytes.Bytes.new()
@@ -417,7 +487,7 @@ priv fn sht_forged_with_flight(move flight: ServerFlight, app_data: bool) -> Err
         assert outcome == Error.Protocol { rule: Rule.BadFinished, at: Phase.Finished }
     }
     assert tx.len() > 0
-    let reader = HalfConn.from_secret(CipherSuite.Aes128GcmSha256, app_write_secret[0..32])
+    let reader = HalfConn.from_secret(suite, app_write_secret[0..suite.hash().len()])
     let alert_plain = std.bytes.Bytes.new()
     let opened: RecordKind = try {
         reader.open(tx.view_of(), mut alert_plain)?

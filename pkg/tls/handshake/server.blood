@@ -147,6 +147,7 @@ priv fn srv_ee_len(sni_matched: bool, alpn: Option<str>) -> u64 {
 priv fn srv_protected_cap(sni_matched: bool, alpn: Option<str>, scheme: SigScheme, hash_len: u64, cert_count: u64, cert_bytes: u64) -> u64 {
     let sig_cap: u64 = match scheme {
         .RsaPssRsaeSha256 | .RsaPssRsaeSha384 | .RsaPssRsaeSha512 | .RsaPssPssSha256 | .RsaPssPssSha384 | .RsaPssPssSha512 => 520
+        .EcdsaP521Sha512 => 148
         .EcdsaP384Sha384 => 112
         .EcdsaP256Sha256 => 80
         .Ed25519 => 72
@@ -162,11 +163,11 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     let group = ch.group
     let offered = ch.share ?? fail RuleBroken { rule: .BadKeyShare }
     let share = client_msg[offered.at..offered.end]
-    let private: [u8; 32] = [0; 32]
+    let private: [u8; 66] = [0; 66]
     hs_private_into(hello.seed, group, .Server, mut private)
-    let public_buf: [u8; 65] = [0; 65]
+    let public_buf: [u8; 133] = [0; 133]
     let public_len: u64 = hs_share_into(private, group, mut public_buf)
-    let shared = Secret32.from_array([0u8; 32])
+    let shared = SharedSecret.from_slice([])
     try {
         hs_shared_into(mut private, group, share, mut shared)?
     } catch {
@@ -193,7 +194,7 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     transcript.update(client_msg)
     transcript.update(tx.view_of()[sh_body..tx.len()])
     let schedule = KeySchedule.early(suite.hash())
-    hs_enter_handshake(mut schedule, mut shared)
+    hs_enter_handshake_shared(mut schedule, mut shared)
     shared.wipe()
 
     let client_hs_secret: [u8; 48] = [0; 48]

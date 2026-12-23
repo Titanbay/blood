@@ -6,7 +6,8 @@ pub fn hs_now() -> std.time.Timestamp { std.time.Timestamp { ns: X509_NOW * 1000
 pub fn hs_at(seconds: i64) -> std.time.Timestamp { std.time.Timestamp { ns: seconds * 1000000000 } }
 
 /// A client's configuration: who it means to reach, the anchors (certificates in hex) and the
-/// ALPN names it offers.
+/// ALPN names it offers. Its suites, groups and signature schemes are the orders the recorded
+/// exchanges were made with, so they hold whatever `default_suites()` or `GROUPS` become.
 pub fn hs_cfg(move name: ServerName, roots: Vec<str>, move alpn: Vec<str>) -> ClientConfig {
     let store = TrustStore.new()
     for r in roots {
@@ -17,7 +18,16 @@ pub fn hs_cfg(move name: ServerName, roots: Vec<str>, move alpn: Vec<str>) -> Cl
         } catch { CertRejected { .. } => false }
         hs_anchor_added(added)
     }
-    ClientConfig { server_name: name, roots: store, alpn }
+    ClientConfig {
+        server_name: name, roots: store, alpn,
+        suites: [CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384, CipherSuite.ChaCha20Poly1305Sha256],
+        groups: [Group.X25519, Group.Secp256r1],
+        sig_schemes: [
+            SigScheme.EcdsaP256Sha256, SigScheme.EcdsaP384Sha384, SigScheme.Ed25519,
+            SigScheme.RsaPssRsaeSha256, SigScheme.RsaPssRsaeSha384, SigScheme.RsaPssRsaeSha512,
+            SigScheme.RsaPssPssSha256, SigScheme.RsaPssPssSha384, SigScheme.RsaPssPssSha512,
+        ],
+    }
 }
 
 /// An anchor of the test PKI that does not parse is a mistake in the test itself, and stops it.
@@ -103,6 +113,35 @@ pub fn hs_hello_is(move cfg: ClientConfig, seed: str, group: Group, cookie: str,
     holds_hex(out, want)
 }
 
+/// The error a client with `cfg` ends with when the server bytes `server` (hex) follow its first
+/// ClientHello, which is not checked: its failure, or `Truncated` at the phase it waits in once it
+/// has taken every byte.
+priv fn hs_error_of(move cfg: ClientConfig, seed: str, server: str) -> Error {
+    let bytes: Vec<u8> = hex(server)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    try {
+        match hs_drive(TlsHandshake.client(cfg, hex32(seed), hs_now()), bytes.view_of(), 100000, mut rx, mut tx)? {
+            Progress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            Progress.Established { session, peer } => {
+                session.abort()
+                Error.Truncated { at: Phase.Connected }
+            }
+        }
+    } catch { err => err }
+}
+
+/// Whether `hs_start` refuses `cfg` as a ClientHello it cannot send, writing nothing to the transport.
+priv fn hs_start_refuses(move cfg: ClientConfig) -> bool {
+    let tx = std.bytes.Bytes.new()
+    let got: Error = try {
+        let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(move cfg), seed: hex32(HS_B_SEED), now: hs_now() }, mut tx)?
+        let _ = hs_end_sent(move sent)
+        Error.Truncated { at: Phase.Connected }
+    } catch { err => err }
+    got == Error.Protocol { rule: Rule.IllegalParameter, at: Phase.ClientHello } && holds_hex(tx, "")
+}
+
 test "a handshake's random bytes are HKDF-Expand of its seed (RFC 5869 §2.3)" {
     let seed: [u8; 32] = hex32("a2b8478c962f4d465fcd895b322a03e219ecea6ed9de98abb1051f04b0e400f7")
     assert is_hex32(seed_bytes(seed, "client random"), "afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d")
@@ -124,6 +163,86 @@ test "ClientHello is the same bytes for the same plan" {
     assert hs_hello_is(hs_cfg(ServerName.Dns { name: "example.test" }, [], ["h2"]), "a2b8478c962f4d465fcd895b322a03e219ecea6ed9de98abb1051f04b0e400f7", Group.Secp256r1, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d14", "010001150303afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d20ac383512560fcd5fd463df826ae10c76e56b2f6f699087419820472f6eeb9c860006130113021303010000c600000011000f00000c6578616d706c652e74657374002b0003020304000a00060004001d0017000d001a00180403050308070804080508060809080a080b04010501060100330047004500170041044e555cc85d2ca7d7d6ab8f3a540a03ac473259a78b2cf17686f1a3aeb24794b366332a24cb53290b9f135d089d3212e2eee2c7589e7b70923597c7d31c2a3d71001000050003026832002c002a0028030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d14")
 }
 
+test "ClientHello offers cfg.suites in their order, and default_suites() when it names none" {
+    // The first recorded hello with its suites rotated: ChaCha20 first, then AES-128 and AES-256.
+    let cfg: ClientConfig = hs_cfg(ServerName.Dns { name: "example.test" }, [], ["h2", "http/1.1"])
+    cfg.suites = [CipherSuite.ChaCha20Poly1305Sha256, CipherSuite.Aes128GcmSha256, CipherSuite.Aes256GcmSha384]
+    assert hs_hello_is(move cfg, "4bd88e98e200e5672a5a19ac409470410b4a2b6eab35358ae993bc58fd792250", Group.X25519, "", "010000cf030323bedc3af714e045a46a4897d6be23c87a94d296a5a62b3767aeaafff712d6e42070cc03ea6e1a6d3bf368636c027e722aaf083b28d776b60a44ff33efaec7fc2800061303130113020100008000000011000f00000c6578616d706c652e74657374002b0003020304000a00060004001d0017000d001a00180403050308070804080508060809080a080b040105010601003300260024001d00200a9aac1ae1ce08d9b8d945f9d78ced2f1c312059167087733c30eed4ae98a1040010000e000c02683208687474702f312e31")
+    // Naming no suites offers default_suites(), in its order.
+    let d: [CipherSuite; 3] = default_suites()
+    let unset = ClientConfig { server_name: ServerName.Dns { name: "example.test" }, roots: TrustStore.new() }
+    let listed = ClientConfig { server_name: ServerName.Dns { name: "example.test" }, roots: TrustStore.new(), suites: [d[0], d[1], d[2]] }
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let plan_a = HelloPlan { cfg: hs_config(move unset), seed: hex32(HS_B_SEED), now: hs_now() }
+    let plan_b = HelloPlan { cfg: hs_config(move listed), seed: hex32(HS_B_SEED), now: hs_now() }
+    client_hello(plan_a, GROUPS[0], "", mut a)
+    client_hello(plan_b, GROUPS[0], "", mut b)
+    hs_end_plan(move plan_a)
+    hs_end_plan(move plan_b)
+    assert a.len() > 0 && a.view_of().eq(b.view_of())
+}
+
+test "cfg.groups leads with the group that gets the first key share, in supported_groups order" {
+    // The recorded P-256 hello with its cookie, with supported_groups listing P-256 before X25519.
+    let cfg: ClientConfig = hs_cfg(ServerName.Dns { name: "example.test" }, [], ["h2"])
+    cfg.groups = [Group.Secp256r1, Group.X25519]
+    assert hs_hello_is(move cfg, "a2b8478c962f4d465fcd895b322a03e219ecea6ed9de98abb1051f04b0e400f7", Group.Secp256r1, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d14", "010001150303afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d20ac383512560fcd5fd463df826ae10c76e56b2f6f699087419820472f6eeb9c860006130113021303010000c600000011000f00000c6578616d706c652e74657374002b0003020304000a000600040017001d000d001a00180403050308070804080508060809080a080b04010501060100330047004500170041044e555cc85d2ca7d7d6ab8f3a540a03ac473259a78b2cf17686f1a3aeb24794b366332a24cb53290b9f135d089d3212e2eee2c7589e7b70923597c7d31c2a3d71001000050003026832002c002a0028030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d14")
+    // A handshake under the same configuration starts with that group's share.
+    let g: ClientConfig = hs_plain_cfg([])
+    g.groups = [Group.Secp256r1, Group.X25519]
+    let tx = std.bytes.Bytes.new()
+    let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(move g), seed: hex32(HS_B_SEED), now: hs_now() }, mut tx)?
+    assert sent.group == Group.Secp256r1
+    let _ = hs_end_sent(move sent)
+}
+
+test "a configuration that names a suite or a group twice is refused before anything is sent, and P-384 is accepted" {
+    let twice_suite: ClientConfig = hs_plain_cfg([])
+    twice_suite.suites = [CipherSuite.Aes128GcmSha256, CipherSuite.Aes128GcmSha256]
+    let twice_group: ClientConfig = hs_plain_cfg([])
+    twice_group.groups = [Group.Secp256r1, Group.Secp256r1]
+    let p384: ClientConfig = hs_plain_cfg([])
+    p384.groups = [Group.Secp384r1, Group.X25519]
+    let once: ClientConfig = hs_plain_cfg([])
+    once.groups = [Group.Secp256r1, Group.X25519]
+    let twice_suite_hs = hs_config(twice_suite.clone())
+    assert !hs_cfg_valid(twice_suite_hs, Group.X25519)
+    hs_release_config(move twice_suite_hs)
+    let twice_group_hs = hs_config(twice_group.clone())
+    assert !hs_cfg_valid(twice_group_hs, Group.Secp256r1)
+    hs_release_config(move twice_group_hs)
+    let p384_hs = hs_config(p384.clone())
+    assert hs_cfg_valid(p384_hs, Group.Secp384r1)
+    hs_release_config(move p384_hs)
+    let once_hs = hs_config(move once)
+    assert hs_cfg_valid(once_hs, Group.Secp256r1)
+    hs_release_config(move once_hs)
+    assert hs_start_refuses(move twice_suite)
+    assert hs_start_refuses(move twice_group)
+    let tx = std.bytes.Bytes.new()
+    let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(move p384), seed: hex32(HS_B_SEED), now: hs_now() }, mut tx)?
+    assert sent.group == Group.Secp384r1 && tx.len() > 0
+    let _ = hs_end_sent(move sent)
+}
+
+test "a ServerHello that picks a suite the client did not offer is refused" {
+    let cfg: ClientConfig = hs_plain_cfg([X509_ROOT_RSA])
+    cfg.suites = [CipherSuite.Aes128GcmSha256]
+    // HS_B's ServerHello picks TLS_CHACHA20_POLY1305_SHA256, which this client does not offer.
+    assert hs_error_of(move cfg, HS_B_SEED, HS_B_SERVER_HELLO) == Error.Protocol { rule: Rule.IllegalParameter, at: Phase.ServerHello }
+}
+
+test "a HelloRetryRequest for a group the client does not offer is refused" {
+    // HS_D's HelloRetryRequest asks for P-256 (secp256r1) and nothing else.
+    let hrr: str = "1603030058020000540303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c200d6a4c7a64e818109c79d9279872999fc5425a46fd5bc27e9c295d995a18c413130300000c002b00020304003300020017"
+    let only_x25519: ClientConfig = hs_plain_cfg([X509_ROOT_ED])
+    only_x25519.groups = [Group.X25519]
+    assert hs_error_of(move only_x25519, HS_D_SEED, hrr) == Error.Protocol { rule: Rule.IllegalParameter, at: Phase.ServerHello }
+    // Offered too, the same request is answered with a second ClientHello, and the client waits on.
+    assert hs_error_of(hs_plain_cfg([X509_ROOT_ED]), HS_D_SEED, hrr) == Error.Truncated { at: Phase.ServerHello }
+}
+
 test "a handshake that never stepped was waiting to send ClientHello" {
     assert TlsHandshake.client(hs_plain_cfg([]), hex32("a2b8478c962f4d465fcd895b322a03e219ecea6ed9de98abb1051f04b0e400f7"), hs_now()).abort() == Phase.ClientHello
 }
@@ -133,7 +252,9 @@ test "client handshakes share a large trust store without copying it" {
     // known anchor gives this test the same scale without depending on the host's root bundle.
     let roots: Vec<str> = []
     for _ in 0..111 { roots.push(X509_ROOT_RSA.clone()) }
-    let client = Client.from_config(hs_plain_cfg(roots))
+    let plain_cfg = hs_plain_cfg(roots)
+    let default_cfg = ClientConfig { server_name: ServerName.Dns { name: "example.test" }, roots: plain_cfg.roots.clone() }
+    let client = Client.from_config(move default_cfg)
     defer client.close()
     assert client.cfg.roots.strong_count() == 1
     let bytes = std.perf.heap_bytes()
@@ -154,7 +275,9 @@ test "client handshakes share a large trust store without copying it" {
     let rx = std.bytes.Bytes.new()
     let tx = std.bytes.Bytes.new()
     let server: Vec<u8> = hex(HS_B_SERVER_HANDSHAKE)
-    match hs_drive(client.handshake(hex32(HS_B_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
+    let pinned_client = Client.from_config(move plain_cfg)
+    defer pinned_client.close()
+    match hs_drive(pinned_client.handshake(hex32(HS_B_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.Established { session, peer } => {
             assert peer.chain_len == 2
@@ -1638,12 +1761,12 @@ test "wipes both directions' keys, IVs and traffic secrets in place with hs_kill
 }
 
 test "wipes out when hs_shared_into rejects a bad key share" {
-    let zeros: [u8; 65] = [0; 65]
+    let zeros: [u8; 133] = [0; 133]
     for group in GROUPS {
-        let out = Secret32.from_array([0xaa; 32])
-        let k: [u8; 32] = [0; 32]
+        let out = SharedSecret.from_slice([0xaau8; 80])
+        let k: [u8; 66] = [0; 66]
         hs_private_into([0x29; 32], group, .Client, mut k)
-        assert !hs_zero32(out.bytes)
+        assert !std.crypto.ct_eq(out.bytes, zeros[0..80])
         let rejected: bool = try {
             hs_shared_into(mut k, group, zeros[0..group.share_len()], mut out)?
             false
@@ -1651,7 +1774,7 @@ test "wipes out when hs_shared_into rejects a bad key share" {
             RuleBroken { rule } => rule == Rule.BadKeyShare
         }
         assert rejected
-        assert hs_zero32(out.bytes)
+        assert out.len == 0 && std.crypto.ct_eq(out.bytes, zeros[0..80])
         out.wipe()
     }
 }
@@ -1669,6 +1792,46 @@ test "enter_handshake consumes a named shared secret, and KeySchedule.zeroize wi
         ks.zeroize()
         assert hs_same48(ks.secret, [0; 48])
         ks.wipe()
+    }
+}
+
+test "enter_handshake_shared matches enter_handshake for 32B and accepts 48B and 66B secrets" {
+    provide { Arena } {
+        let th: Vec<u8> = hex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+        let raw32: [u8; 32] = hex32("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d")
+        let out_a: [u8] = std.slice.new<u8>(32, 0)
+        let out_b: [u8] = std.slice.new<u8>(32, 0)
+        let ks_a = KeySchedule.early(HashAlg.Sha256)
+        ks_a.enter_handshake(Secret32.from_array(raw32))
+        ks_a.derive("c hs traffic", th.view_of(), mut out_a)
+        let ks_b = KeySchedule.early(HashAlg.Sha256)
+        ks_b.enter_handshake_shared(SharedSecret.from_secret32(Secret32.from_array(raw32)))
+        ks_b.derive("c hs traffic", th.view_of(), mut out_b)
+        assert std.bytes.eq(out_a, out_b)
+        ks_a.wipe()
+        ks_b.wipe()
+
+        let raw48: [u8; 48] = [0x42u8; 48]
+        let ks48 = KeySchedule.early(HashAlg.Sha384)
+        ks48.enter_handshake_shared(SharedSecret.from_secret48(Secret48.from_array(raw48)))
+        assert !hs_same48(ks48.secret, [0; 48])
+        let want48: [u8; 48] = [0; 48]
+        hkdf_extract(HashAlg.Sha384, KS_DERIVED_EARLY_SHA384, raw48, mut want48)
+        assert hs_same48(ks48.secret, want48)
+        ks48.zeroize()
+        assert hs_same48(ks48.secret, [0; 48])
+        ks48.wipe()
+
+        let raw66: [u8; 66] = [0x66u8; 66]
+        let ks66 = KeySchedule.early(HashAlg.Sha384)
+        ks66.enter_handshake_shared(SharedSecret.from_secret66(Secret66.from_array(raw66)))
+        assert !hs_same48(ks66.secret, [0; 48])
+        let want66: [u8; 48] = [0; 48]
+        hkdf_extract(HashAlg.Sha384, KS_DERIVED_EARLY_SHA384, raw66, mut want66)
+        assert hs_same48(ks66.secret, want66)
+        ks66.zeroize()
+        assert hs_same48(ks66.secret, [0; 48])
+        ks66.wipe()
     }
 }
 
@@ -2444,6 +2607,9 @@ test "hs_copy_leaf_key copies and rebases all key variants and rejects out-of-bo
     let (p3b, p3k) = hs_copy_leaf_key(fake, PublicKey.P384 { point: std.bytes.Span { off: 1, len: 20 } })?
     assert p3b.len() == 20 && std.bytes.eq(p3b.view_of(), fake[1..21])
     assert p3k is PublicKey.P384 { point } && point.off == 0 && point.len == 20
+    let (p5b, p5k) = hs_copy_leaf_key(fake, PublicKey.P521 { point: std.bytes.Span { off: 3, len: 24 } })?
+    assert p5b.len() == 24 && std.bytes.eq(p5b.view_of(), fake[3..27])
+    assert p5k is PublicKey.P521 { point } && point.off == 0 && point.len == 24
     let (rb, rk) = hs_copy_leaf_key(fake, PublicKey.Rsa { n: std.bytes.Span { off: 4, len: 10 }, e: std.bytes.Span { off: 20, len: 3 }, form: RsaForm.Rsae })?
     assert rb.len() == 13 && std.bytes.eq(rb.view_of()[0..10], fake[4..14]) && std.bytes.eq(rb.view_of()[10..13], fake[20..23])
     assert rk is PublicKey.Rsa { n, e, form: RsaForm.Rsae } && n.off == 0 && n.len == 10 && e.off == 10 && e.len == 3
