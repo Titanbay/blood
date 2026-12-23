@@ -895,6 +895,16 @@ pub struct ServerIdentity {
     pub names: Vec<str> = []
 }
 
+/// What one ClientHello offered, parsed without server-specific policy (RFC 8446 §4.1.2).
+@derive(Eq, Show)
+pub struct ClientHelloInfo {
+    pub sni: Option<str>
+    pub alpn: Vec<str>
+    pub suites: Vec<CipherSuite>
+    pub groups: Vec<Group>
+    pub sig_schemes: Vec<SigScheme>
+}
+
 pub struct ServerConfig {
     pub identities: Vec<ServerIdentity>
     /// Identity served when SNI is absent; for an unmatched name, absence is unrecognized_name.
@@ -909,6 +919,9 @@ pub struct ServerConfig {
     pub groups: Vec<Group> = []
     /// Capture handshake and application secrets as NSS SSLKEYLOGFILE lines for `take_keylog`.
     pub keylog: bool = false
+    /// Yield the first ClientHello to the caller as `ServerProgress.NeedHelloDecision` before
+    /// choosing any policy, so the caller can select an identity or config.
+    pub dynamic_hello: bool = false
 }
 
 @derive(Eq, Show, Copy)
@@ -952,6 +965,7 @@ priv struct SharedServerConfig {
     priv suites: Vec<CipherSuite>
     priv groups: Vec<Group>
     priv keylog: bool
+    priv dynamic_hello: bool = false
 }
 
 priv fn srv_share_key(move k: ServerKey) -> SharedServerKey {
@@ -964,14 +978,23 @@ priv fn srv_wipe_shared_key(move k: SharedServerKey) {
     zeroize_buffer(mut k.secret)
 }
 
+priv fn srv_wipe_shared_identity(move id: SharedServerIdentity) {
+    let SharedServerIdentity { key, .. } = id
+    srv_wipe_shared_key(move key)
+}
+
+priv fn srv_share_identity(move id: ServerIdentity) -> SharedServerIdentity {
+    let ServerIdentity { chain, key, names } = id
+    SharedServerIdentity { chain, key: srv_share_key(move key), names }
+}
+
 priv fn srv_share_config(move cfg: ServerConfig) -> SharedServerConfig {
-    let ServerConfig { identities, fallback, alpn, suites, groups, keylog } = cfg
+    let ServerConfig { identities, fallback, alpn, suites, groups, keylog, dynamic_hello } = cfg
     let shared: Vec<SharedServerIdentity> = []
     for identity in move identities {
-        let ServerIdentity { chain, key, names } = identity
-        shared.push(SharedServerIdentity { chain, key: srv_share_key(move key), names })
+        shared.push(srv_share_identity(move identity))
     }
-    SharedServerConfig { identities: shared, fallback, alpn, suites, groups, keylog }
+    SharedServerConfig { identities: shared, fallback, alpn, suites, groups, keylog, dynamic_hello }
 }
 
 priv fn srv_wipe_shared_config(move cfg: SharedServerConfig) {
@@ -1004,6 +1027,16 @@ priv struct ServerHello {
     priv early_data: bool
     priv early_left: u64
     priv idle: u8
+    priv dynamic_asked: bool = false
+    priv override_identity: Option<SharedServerIdentity> = .None
+    priv pending_ch1: Option<Vec<u8>> = .None
+}
+
+/// A paused server at the first ClientHello, holding the connection state and the exact CH1
+/// bytes already consumed from `rx`. One of the `ServerHelloDecision.*` methods resumes it.
+pub linear struct ServerHelloDecision {
+    priv hello: ServerHello
+    priv ch1: Vec<u8>
 }
 
 priv struct ServerFlight {
@@ -1041,6 +1074,7 @@ priv linear enum ServerHandshakeState {
 /// What one server step left the caller holding.
 pub enum ServerProgress {
     NeedMore { hs: ServerHandshake }
+    NeedHelloDecision { decision: ServerHelloDecision, hello: ClientHelloInfo }
     Established { session: Session, peer: ServerPeer }
 }
 
@@ -1075,6 +1109,9 @@ pub struct ClientConfig {
     pub groups: Vec<Group> = []
     /// Capture handshake and application secrets as NSS SSLKEYLOGFILE lines for `take_keylog`.
     pub keylog: bool = false
+    /// Pause after the certificate path verified, yielding `VerifyPeerCertificate` before
+    /// CertificateVerify and `VerifyConnection` after Finished for caller inspection.
+    pub custom_verify: bool = false
 }
 
 /// The per-handshake client configuration. Roots are shared; the other fields are cloned when a
@@ -1087,6 +1124,7 @@ priv struct ClientHandshakeConfig {
     priv suites: Vec<CipherSuite>
     priv groups: Vec<Group>
     priv keylog: bool
+    priv custom_verify: bool
 }
 
 /// A reusable client configuration. Each handshake shares its trust store instead of copying
@@ -1289,6 +1327,19 @@ pub struct Session { priv guard: SessionGuard, priv state: TrafficState }
 /// `abort`. Linear, so dropping or copying one is refused.
 pub linear struct TlsHandshake { priv state: HandshakeState }
 
+priv enum ClientVerifyStage {
+    PeerCertificate
+    Connection { peer: PeerInfo }
+}
+
+/// A paused client at a custom verification hook, holding the keys and wait state until the
+/// caller accepts, rejects, or aborts the handshake.
+pub linear struct ClientVerifyDecision {
+    priv flight: Flight
+    priv wait: HsWait
+    priv stage: ClientVerifyStage
+}
+
 /// The client handshake (RFC 8446 §A.1), one variant per message it waits for, each holding only
 /// what that wait needs. Linear, so a `match` hands a variant's payload over to the one
 /// transition that consumes it (handshake.blood, where the payload types live).
@@ -1305,6 +1356,8 @@ priv linear enum HandshakeState {
     WaitCertificateVerify { flight: Flight, leaf: Leaf }
     /// §4.4.4: the server's Finished, which the client's answers.
     WaitFinished { flight: Flight, leaf: Leaf }
+    /// Custom verification accepted the server's Finished; the next step sends client Finished.
+    ReadyToFinish { flight: Flight, peer: PeerInfo }
 }
 
 /// What one `TlsHandshake.step` left the caller holding. Structurally linear via `TlsHandshake`
@@ -1312,6 +1365,10 @@ priv linear enum HandshakeState {
 pub enum Progress {
     /// Send what `step` appended to `tx`, read more into `rx`, and step again.
     NeedMore { hs: TlsHandshake }
+    /// The verified chain awaits caller inspection before CertificateVerify (§4.4.3).
+    VerifyPeerCertificate { decision: ClientVerifyDecision, raw_certs: Vec<Vec<u8>>, verified_chain: Vec<Vec<u8>> }
+    /// The server's Finished verified and awaits caller inspection before client Finished (§4.4.4).
+    VerifyConnection { decision: ClientVerifyDecision, peer: PeerInfo }
     /// Finished both ways and the peer's certificate path verified.
     Established { session: Session, peer: PeerInfo }
 }

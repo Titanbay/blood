@@ -111,13 +111,64 @@ priv fn hs_establish(mut flight: Flight, move peer: PeerInfo, mut tx: std.bytes.
 priv fn hs_await_flight(move flight: Flight, move wait: HsWait, mut rx: std.bytes.Bytes, start: u64, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
     let at: u64 = start
     let end: u64 = rx.len()
+    let drain_inbox: bool = true
     defer { if at > 0u64 { rx.consume(at) } }
     loop (fl: Flight = flight, w: HsWait = wait) {
+        if drain_inbox && fl.inbox.len() > 0 {
+            drain_inbox = false
+            match hs_drain_inbox(mut fl, mut w) {
+                HsFlightTook.More { .. } => ()
+                HsFlightTook.Partial => ()
+                HsFlightTook.VerifyCert { len: _, raw_certs, verified_chain } => {
+                    break Progress.VerifyPeerCertificate {
+                        decision: ClientVerifyDecision { flight: fl, wait: w, stage: ClientVerifyStage.PeerCertificate },
+                        raw_certs, verified_chain,
+                    }
+                }
+                HsFlightTook.VerifyConn { len: _, peer } => {
+                    break Progress.VerifyConnection {
+                        decision: ClientVerifyDecision { flight: fl, wait: w, stage: ClientVerifyStage.Connection { peer: peer.clone() } },
+                        peer,
+                    }
+                }
+                HsFlightTook.Verified { len: _, peer } => {
+                    hs_end_wait(move w)
+                    let out = hs_establish(mut fl, move peer, mut tx)
+                    hs_disarm_flight(move fl)
+                    break out
+                }
+                HsFlightTook.Stop { error } => {
+                    if !fl.ccs_sent && error.alert() is Option.Some(_) {
+                        push_dummy_ccs(mut tx)
+                        fl.ccs_sent = true
+                    }
+                    hs_answer_sealed(mut fl.write, error, mut tx)
+                    hs_wipe_flight(mut fl)
+                    hs_disarm_flight(move fl)
+                    hs_end_wait(move w)
+                    fail error
+                }
+            }
+        }
         match hs_flight_record(mut fl, mut w, rx.view_range(at, end)) {
             HsFlightTook.Partial => break Progress.NeedMore { hs: TlsHandshake { state: hs_waiting(move fl, move w) } }
             HsFlightTook.More { len } => {
                 at += len
                 continue(fl, w)
+            }
+            HsFlightTook.VerifyCert { len, raw_certs, verified_chain } => {
+                at += len
+                break Progress.VerifyPeerCertificate {
+                    decision: ClientVerifyDecision { flight: fl, wait: w, stage: ClientVerifyStage.PeerCertificate },
+                    raw_certs, verified_chain,
+                }
+            }
+            HsFlightTook.VerifyConn { len, peer } => {
+                at += len
+                break Progress.VerifyConnection {
+                    decision: ClientVerifyDecision { flight: fl, wait: w, stage: ClientVerifyStage.Connection { peer: peer.clone() } },
+                    peer,
+                }
             }
             HsFlightTook.Verified { len, peer } => {
                 at += len
@@ -270,6 +321,11 @@ priv fn hs_step(move hs: TlsHandshake, mut rx: std.bytes.Bytes, mut tx: std.byte
         HandshakeState.WaitCertificate { flight } => hs_await_flight(move flight, HsWait.Certificate, mut rx, 0u64, mut tx)?
         HandshakeState.WaitCertificateVerify { flight, leaf } => hs_await_flight(move flight, HsWait.CertificateVerify { leaf }, mut rx, 0u64, mut tx)?
         HandshakeState.WaitFinished { flight, leaf } => hs_await_flight(move flight, HsWait.Finished { leaf }, mut rx, 0u64, mut tx)?
+        HandshakeState.ReadyToFinish { flight, peer } => {
+            let out = hs_establish(mut flight, move peer, mut tx)
+            hs_disarm_flight(move flight)
+            out
+        }
     }
 }
 
@@ -319,6 +375,11 @@ priv fn hs_abort(move hs: TlsHandshake) -> Phase {
             hs_end_leaf(move leaf)
             Phase.Finished
         }
+        HandshakeState.ReadyToFinish { flight, peer: _ } => {
+            hs_wipe_flight(mut flight)
+            hs_disarm_flight(move flight)
+            Phase.Finished
+        }
     }
 }
 
@@ -351,6 +412,10 @@ priv fn hs_take_keylog_move(move hs: TlsHandshake) -> (TlsHandshake, Vec<u8>) {
         HandshakeState.WaitFinished { flight, leaf } => {
             let out = keylog_take(mut flight.keylog)
             (TlsHandshake { state: HandshakeState.WaitFinished { flight, leaf } }, out)
+        }
+        HandshakeState.ReadyToFinish { flight, peer } => {
+            let out = keylog_take(mut flight.keylog)
+            (TlsHandshake { state: HandshakeState.ReadyToFinish { flight, peer } }, out)
         }
     }
 }
@@ -404,6 +469,46 @@ priv fn hs_disarm_flight(move f: Flight) {
 
 priv fn hs_end_leaf(move l: Leaf) { () }
 priv fn hs_end_wait(move w: HsWait) { () }
+
+/// Accepts the paused verification hook and resumes the client handshake.
+pub fn ClientVerifyDecision.accept(move d: ClientVerifyDecision) -> TlsHandshake {
+    let ClientVerifyDecision { flight, wait, stage } = d
+    match move stage {
+        ClientVerifyStage.PeerCertificate => TlsHandshake { state: hs_waiting(move flight, move wait) }
+        ClientVerifyStage.Connection { peer } => {
+            hs_end_wait(move wait)
+            TlsHandshake { state: HandshakeState.ReadyToFinish { flight, peer } }
+        }
+    }
+}
+
+/// Rejects the paused verification hook with a fatal alert sealed under the handshake key.
+pub fn ClientVerifyDecision.reject(move d: ClientVerifyDecision, alert: u8, mut tx: std.bytes.Bytes) -> Error {
+    let ClientVerifyDecision { flight, wait, stage } = d
+    let code: u8 = if alert == Alert.CloseNotify.code() { Alert.BadCertificate.code() } else { alert }
+    let at: Phase = match move stage {
+        ClientVerifyStage.PeerCertificate => Phase.Certificate
+        ClientVerifyStage.Connection { peer: _ } => Phase.Finished
+    }
+    if !flight.ccs_sent {
+        push_dummy_ccs(mut tx)
+        flight.ccs_sent = true
+    }
+    let content: [u8; 2] = [HS_ALERT_FATAL, code]
+    flight.write.seal(RecordKind.Alert, content, mut tx)
+    hs_wipe_flight(mut flight)
+    hs_disarm_flight(move flight)
+    hs_end_wait(move wait)
+    Error.Alert { code, at }
+}
+
+/// Abandons the paused verification hook, wiping the handshake keys without writing anything.
+pub fn ClientVerifyDecision.abort(move d: ClientVerifyDecision) {
+    let ClientVerifyDecision { flight, wait, .. } = d
+    hs_wipe_flight(mut flight)
+    hs_disarm_flight(move flight)
+    hs_end_wait(move wait)
+}
 
 /// Consumes both directions' linear key guards after `hs_kill` has already wiped them.
 priv fn hs_disarm_traffic(move t: TrafficState) {

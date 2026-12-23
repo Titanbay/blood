@@ -50,6 +50,13 @@ fn connect(move cfg: ClientConfig, seed: [u8; 32], now: std.time.Timestamp, mut 
                 if Net.read(mut rx) == 0 { fail Error.Truncated { at: waiting.abort() } }
                 continue(waiting)
             }
+            // Yielded only with `ClientConfig.custom_verify`, which this example leaves off.
+            Progress.VerifyPeerCertificate { decision, .. } => {
+                fail decision.reject(Alert.BadCertificate.code(), mut tx)
+            }
+            Progress.VerifyConnection { decision, .. } => {
+                fail decision.reject(Alert.BadCertificate.code(), mut tx)
+            }
         }
     }
 }
@@ -59,6 +66,20 @@ fn connect(move cfg: ClientConfig, seed: [u8; 32], now: std.time.Timestamp, mut 
 configuration for several connections, build a `Client.from_config(move cfg)`, start each with
 `client.handshake(seed, now)`, and call `client.close()` when done. In-flight handshakes keep the
 shared roots alive independently of the client owner.
+
+Two opt-in hooks, both `false` by default, hand policy to the caller with no closures and no `needs`.
+`ServerConfig.dynamic_hello` makes `ServerProgress.NeedHelloDecision { decision, hello }` yield once per
+connection on the first ClientHello (a HelloRetryRequest does not reopen it), with `hello` a
+`ClientHelloInfo`. Resolve the `ServerHelloDecision` with `continue_default`, `with_identity` (validates
+chain, key, RSA form and DNS names, and acknowledges SNI only when the client sent it), `with_config`,
+`reject` (a plaintext fatal alert), or `abort`. `ClientConfig.custom_verify` makes a client yield
+`Progress.VerifyPeerCertificate` after X.509 path validation succeeds and before CertificateVerify, and
+`Progress.VerifyConnection` after the server's CertificateVerify and Finished verify and before the client's
+Finished. Resolve each `ClientVerifyDecision` with `accept`, `reject` (a fatal alert sealed under the
+handshake key), or `abort`. A hook can refuse but cannot skip a check: CertificateVerify and Finished still
+verify after `accept`, and `with_identity` validates before use. Both decisions are linear tokens, so the
+handshake cannot advance past an unresolved one, and each resolution either resumes the handshake or wipes
+its secrets.
 
 Call `tx.reserve(tls.sealed_len(plain.len))` before `session.seal(plain, mut tx)`. Writes become
 records of at most 16,384 content bytes. The receiver checks the 16,640-byte ciphertext ceiling

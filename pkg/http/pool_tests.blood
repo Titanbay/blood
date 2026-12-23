@@ -387,12 +387,28 @@ priv fn pt_make_tls_session(move roots: tls.TrustStore, seed: [u8; 32], now: std
     let tx_hs = std.bytes.Bytes.new()
     let hs1 = match tls.TlsHandshake.client(move cfg, seed, now).step(mut wire, mut tx_hs)? {
         .NeedMore { hs } => hs,
+        .VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Certificate }
+        },
+        .VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
+        },
         .Established { session, .. } => { session.abort(); fail tls.Error.Truncated { at: .ServerHello } },
     }
     tx_hs.clear()
     wire.push_bytes(server_hs)
     match hs1.step(mut wire, mut tx_hs)? {
         .Established { session, .. } => session,
+        .VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Certificate }
+        },
+        .VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
+        },
         .NeedMore { hs } => fail tls.Error.Truncated { at: hs.abort() },
     }
 }

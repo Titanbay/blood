@@ -316,6 +316,12 @@ priv fn tls_drive_handshake(
                 }
                 return HsDrive.Waiting { hs: next_hs, fd, rx, tx, sent }
             },
+            .Ok(tls.ServerProgress.NeedHelloDecision { decision, .. }) => {
+                decision.abort()
+                rx.zeroize()
+                tx.zeroize()
+                return HsDrive.Failed { fd }
+            },
             .Ok(tls.ServerProgress.Established { session, peer }) => {
                 let wire: tls.io.Wire = tls.io.Wire.new(move fd)
                 if rx.len() > 0u64 {

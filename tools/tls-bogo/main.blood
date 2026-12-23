@@ -371,8 +371,8 @@ priv fn parse_args(raw: [std.bytes.Bytes]) -> ParseOutcome {
         ArgErr { unimpl, msg } => return if unimpl { .Unimplemented { msg } } else { .Fail { msg } },
     }
     if !cfg.has_port { return .Fail { msg: "missing required -port" } }
-    // `pkg/tls` always uses AES-preferred cipher ordering (`SUITES`) regardless of host AES hardware,
-    // so accept `-expect-cipher-no-aes` only when paired with `-expect-cipher-aes` (which is enforced).
+    // `pkg/tls` ranks its default suites by host AES hardware (`default_suites()`), so only
+    // `-expect-cipher-aes` is checked. Accept `-expect-cipher-no-aes` only when paired with it (enforced).
     if has_expect_cipher_no_aes && !(cfg.expect_cipher_aes is .Some(_)) {
         return .Unimplemented { msg: "-expect-cipher-no-aes requires -expect-cipher-aes" }
     }
@@ -420,15 +420,6 @@ priv fn parse_args(raw: [std.bytes.Bytes]) -> ParseOutcome {
         return .Unimplemented { msg: "half-closed close_notify read after close_notify write unsupported by pkg/tls" }
     }
     .Ready { cfg }
-}
-
-priv fn is_default_client_curves(codes: [u16]) -> bool {
-    codes.len() == 4 && codes[0] == 0x001d && codes[1] == 0x0017 && codes[2] == 0x0018 && codes[3] == 0x0019
-}
-
-priv fn is_default_client_suites(codes: [u16]) -> bool {
-    let want = tls.default_suites()
-    codes.len() == 3 && codes[0] == want[0].code() && codes[1] == want[1].code() && codes[2] == want[2].code()
 }
 
 priv fn map_groups(codes: [u16]) -> Option<Vec<tls.Group>> {

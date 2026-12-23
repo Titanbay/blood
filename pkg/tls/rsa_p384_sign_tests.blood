@@ -1193,6 +1193,14 @@ let outcome: Result<u8, Error> = try {
     let progress: Progress = TlsHandshake.client(move cfg, hex32(RSRP_CLIENT_SEED), rsrp_now()).step(mut rx, mut tx)?
     match progress {
         Progress.NeedMore { hs } => { let _ = hs.abort() }
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, .. } => session.abort()
     }
     Result.Ok(0)
@@ -1330,6 +1338,14 @@ priv fn rsrp_drive_client(move first: TlsHandshake, server: [u8], mut rx: std.by
     loop (cur: TlsHandshake = first, at: u64 = 0) {
         match cur.step(mut rx, mut tx)? {
             Progress.Established { session, peer } => break Progress.Established { session, peer }
+            Progress.VerifyPeerCertificate { decision, .. } => {
+                decision.abort()
+                fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+            }
+            Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
             Progress.NeedMore { hs } => {
                 if at >= server.len { break Progress.NeedMore { hs } }
                 rx.push_bytes(server[at..server.len])
@@ -1344,6 +1360,10 @@ priv fn rsrp_drive_server(move first: ServerHandshake, client: [u8], mut rx: std
     loop (cur: ServerHandshake = first, at: u64 = 0) {
         match cur.step(mut rx, mut tx)? {
             ServerProgress.Established { session, peer } => break ServerProgress.Established { session, peer }
+            ServerProgress.NeedHelloDecision { decision, .. } => {
+                decision.abort()
+                fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+            }
             ServerProgress.NeedMore { hs } => {
                 if at >= client.len { break ServerProgress.NeedMore { hs } }
                 rx.push_bytes(client[at..client.len])
@@ -1388,6 +1408,16 @@ priv fn rsrp_exchange_schemes(chain_pem: str, key_pem: str, root_pem: str, move 
     }
     let c1: TlsHandshake = match p0 {
         Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, .. } => {
             session.abort()
             let _ = server_first.abort()
@@ -1404,6 +1434,11 @@ priv fn rsrp_exchange_schemes(chain_pem: str, key_pem: str, root_pem: str, move 
     }
     let s1: ServerHandshake = match sp0 {
         ServerProgress.NeedMore { hs } => hs
+        ServerProgress.NeedHelloDecision { decision, .. } => {
+            decision.abort()
+            let _ = c1.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+        }
         ServerProgress.Established { session, .. } => {
             session.abort()
             let _ = c1.abort()
@@ -1424,6 +1459,16 @@ priv fn rsrp_exchange_schemes(chain_pem: str, key_pem: str, root_pem: str, move 
             assert peer.scheme == want
             session
         }
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            let _ = s1.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = s1.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.NeedMore { hs } => {
             let at: Phase = hs.abort()
             let _ = s1.abort()
@@ -1440,6 +1485,11 @@ priv fn rsrp_exchange_schemes(chain_pem: str, key_pem: str, root_pem: str, move 
     }
     let server: Session = match sp1 {
         ServerProgress.Established { session, .. } => session
+        ServerProgress.NeedHelloDecision { decision, .. } => {
+            decision.abort()
+            client.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+        }
         ServerProgress.NeedMore { hs } => {
             let at: Phase = hs.abort()
             client.abort()
@@ -1514,6 +1564,16 @@ priv fn rsrp_rejects_no_common(chain_pem: str, key_pem: str, root_pem: str, move
     }
     let c1: TlsHandshake = match p0 {
         Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, .. } => {
             session.abort()
             let _ = server_first.abort()
@@ -1525,6 +1585,10 @@ priv fn rsrp_rejects_no_common(chain_pem: str, key_pem: str, root_pem: str, move
         let progress: ServerProgress = server_first.step(mut rx_s, mut tx_s)?
         match progress {
             ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+            ServerProgress.NeedHelloDecision { decision, .. } => {
+                decision.abort()
+                fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+            }
             ServerProgress.Established { session, .. } => session.abort()
         }
         Result.Ok(0)
@@ -1637,6 +1701,16 @@ test "TLS server handshake aborts with InternalError on RSA-CRT signing fault" {
     }
     let c1: TlsHandshake = match p0 {
         Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, .. } => {
             session.abort()
             let _ = server_first.abort()
@@ -1648,6 +1722,10 @@ test "TLS server handshake aborts with InternalError on RSA-CRT signing fault" {
         let progress: ServerProgress = server_first.step(mut rx_s, mut tx_s)?
         match progress {
             ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+            ServerProgress.NeedHelloDecision { decision, .. } => {
+                decision.abort()
+                fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+            }
             ServerProgress.Established { session, .. } => session.abort()
         }
         Result.Ok(0)

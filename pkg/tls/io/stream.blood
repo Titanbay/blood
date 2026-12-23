@@ -56,10 +56,22 @@ priv fn step_role(move role: Role, mut rx: std.bytes.Bytes, mut tx: std.bytes.By
     match role {
         Role.Server { hs } => match hs.step(mut rx, mut tx)? {
             tls.ServerProgress.NeedMore { hs: next } => RoleStep.NeedMore { role: Role.Server { hs: next } }
+            tls.ServerProgress.NeedHelloDecision { decision, .. } => {
+                decision.abort()
+                fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.ClientHello }
+            }
             tls.ServerProgress.Established { session, peer } => RoleStep.EstablishedServer { session, peer }
         }
         Role.Client { hs } => match hs.step(mut rx, mut tx)? {
             tls.Progress.NeedMore { hs: next } => RoleStep.NeedMore { role: Role.Client { hs: next } }
+            tls.Progress.VerifyPeerCertificate { decision, .. } => {
+                decision.abort()
+                fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Certificate }
+            }
+            tls.Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
+            }
             tls.Progress.Established { session, peer } => RoleStep.EstablishedClient { session, peer }
         }
     }

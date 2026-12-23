@@ -11,19 +11,25 @@ priv fn srv_identity_name(name: str) -> bool {
     x509_host_labels(name, 0) >= 1
 }
 
+/// Validates one identity's chain, key correspondence, effective RSA form and DNS names.
+/// Shared by `TlsServer.from_config` and `ServerHelloDecision.with_identity`.
+priv fn srv_validate_identity(mut id: ServerIdentity) fails { ServerConfigError } {
+    let key = cfg_chain_key(id.chain)?
+    if !id.key.matches(key, id.chain[0].view_of()) { fail ServerConfigError.KeyMismatch }
+    if key is PublicKey.Rsa { form: cert_form, .. } {
+        let eff: RsaForm = rsa_form_narrow(id.key.form, cert_form) ?? fail ServerConfigError.KeyMismatch
+        id.key.form = eff
+    }
+    for name in id.names {
+        if !srv_identity_name(name) { fail ServerConfigError.BadName }
+    }
+}
+
 priv fn srv_validate_config(mut cfg: ServerConfig) fails { ServerConfigError } {
     let count: u64 = cfg.identities.len()
     if count == 0 { fail ServerConfigError.EmptyChain }
     for i in 0..count {
-        let key = cfg_chain_key(cfg.identities[i].chain)?
-        if !cfg.identities[i].key.matches(key, cfg.identities[i].chain[0].view_of()) { fail ServerConfigError.KeyMismatch }
-        if key is PublicKey.Rsa { form: cert_form, .. } {
-            let eff: RsaForm = rsa_form_narrow(cfg.identities[i].key.form, cert_form) ?? fail ServerConfigError.KeyMismatch
-            cfg.identities[i].key.form = eff
-        }
-        for name in cfg.identities[i].names {
-            if !srv_identity_name(name) { fail ServerConfigError.BadName }
-        }
+        srv_validate_identity(mut cfg.identities[i])?
     }
     if cfg.fallback is .Some(index) && index >= count { fail ServerConfigError.BadFallback }
     for proto in cfg.alpn {
@@ -68,12 +74,85 @@ pub fn TlsServer.close(move s: TlsServer) {
     srv_release_config(move cfg)
 }
 
+/// Wipes and consumes any override identity held by `h`'s hello state.
+priv fn srv_clear_override(mut h: ServerHello) {
+    let old: Option<SharedServerIdentity> = std.mem.replace<Option<SharedServerIdentity>>(mut h.override_identity, Option.None)
+    match move old {
+        .Some(id) => srv_wipe_shared_identity(move id)
+        .None => ()
+    }
+}
+
 @inline
 priv fn srv_end_hello(move h: ServerHello) {
     zeroize_bytes(mut h.seed)
     zeroize_buffer(mut h.inbox)
+    let _ = std.mem.replace<Option<Vec<u8>>>(mut h.pending_ch1, Option.None)
+    srv_clear_override(mut h)
     let ServerHello { cfg, .. } = h
     srv_release_config(move cfg)
+}
+
+/// Resumes a dynamic ClientHello decision with the listener's configured identity selection.
+pub fn ServerHelloDecision.continue_default(move d: ServerHelloDecision) -> ServerHandshake {
+    let ServerHelloDecision { hello, ch1 } = d
+    srv_clear_override(mut hello)
+    hello.dynamic_asked = true
+    hello.pending_ch1 = .Some(ch1)
+    ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello } }
+}
+
+/// Resumes a dynamic ClientHello decision with `identity`, validating it before sharing its key.
+/// A validation failure wipes both the identity key and the handshake state.
+pub fn ServerHelloDecision.with_identity(move d: ServerHelloDecision, move identity: ServerIdentity) -> ServerHandshake fails { ServerConfigError } {
+    let ServerHelloDecision { hello, ch1 } = d
+    try {
+        srv_validate_identity(mut identity)?
+    } catch {
+        err => {
+            identity.wipe()
+            srv_end_hello(move hello)
+            fail err
+        }
+    }
+    let shared: SharedServerIdentity = srv_share_identity(move identity)
+    srv_clear_override(mut hello)
+    hello.override_identity = .Some(shared)
+    hello.dynamic_asked = true
+    hello.pending_ch1 = .Some(ch1)
+    ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello } }
+}
+
+/// Resumes a dynamic ClientHello decision with a fresh config shared from `server`.
+pub fn ServerHelloDecision.with_config(move d: ServerHelloDecision, server: TlsServer) -> ServerHandshake {
+    let ServerHelloDecision { hello, ch1 } = d
+    let new_cfg: std.sync.Shared<SharedServerConfig> = std.sync.Shared.share<SharedServerConfig>(server.cfg)
+    let old_cfg: std.sync.Shared<SharedServerConfig> = std.mem.replace<std.sync.Shared<SharedServerConfig>>(mut hello.cfg, move new_cfg)
+    srv_release_config(move old_cfg)
+    srv_clear_override(mut hello)
+    hello.dynamic_asked = true
+    hello.pending_ch1 = .Some(ch1)
+    ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello } }
+}
+
+/// Rejects a dynamic ClientHello with a plaintext fatal alert; returns the matching failure.
+pub fn ServerHelloDecision.reject(move d: ServerHelloDecision, alert: u8, mut tx: std.bytes.Bytes) -> Error {
+    let ServerHelloDecision { hello, .. } = d
+    let code: u8 = if alert == Alert.CloseNotify.code() { Alert.HandshakeFailure.code() } else { alert }
+    let content: [u8; 2] = [HS_ALERT_FATAL, code]
+    push_plain_record(RecordKind.Alert, HS_LEGACY_VERSION, content, mut tx)
+    srv_end_hello(move hello)
+    if code == Alert.UnrecognizedName.code() {
+        Error.Protocol { rule: Rule.UnrecognizedName, at: Phase.ClientHello }
+    } else {
+        Error.Alert { code, at: Phase.ClientHello }
+    }
+}
+
+/// Abandons a dynamic ClientHello decision without writing anything.
+pub fn ServerHelloDecision.abort(move d: ServerHelloDecision) {
+    let ServerHelloDecision { hello, .. } = d
+    srv_end_hello(move hello)
 }
 
 priv fn srv_wipe_flight(mut f: ServerFlight) {
@@ -242,17 +321,29 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     let ch_scheme: SigScheme = ch.scheme
     let protected = std.bytes.Bytes.new()
     let local_certificate: Vec<Vec<u8>> = []
-    std.sync.Shared.with<SharedServerConfig, ()>(hello.cfg, |cfg: SharedServerConfig| -> () {
-        let cert_bytes: u64 = 0
-        local_certificate.reserve(cfg.identities[ch_id].chain.len())
-        for cert in cfg.identities[ch_id].chain {
-            cert_bytes += cert.len()
-            local_certificate.push(cert.clone())
+    match hello.override_identity {
+        .Some(ov) => {
+            let cert_bytes: u64 = 0
+            for cert in ov.chain {
+                cert_bytes += cert.len()
+                local_certificate.push(cert.clone())
+            }
+            protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, ch_scheme, suite.hash().len(), ov.chain.len(), cert_bytes))
+            srv_push_encrypted_extensions(ch.sni_matched, ch.alpn, mut protected)
+            srv_push_certificate_chain(ov.chain, mut protected)
         }
-        protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, ch_scheme, suite.hash().len(), cfg.identities[ch_id].chain.len(), cert_bytes))
-        srv_push_encrypted_extensions(ch.sni_matched, ch.alpn, mut protected)
-        srv_push_certificate(cfg, ch_id, mut protected)
-    })
+        .None => std.sync.Shared.with<SharedServerConfig, ()>(hello.cfg, |cfg: SharedServerConfig| -> () {
+            let cert_bytes: u64 = 0
+            local_certificate.reserve(cfg.identities[ch_id].chain.len())
+            for cert in cfg.identities[ch_id].chain {
+                cert_bytes += cert.len()
+                local_certificate.push(cert.clone())
+            }
+            protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, ch_scheme, suite.hash().len(), cfg.identities[ch_id].chain.len(), cert_bytes))
+            srv_push_encrypted_extensions(ch.sni_matched, ch.alpn, mut protected)
+            srv_push_certificate_chain(cfg.identities[ch_id].chain, mut protected)
+        })
+    }
     transcript.update(protected.view_of())
     let mark: u64 = protected.len()
     let signed_buf: [u8; 162] = [0; 162]
@@ -263,14 +354,22 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     transcript.finish_into(mut digest[0..dlen])
     let slen: u64 = certificate_verify_input_into(VerifySide.Server, digest[0..dlen], mut signed_buf)
     let sign_seed: [u8; 32] = hello.seed
-    let sign_ok: bool = std.sync.Shared.with<SharedServerConfig, bool>(hello.cfg, |cfg: SharedServerConfig| -> bool {
-        try {
-            srv_push_certificate_verify_signed(cfg, ch_id, ch_scheme, signed_buf[0..slen], sign_seed, mut protected)?
+    let sign_ok: bool = match hello.override_identity {
+        .Some(ov) => try {
+            srv_push_certificate_verify_key_signed(ov.key, ch_scheme, signed_buf[0..slen], sign_seed, mut protected)?
             true
         } catch {
             BadSignature { .. } => false
         }
-    })
+        .None => std.sync.Shared.with<SharedServerConfig, bool>(hello.cfg, |cfg: SharedServerConfig| -> bool {
+            try {
+                srv_push_certificate_verify_key_signed(cfg.identities[ch_id].key, ch_scheme, signed_buf[0..slen], sign_seed, mut protected)?
+                true
+            } catch {
+                BadSignature { .. } => false
+            }
+        })
+    }
     zeroize_bytes(mut sign_seed)
     if !sign_ok {
         tx.truncate(tx_mark)
@@ -354,7 +453,15 @@ priv fn srv_seal_flight(mut write: HalfConn, content: [u8], mut tx: std.bytes.By
 priv enum SrvHelloTook {
     Partial
     More { len: u64 }
+    NeedDecision { len: u64, ch1: Vec<u8>, info: ClientHelloInfo }
     Keyed { len: u64, flight: ServerFlight }
+    Stop { error: Error }
+}
+
+/// What processing one complete ClientHello did before the record cursor adds its length.
+priv enum SrvHelloDone {
+    More
+    Keyed { flight: ServerFlight }
     Stop { error: Error }
 }
 
@@ -368,6 +475,52 @@ priv fn srv_retry_prefix(hash: HashAlg, first: [u8], retry: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(4 + n + retry.len)
     hs_push_retry_frame(digest[0..n], retry, mut out)
     out.into_vec()
+}
+
+/// Runs just enough of the ClientHello to answer with either a HelloRetryRequest, the server
+/// flight, or a plaintext-alert failure. Used for both a record's ClientHello and the pending
+/// CH1 held by a `ServerHelloDecision` after the caller made its choice.
+priv fn srv_process_client_hello(mut h: ServerHello, msg: [u8], mut tx: std.bytes.Bytes) -> SrvHelloDone {
+    try {
+        let ch_res: Result<ServerClientHello, RuleBroken> = std.sync.Shared.with<SharedServerConfig, Result<ServerClientHello, RuleBroken>>(h.cfg, |cfg: SharedServerConfig| -> Result<ServerClientHello, RuleBroken> {
+            try { Result<ServerClientHello, RuleBroken>.Ok { value: srv_read_client_hello(cfg, msg, h.retry, h.override_identity)? } } catch { err => Result<ServerClientHello, RuleBroken>.Err { error: err } }
+        })
+        let ch: ServerClientHello = match move ch_res {
+            .Ok(value) => value
+            .Err(error) => fail error
+        }
+        if ch.share is .None {
+            let session_len: u64 = hs_left(ch.session_id)
+            let tx_mark: u64 = tx.len()
+            tx.reserve(RECORD_HEADER_LEN + 64 + session_len)
+            tx.push_byte(RecordKind.Handshake.code())
+            push_be16(mut tx, HS_LEGACY_VERSION)
+            let hrr_body: u64 = hs_open_len(mut tx, 2)
+            srv_push_retry(ch, msg[ch.session_id.at..ch.session_id.end], mut tx)
+            let hrr_end: u64 = tx.len()
+            if hrr_end - hrr_body > RECORD_MAX_PLAIN {
+                tx.truncate(tx_mark)
+                fail RuleBroken { rule: Rule.InternalError }
+            }
+            hs_close_len(mut tx, hrr_body, 2)
+            let prefix: Vec<u8> = srv_retry_prefix(ch.suite.hash(), msg, tx.view_of()[hrr_body..hrr_end])
+            h.inbox = std.bytes.Bytes.new()
+            if session_len > 0 { push_dummy_ccs(mut tx) }
+            h.early_data = ch.early_data
+            h.early_left = if ch.early_data { RECORD_MAX_PLAIN } else { 0 }
+            h.retry = .Some(ServerRetry {
+                suite: ch.suite, group: ch.group, prefix,
+                fingerprint: ch.fingerprint, psk_fingerprint: ch.psk_fingerprint,
+            })
+            SrvHelloDone.More
+        } else {
+            let flight = srv_start_flight(h, msg, move ch, mut tx)?
+            zeroize_bytes(mut h.seed)
+            SrvHelloDone.Keyed { flight }
+        }
+    } catch {
+        RuleBroken { rule } => SrvHelloDone.Stop { error: Error.Protocol { rule, at: Phase.ClientHello } }
+    }
 }
 
 /// Consumes at most the front record while ClientHello is awaited.
@@ -395,41 +548,22 @@ priv fn srv_hello_record(mut hello: ServerHello, rx: [u8], mut tx: std.bytes.Byt
                             }
                             .Some(message_len) => {
                                 if message_len != src.len { fail RuleBroken { rule: Rule.UnexpectedMessage } }
-                                let ch_res: Result<ServerClientHello, RuleBroken> = std.sync.Shared.with<SharedServerConfig, Result<ServerClientHello, RuleBroken>>(hello.cfg, |cfg: SharedServerConfig| -> Result<ServerClientHello, RuleBroken> {
-                                    try { Result<ServerClientHello, RuleBroken>.Ok { value: srv_read_client_hello(cfg, src, hello.retry)? } } catch { err => Result<ServerClientHello, RuleBroken>.Err { error: err } }
-                                })
-                                let ch: ServerClientHello = match ch_res {
-                                    .Ok(value) => value
-                                    .Err(error) => fail error
-                                }
-                                if ch.share is .None {
-                                    let session_len: u64 = hs_left(ch.session_id)
-                                    let tx_mark: u64 = tx.len()
-                                    tx.reserve(RECORD_HEADER_LEN + 64 + session_len)
-                                    tx.push_byte(RecordKind.Handshake.code())
-                                    push_be16(mut tx, HS_LEGACY_VERSION)
-                                    let hrr_body: u64 = hs_open_len(mut tx, 2)
-                                    srv_push_retry(ch, src[ch.session_id.at..ch.session_id.end], mut tx)
-                                    let hrr_end: u64 = tx.len()
-                                    if hrr_end - hrr_body > RECORD_MAX_PLAIN {
-                                        tx.truncate(tx_mark)
-                                        fail RuleBroken { rule: Rule.InternalError }
-                                    }
-                                    hs_close_len(mut tx, hrr_body, 2)
-                                    let prefix: Vec<u8> = srv_retry_prefix(ch.suite.hash(), src, tx.view_of()[hrr_body..hrr_end])
+                                let dynamic: bool = std.sync.Shared.with<SharedServerConfig, bool>(hello.cfg, |cfg: SharedServerConfig| -> bool { cfg.dynamic_hello })
+                                if !hello.dynamic_asked && hello.retry is .None && dynamic {
+                                    let info: ClientHelloInfo = srv_inspect_client_hello(src)?
+                                    let ch1: Vec<u8> = std.slice.to_vec(src)
                                     if !direct { hello.inbox = std.bytes.Bytes.new() }
-                                    if session_len > 0 { push_dummy_ccs(mut tx) }
-                                    hello.early_data = ch.early_data
-                                    hello.early_left = if ch.early_data { RECORD_MAX_PLAIN } else { 0 }
-                                    hello.retry = .Some(ServerRetry {
-                                        suite: ch.suite, group: ch.group, prefix,
-                                        fingerprint: ch.fingerprint, psk_fingerprint: ch.psk_fingerprint,
-                                    })
-                                    SrvHelloTook.More { len: total }
+                                    SrvHelloTook.NeedDecision { len: total, ch1, info }
                                 } else {
-                                    let flight = srv_start_flight(hello, src, move ch, mut tx)?
-                                    zeroize_bytes(mut hello.seed)
-                                    SrvHelloTook.Keyed { len: total, flight }
+                                    // `src` may borrow `hello.inbox` when records were joined; copy only
+                                    // that rare case so `srv_process_client_hello` can mutate `hello`.
+                                    let joined: Vec<u8> = if direct { [] } else { std.slice.to_vec(src) }
+                                    let body: [u8] = if direct { rec_body } else { joined.view_of() }
+                                    match srv_process_client_hello(mut hello, body, mut tx) {
+                                        SrvHelloDone.More => SrvHelloTook.More { len: total }
+                                        SrvHelloDone.Keyed { flight } => SrvHelloTook.Keyed { len: total, flight }
+                                        SrvHelloDone.Stop { error } => SrvHelloTook.Stop { error }
+                                    }
                                 }
                             }
                         }
@@ -461,11 +595,38 @@ priv fn srv_await_hello(move hello: ServerHello, mut rx: std.bytes.Bytes, mut tx
     let at: u64 = 0u64
     defer { if at > 0u64 { rx.consume(at) } }
     loop (h: ServerHello = hello) {
+        let pending: Option<Vec<u8>> = std.mem.replace<Option<Vec<u8>>>(mut h.pending_ch1, Option.None)
+        match move pending {
+            .Some(ch1) => {
+                match srv_process_client_hello(mut h, ch1.view_of(), mut tx) {
+                    SrvHelloDone.More => continue(h)
+                    SrvHelloDone.Keyed { flight } => {
+                        rx.consume(at)
+                        at = 0u64
+                        srv_end_hello(move h)
+                        break srv_await_finished(move flight, mut rx, mut tx)?
+                    }
+                    SrvHelloDone.Stop { error } => {
+                        hs_answer_plain(error, mut tx)
+                        zeroize_bytes(mut h.seed)
+                        srv_end_hello(move h)
+                        fail error
+                    }
+                }
+            }
+            .None => ()
+        }
         match srv_hello_record(mut h, rx.view_of()[at..rx.len()], mut tx) {
             SrvHelloTook.Partial => break ServerProgress.NeedMore { hs: ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello: h } } }
             SrvHelloTook.More { len } => {
                 at += len
                 continue(h)
+            }
+            SrvHelloTook.NeedDecision { len, ch1, info } => {
+                rx.consume(at + len)
+                at = 0u64
+                h.dynamic_asked = true
+                break ServerProgress.NeedHelloDecision { decision: ServerHelloDecision { hello: h, ch1 }, hello: info }
             }
             SrvHelloTook.Keyed { len, flight } => {
                 // Flush before passing `rx` directly to `srv_await_finished`.

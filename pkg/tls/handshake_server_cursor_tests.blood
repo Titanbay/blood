@@ -38,6 +38,10 @@ priv fn shc_fresh_server() -> ServerHandshake fails { ServerConfigError } {
 priv fn shc_step_need_more(move hs: ServerHandshake, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> ServerHandshake fails { Error } {
     match hs.step(mut rx, mut tx)? {
         ServerProgress.NeedMore { hs: next } => next
+        ServerProgress.NeedHelloDecision { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+        }
         ServerProgress.Established { session, .. } => {
             session.abort()
             fail Error.Truncated { at: Phase.Connected }
@@ -49,6 +53,10 @@ priv fn shc_step_err(move hs: ServerHandshake, mut rx: std.bytes.Bytes, mut tx: 
     try {
         match hs.step(mut rx, mut tx)? {
             ServerProgress.NeedMore { hs: next } => Error.Truncated { at: next.abort() }
+            ServerProgress.NeedHelloDecision { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+            }
             ServerProgress.Established { session, .. } => {
                 session.abort()
                 Error.Truncated { at: Phase.Connected }
@@ -64,6 +72,10 @@ priv fn shc_step_established(move hs: ServerHandshake, mut rx: std.bytes.Bytes, 
         ServerProgress.Established { session, .. } => {
             session.abort()
             true
+        }
+        ServerProgress.NeedHelloDecision { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
         }
         ServerProgress.NeedMore { hs: next } => {
             let _ = next.abort()
@@ -88,6 +100,14 @@ priv fn shc_client_hello_record() -> Vec<u8> fails { Error } {
     let tx = std.bytes.Bytes.new()
     match sht_client().step(mut rx, mut tx)? {
         Progress.NeedMore { hs } => { let _ = hs.abort() }
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, .. } => session.abort()
     }
     tx.into_vec()
