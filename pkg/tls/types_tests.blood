@@ -434,7 +434,7 @@ priv fn assert_bad_sig_on_sign(key: ServerKey, scheme: SigScheme) {
 
 priv fn assert_bad_sig_raw(kind: ServerKeyKind, secret: [u8], scheme: SigScheme) {
     let seed: [u8; 32] = [0; 32]
-    let rejected: bool = try { let _ = sign_scheme_raw(kind, secret, scheme, "msg", seed)?; false } catch { BadSignature {} => true }
+    let rejected: bool = try { let _ = sign_scheme_raw(kind, RsaForm.Rsae, secret, scheme, "msg", seed)?; false } catch { BadSignature {} => true }
     assert rejected
 }
 

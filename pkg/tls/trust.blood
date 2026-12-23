@@ -91,6 +91,12 @@ pub fn TrustStore.insert_denied_der(mut t: TrustStore, der: [u8]) {
     t.fp = trust_fold_denied(t.digest, t.denied)
 }
 
+/// The DER of the anchor at `idx` in `roots`, when `idx` is within its anchors.
+priv fn trust_anchor_der(roots: TrustStore, idx: u64) -> Option<Vec<u8>> {
+    if idx >= roots.anchors.len() { return Option.None }
+    Option.Some(roots.anchors[idx].der.clone())
+}
+
 /// Whether the OS distrusts the certificate `der` (`insert_denied_der`), byte for byte.
 pub fn TrustStore.is_denied(t: TrustStore, der: [u8]) -> bool {
     if t.denied.is_empty() { return false }

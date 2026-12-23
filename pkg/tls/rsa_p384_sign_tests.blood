@@ -800,6 +800,248 @@ Ui8tQW1KuBl8u3hbGV2JNjzdsATO8SScdS8LUhG+JfvbQMP+xXERlp85/yrzTXaR
 WmTou6W4a/bMzJ3V37+QK6jLZxgtxL/NyIpo5UNMEXriZIxj1UhZ3wOxFVCJBaS6
 KJm65kIidJR9jUWDEYT6Zby4r4PMhriT4RgjBo9/XBSiDnjAGek=
 -----END RSA PRIVATE KEY-----"
+priv const RSRP_PSS_SAN_CHAIN: str = "-----BEGIN CERTIFICATE-----
+MIIDfTCCAjGgAwIBAgICUVEwQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgEF
+AKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEFAKIDAgEgMBcxFTATBgNVBAMM
+DGV4YW1wbGUudGVzdDAeFw0yNjEyMjMwNDM2MjNaFw0zNjEyMjAwNDM2MjNaMBcx
+FTATBgNVBAMMDGV4YW1wbGUudGVzdDCCASAwCwYJKoZIhvcNAQEKA4IBDwAwggEK
+AoIBAQDwWy23Vv0axF0Rek05WUTvaxAxLf+9qqRGqMpizUxblEPhS2YzGBFWl/2r
+5uNr1euwcJF2ChFmCO0kt3KKtwWYHhGE4kQYgYVD/6AgFD++/GUhBH3qQJiSi84q
+W9o+X/CHnizLsH1HHWi+9zdA3UQbA7YopJHZc8/+w41t3bvVtvyz3j/HBC7ej65h
+4+q5Ps7AbXfnA+nYzbO/9ULmhotSW5I76IcMQKN/TOU8vJbLnadEe/rUwK3PXTwH
+FfpmTfJFJdoQk/m8ovXVuOaFaMm3/KbN+6XX0El2XuxEMlMeUr39U1YVpH+tR8OO
+OC7voUOqrF36JEjqy+hIKX+Bx97bAgMBAAGjbTBrMB0GA1UdDgQWBBRsVtyUkrrJ
+CX4/xfVvy6XpH6t+cjAXBgNVHREEEDAOggxleGFtcGxlLnRlc3QwDAYDVR0TAQH/
+BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwQQYJKoZI
+hvcNAQEKMDSgDzANBglghkgBZQMEAgEFAKEcMBoGCSqGSIb3DQEBCDANBglghkgB
+ZQMEAgEFAKIDAgEgA4IBAQCwcRej/Vz3wVoTdJFYU6qvortkz+SJw3k4FEl0saKp
+NelKYVdLACxennFMq8XP7raZxCZZGj1cxPPobb3Vg6WNyGIOjsKtaRqVuIWOt6KN
+Xl2sWemCpe9Z7/LIvWXHl2Jsu/3VfwvFLYrCFbw2vgGq2gox7I5aip71aaIG4/it
+sUSmlLUQhTu9s5VwhO2h9OeZjPwB0yg0fOROsJ+F9g2TUldK5lrGIFr5fSp6KtGj
+8Lm2IHgw8+PTDGAJn9N92bWOIYKXIksZNqbKn6VFZpd/fPtp9rN1E1ST2k8fYWAX
+qwL/az/cpA/NBJkkHLr8j5M9gUlvhvX6p2m2cz1flIlZ
+-----END CERTIFICATE-----"
+priv const RSRP_PSS_SAN_PKCS1: str = "-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEA8Fstt1b9GsRdEXpNOVlE72sQMS3/vaqkRqjKYs1MW5RD4Utm
+MxgRVpf9q+bja9XrsHCRdgoRZgjtJLdyircFmB4RhOJEGIGFQ/+gIBQ/vvxlIQR9
+6kCYkovOKlvaPl/wh54sy7B9Rx1ovvc3QN1EGwO2KKSR2XPP/sONbd271bb8s94/
+xwQu3o+uYePquT7OwG135wPp2M2zv/VC5oaLUluSO+iHDECjf0zlPLyWy52nRHv6
+1MCtz108BxX6Zk3yRSXaEJP5vKL11bjmhWjJt/ymzful19BJdl7sRDJTHlK9/VNW
+FaR/rUfDjjgu76FDqqxd+iRI6svoSCl/gcfe2wIDAQABAoIBADmgGqNQs0kWGBwn
+Htmniev+1rh7x0tRXKZmNHOgtfRk5StgOOX6GLoSoapzpkXF2YaJTo6m1koIzNZX
+NxqDy88PMnMSDnJzpyBI6rqWMDxZZeOXIJsnlozYAPtN31LCDLhvF11UeIyyw9i5
+C6G9CuWRK7ytzBv+9LinaMKU/UI88IGjIT2DTAxp4+OpYKVgrcfKsiCWMTtiq1Ra
+PamqxJtrq3L6LHCVAn6Iwtq5xi9iN8tm3+gorDwWKJXEesiXApzZ2o2E8DsOwnOj
+Znjm37F3rzKXlQLq4X90Vhn2wdRfQxCTn0fFEXw7IQTiznMpTJm5+O3QhmvZwthA
+IM5+nmUCgYEA+ejs/4TdHR0mlqBXJR0ftA9pcOnNUcJZx5XGNLGUiJKruxWzIzX4
+ZN+H1bBql7U6QUkqP10v1fathKZB8E0Lt1vnyZ4zc7XOOSfrLw5beflG5+XC8aHi
+TG5EiX7uGp5SXKWI3m1BHAnmTaMAkkP855MEUMJQp4wJIfRKl7Mjc8cCgYEA9jam
+z7a+NUld0DKJLKIJ43WhBpGtA0jfVDwD3PakmW/8f/8zobiOkByTiFWwRqSHJEul
+4R573Bxkh9Q6ldMB99o0a6XH5aQMU+j09LqjClk5beUfDrV0cAlq1qwhCjO3oD5n
+WkzK9UhPejx0rhBDFnLWc20QY+6jpOtLzBdZlE0CgYEA0zxZzuUcDPbN3jWrU1iZ
+qpX4VxOYk8oGHxhvD60mUoY/GASQhWuiCImUhD/46UCq+/H+/s4il+VI572sMJS/
+GX5anmXVMbHznQYr2Xt2QNQ+Zdckfx+Ja3ctAVdDpUY7ccoNtYx9o1iOzQLBgeBr
+zcXLuQN2LxjDw2p8/lrR1ZMCgYEAuSz9ZLeict1NC2sWtFTibwpnI1Oo9hF2thm1
+JhjyTtxk4beEk5sEzepQI3ee7mKLqYajqZ6NtUw9Z9L8hPaAQnMAff3fTB2HkAxj
+PzSnrv7QLJDoPN3IRwMuMWqgJtYiwwhsHwQmmTfbXqndb5SXgGi6VXGvpBk1RrIY
+/dSJ8PkCgYAXseclnafNg876VtQGb50cjBllEJtalZcihvMP41j823/NgscDk/YN
+n5PMlr9LweXU2nbSDNzeb5joF623YjXV3a9adc1Am6nyKfo0E0qfPbUY4jJNOa30
+t3SC3hRyxLPyJAPGHFXcJ7jTo6UhJvyLTSTd9x6iJhMR27Qm1aOf3Q==
+-----END RSA PRIVATE KEY-----"
+priv const RSRP_PSS_SAN_PKCS8: str = "-----BEGIN PRIVATE KEY-----
+MIIEvAIBADALBgkqhkiG9w0BAQoEggSoMIIEpAIBAAKCAQEA8Fstt1b9GsRdEXpN
+OVlE72sQMS3/vaqkRqjKYs1MW5RD4UtmMxgRVpf9q+bja9XrsHCRdgoRZgjtJLdy
+ircFmB4RhOJEGIGFQ/+gIBQ/vvxlIQR96kCYkovOKlvaPl/wh54sy7B9Rx1ovvc3
+QN1EGwO2KKSR2XPP/sONbd271bb8s94/xwQu3o+uYePquT7OwG135wPp2M2zv/VC
+5oaLUluSO+iHDECjf0zlPLyWy52nRHv61MCtz108BxX6Zk3yRSXaEJP5vKL11bjm
+hWjJt/ymzful19BJdl7sRDJTHlK9/VNWFaR/rUfDjjgu76FDqqxd+iRI6svoSCl/
+gcfe2wIDAQABAoIBADmgGqNQs0kWGBwnHtmniev+1rh7x0tRXKZmNHOgtfRk5Stg
+OOX6GLoSoapzpkXF2YaJTo6m1koIzNZXNxqDy88PMnMSDnJzpyBI6rqWMDxZZeOX
+IJsnlozYAPtN31LCDLhvF11UeIyyw9i5C6G9CuWRK7ytzBv+9LinaMKU/UI88IGj
+IT2DTAxp4+OpYKVgrcfKsiCWMTtiq1RaPamqxJtrq3L6LHCVAn6Iwtq5xi9iN8tm
+3+gorDwWKJXEesiXApzZ2o2E8DsOwnOjZnjm37F3rzKXlQLq4X90Vhn2wdRfQxCT
+n0fFEXw7IQTiznMpTJm5+O3QhmvZwthAIM5+nmUCgYEA+ejs/4TdHR0mlqBXJR0f
+tA9pcOnNUcJZx5XGNLGUiJKruxWzIzX4ZN+H1bBql7U6QUkqP10v1fathKZB8E0L
+t1vnyZ4zc7XOOSfrLw5beflG5+XC8aHiTG5EiX7uGp5SXKWI3m1BHAnmTaMAkkP8
+55MEUMJQp4wJIfRKl7Mjc8cCgYEA9jamz7a+NUld0DKJLKIJ43WhBpGtA0jfVDwD
+3PakmW/8f/8zobiOkByTiFWwRqSHJEul4R573Bxkh9Q6ldMB99o0a6XH5aQMU+j0
+9LqjClk5beUfDrV0cAlq1qwhCjO3oD5nWkzK9UhPejx0rhBDFnLWc20QY+6jpOtL
+zBdZlE0CgYEA0zxZzuUcDPbN3jWrU1iZqpX4VxOYk8oGHxhvD60mUoY/GASQhWui
+CImUhD/46UCq+/H+/s4il+VI572sMJS/GX5anmXVMbHznQYr2Xt2QNQ+Zdckfx+J
+a3ctAVdDpUY7ccoNtYx9o1iOzQLBgeBrzcXLuQN2LxjDw2p8/lrR1ZMCgYEAuSz9
+ZLeict1NC2sWtFTibwpnI1Oo9hF2thm1JhjyTtxk4beEk5sEzepQI3ee7mKLqYaj
+qZ6NtUw9Z9L8hPaAQnMAff3fTB2HkAxjPzSnrv7QLJDoPN3IRwMuMWqgJtYiwwhs
+HwQmmTfbXqndb5SXgGi6VXGvpBk1RrIY/dSJ8PkCgYAXseclnafNg876VtQGb50c
+jBllEJtalZcihvMP41j823/NgscDk/YNn5PMlr9LweXU2nbSDNzeb5joF623YjXV
+3a9adc1Am6nyKfo0E0qfPbUY4jJNOa30t3SC3hRyxLPyJAPGHFXcJ7jTo6UhJvyL
+TSTd9x6iJhMR27Qm1aOf3Q==
+-----END PRIVATE KEY-----"
+priv const RSRP_PSS384_SAN_CHAIN: str = "-----BEGIN CERTIFICATE-----
+MIIDszCCAmegAwIBAgICUlIwQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgIF
+AKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgIFAKIDAgEwMBcxFTATBgNVBAMM
+DGV4YW1wbGUudGVzdDAeFw0yNjEyMjMwNDM2MjNaFw0zNjEyMjAwNDM2MjNaMBcx
+FTATBgNVBAMMDGV4YW1wbGUudGVzdDCCAVYwQQYJKoZIhvcNAQEKMDSgDzANBglg
+hkgBZQMEAgIFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgIFAKIDAgEwA4IB
+DwAwggEKAoIBAQC5ir/6ToHT7GbMiKQUanqzB9IXuLu2MaU5XW8v4ZO/W4vgP7CS
+hmNT2CwztPXJR22afM89hJhNF3sb7iMdG7wBsQP01UXUVdte0TtcJKZrvPhAjcmt
+WrfqJfB1YUR3q+Qzr5pYvT28j2ytdi+/JexJEY4EEbA4lT3h3lsOvFbQvy/8gkAV
+zuoF438E2R4tn1wgIY2V+3YTxKnowxC9nqZoCYBraWqcEFfcQpGOpz/V3h6qvhn9
+kt5UpTaxV0gMGzNjYlwSj2SCetCYCCvwTu6/aBDxpNXnCVHIycbEZdm4bqWGfNYC
+r1lWmQaeKkDvuBBHUC+bQUTm493dtC4Kt8FLAgMBAAGjbTBrMB0GA1UdDgQWBBTX
+tJEUudSLttWWYE3/oBbTFnOb9jAXBgNVHREEEDAOggxleGFtcGxlLnRlc3QwDAYD
+VR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEw
+QQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgIFAKEcMBoGCSqGSIb3DQEBCDAN
+BglghkgBZQMEAgIFAKIDAgEwA4IBAQC3cq3pNdgmcDrLXNkvovzA7c1Jli6DTDLR
+pSvyuvcTMp6pdqVbdGhvui/Im0vGTQV3sdV02KxqT8PMwt4nteCywzshWCSsuPuZ
+6xIJUt+35VYSpvVeujKmrqG4H76YHjkkO4u/VbhO0zh2SS8ddUfltnBxiToos32h
+5d94EoIht3l+h2OQ0cFE5SoQ8h3ctwCB92hdPcAL5TPB6EJ2N6JtPDAEBOQcN3H3
+RLp2yXMCfwOsANxnz15ngSIrx7zJ+iOxSmWoGel1Mo8sVBRf92Ao0fuk5psrllJT
+sPfXTRcL8H3nXP4wt9gRBGS2Ipxn7tK5tIkTvzlmU/xgQ2qCTBrh
+-----END CERTIFICATE-----"
+priv const RSRP_PSS384_PKCS8: str = "-----BEGIN PRIVATE KEY-----
+MIIE8AIBADBBBgkqhkiG9w0BAQowNKAPMA0GCWCGSAFlAwQCAgUAoRwwGgYJKoZI
+hvcNAQEIMA0GCWCGSAFlAwQCAgUAogMCATAEggSmMIIEogIBAAKCAQEAuYq/+k6B
+0+xmzIikFGp6swfSF7i7tjGlOV1vL+GTv1uL4D+wkoZjU9gsM7T1yUdtmnzPPYSY
+TRd7G+4jHRu8AbED9NVF1FXbXtE7XCSma7z4QI3JrVq36iXwdWFEd6vkM6+aWL09
+vI9srXYvvyXsSRGOBBGwOJU94d5bDrxW0L8v/IJAFc7qBeN/BNkeLZ9cICGNlft2
+E8Sp6MMQvZ6maAmAa2lqnBBX3EKRjqc/1d4eqr4Z/ZLeVKU2sVdIDBszY2JcEo9k
+gnrQmAgr8E7uv2gQ8aTV5wlRyMnGxGXZuG6lhnzWAq9ZVpkGnipA77gQR1Avm0FE
+5uPd3bQuCrfBSwIDAQABAoIBAACpzSy/5obqRyYWUmRpb1JJGEzkRCwYSDJbKN4G
+YY+w/mApI0UHZfXKM3muIaUXtEbjZHpE9xQhwoAMxnWlUpfhPYyqhDsaqlPP4D5y
+8M6BywFm7hLIk6sqnmlxlUml8oUvET0LZwCGtQTAlkRAqwZus+tEYFl4AWZXmJTh
+ecTVRAIFTM8S4VwgONqagq8kukAn8vgu4ZKyKf+bvshH66Ua5HilAYVunLPzjUwv
+c/UAu38GPyN/LD5m5IFHdtlfGe61yAIt4vHh5SEoDFsOV74oYK+RC8RDls6QGTxy
+d+fbi9JhBS79rvFnPFpP7PWmVNbscOPUMt0upF6VclhlokECgYEA2t7aPds0mGFg
+4MqzlOvoJ79Mar2vNrHFwayshK0BSBWMPesAmIpRSaFRDThVBi7xvFGAjcqUA+VH
+PAmQ75D+sRrVk1nYjKPbXO1Er2ejOVjm07dVSx78q9jl8GRhVs/7vGHKnedRvdpT
+0BzGdLSyVo0/QZTwlJlZpLSLLBFI4FUCgYEA2QSAE+2EnafG2tPRFc94fbcXpxI3
+mNIMgmVEA0t52/PubNd1cH9+SJ6RPrFJVAC05HzMqsMzleeRv8ZnTFQkI0Udy0Mh
+omywxABEVO1e+Ol+wajPBZqMaiRJNU97YmVNLFjZaMwOsbZ0nvXYuuZBccylvQb/
+sopVU+s7+RdtOx8CgYBHDsTyAiHgOvU15flJpxFXHi9UFEM3UZ3vk/zqkjRxT7WZ
+QJuP6pAbhIkI7roD6OfIiPlgj11gqmZnIn/wlzVpEFo4nZnFh0knsUx0WgRPEQLX
+x5Skb+n+bMuyMRS9F4cWEPW0MC6EocZGMaFosGWZ3f+kbhNxWxwUch0g8HelhQKB
+gFsL10wE/vlBlVzjNroGw89CTEsMioSzwwnFwGX9eU99JE9HiX68DlgbJmZ97Hyw
+mzOs5BTUNkUy1OP3MglE17BwY9KOBINnRDXGwuQ6ffjBxSssTkZUk4pIVOpnwSUD
+yP/M+tFLovKN0JmMHPQ0e8ppiDMox4e5H5lIfG3BlVMTAoGARM00CtxjrJatGtVX
+IRj8I0+pqs67NY4jyj+xZXJLk36ZEaCU9UpWkFGCpw9v40D/rCUFQ+5OaQ4iFMZO
+ediX19Rpswr3OD9/LPfRVOSv2oPRaSoAD+Q8/aEGIqQeyjK8mpeDTA5IlTSWp0n0
+axC4nlJHBrBnRWy7xg3JadPkWHw=
+-----END PRIVATE KEY-----"
+priv const RSRP_PSS384_PKCS8_SHA256: str = "-----BEGIN PRIVATE KEY-----
+MIIE8AIBADBBBgkqhkiG9w0BAQowNKAPMA0GCWCGSAFlAwQCAQUAoRwwGgYJKoZI
+hvcNAQEIMA0GCWCGSAFlAwQCAQUAogMCASAEggSmMIIEogIBAAKCAQEAuYq/+k6B
+0+xmzIikFGp6swfSF7i7tjGlOV1vL+GTv1uL4D+wkoZjU9gsM7T1yUdtmnzPPYSY
+TRd7G+4jHRu8AbED9NVF1FXbXtE7XCSma7z4QI3JrVq36iXwdWFEd6vkM6+aWL09
+vI9srXYvvyXsSRGOBBGwOJU94d5bDrxW0L8v/IJAFc7qBeN/BNkeLZ9cICGNlft2
+E8Sp6MMQvZ6maAmAa2lqnBBX3EKRjqc/1d4eqr4Z/ZLeVKU2sVdIDBszY2JcEo9k
+gnrQmAgr8E7uv2gQ8aTV5wlRyMnGxGXZuG6lhnzWAq9ZVpkGnipA77gQR1Avm0FE
+5uPd3bQuCrfBSwIDAQABAoIBAACpzSy/5obqRyYWUmRpb1JJGEzkRCwYSDJbKN4G
+YY+w/mApI0UHZfXKM3muIaUXtEbjZHpE9xQhwoAMxnWlUpfhPYyqhDsaqlPP4D5y
+8M6BywFm7hLIk6sqnmlxlUml8oUvET0LZwCGtQTAlkRAqwZus+tEYFl4AWZXmJTh
+ecTVRAIFTM8S4VwgONqagq8kukAn8vgu4ZKyKf+bvshH66Ua5HilAYVunLPzjUwv
+c/UAu38GPyN/LD5m5IFHdtlfGe61yAIt4vHh5SEoDFsOV74oYK+RC8RDls6QGTxy
+d+fbi9JhBS79rvFnPFpP7PWmVNbscOPUMt0upF6VclhlokECgYEA2t7aPds0mGFg
+4MqzlOvoJ79Mar2vNrHFwayshK0BSBWMPesAmIpRSaFRDThVBi7xvFGAjcqUA+VH
+PAmQ75D+sRrVk1nYjKPbXO1Er2ejOVjm07dVSx78q9jl8GRhVs/7vGHKnedRvdpT
+0BzGdLSyVo0/QZTwlJlZpLSLLBFI4FUCgYEA2QSAE+2EnafG2tPRFc94fbcXpxI3
+mNIMgmVEA0t52/PubNd1cH9+SJ6RPrFJVAC05HzMqsMzleeRv8ZnTFQkI0Udy0Mh
+omywxABEVO1e+Ol+wajPBZqMaiRJNU97YmVNLFjZaMwOsbZ0nvXYuuZBccylvQb/
+sopVU+s7+RdtOx8CgYBHDsTyAiHgOvU15flJpxFXHi9UFEM3UZ3vk/zqkjRxT7WZ
+QJuP6pAbhIkI7roD6OfIiPlgj11gqmZnIn/wlzVpEFo4nZnFh0knsUx0WgRPEQLX
+x5Skb+n+bMuyMRS9F4cWEPW0MC6EocZGMaFosGWZ3f+kbhNxWxwUch0g8HelhQKB
+gFsL10wE/vlBlVzjNroGw89CTEsMioSzwwnFwGX9eU99JE9HiX68DlgbJmZ97Hyw
+mzOs5BTUNkUy1OP3MglE17BwY9KOBINnRDXGwuQ6ffjBxSssTkZUk4pIVOpnwSUD
+yP/M+tFLovKN0JmMHPQ0e8ppiDMox4e5H5lIfG3BlVMTAoGARM00CtxjrJatGtVX
+IRj8I0+pqs67NY4jyj+xZXJLk36ZEaCU9UpWkFGCpw9v40D/rCUFQ+5OaQ4iFMZO
+ediX19Rpswr3OD9/LPfRVOSv2oPRaSoAD+Q8/aEGIqQeyjK8mpeDTA5IlTSWp0n0
+axC4nlJHBrBnRWy7xg3JadPkWHw=
+-----END PRIVATE KEY-----"
+priv const RSRP_PSS384_PKCS8_SHA512: str = "-----BEGIN PRIVATE KEY-----
+MIIE8AIBADBBBgkqhkiG9w0BAQowNKAPMA0GCWCGSAFlAwQCAwUAoRwwGgYJKoZI
+hvcNAQEIMA0GCWCGSAFlAwQCAwUAogMCAUAEggSmMIIEogIBAAKCAQEAuYq/+k6B
+0+xmzIikFGp6swfSF7i7tjGlOV1vL+GTv1uL4D+wkoZjU9gsM7T1yUdtmnzPPYSY
+TRd7G+4jHRu8AbED9NVF1FXbXtE7XCSma7z4QI3JrVq36iXwdWFEd6vkM6+aWL09
+vI9srXYvvyXsSRGOBBGwOJU94d5bDrxW0L8v/IJAFc7qBeN/BNkeLZ9cICGNlft2
+E8Sp6MMQvZ6maAmAa2lqnBBX3EKRjqc/1d4eqr4Z/ZLeVKU2sVdIDBszY2JcEo9k
+gnrQmAgr8E7uv2gQ8aTV5wlRyMnGxGXZuG6lhnzWAq9ZVpkGnipA77gQR1Avm0FE
+5uPd3bQuCrfBSwIDAQABAoIBAACpzSy/5obqRyYWUmRpb1JJGEzkRCwYSDJbKN4G
+YY+w/mApI0UHZfXKM3muIaUXtEbjZHpE9xQhwoAMxnWlUpfhPYyqhDsaqlPP4D5y
+8M6BywFm7hLIk6sqnmlxlUml8oUvET0LZwCGtQTAlkRAqwZus+tEYFl4AWZXmJTh
+ecTVRAIFTM8S4VwgONqagq8kukAn8vgu4ZKyKf+bvshH66Ua5HilAYVunLPzjUwv
+c/UAu38GPyN/LD5m5IFHdtlfGe61yAIt4vHh5SEoDFsOV74oYK+RC8RDls6QGTxy
+d+fbi9JhBS79rvFnPFpP7PWmVNbscOPUMt0upF6VclhlokECgYEA2t7aPds0mGFg
+4MqzlOvoJ79Mar2vNrHFwayshK0BSBWMPesAmIpRSaFRDThVBi7xvFGAjcqUA+VH
+PAmQ75D+sRrVk1nYjKPbXO1Er2ejOVjm07dVSx78q9jl8GRhVs/7vGHKnedRvdpT
+0BzGdLSyVo0/QZTwlJlZpLSLLBFI4FUCgYEA2QSAE+2EnafG2tPRFc94fbcXpxI3
+mNIMgmVEA0t52/PubNd1cH9+SJ6RPrFJVAC05HzMqsMzleeRv8ZnTFQkI0Udy0Mh
+omywxABEVO1e+Ol+wajPBZqMaiRJNU97YmVNLFjZaMwOsbZ0nvXYuuZBccylvQb/
+sopVU+s7+RdtOx8CgYBHDsTyAiHgOvU15flJpxFXHi9UFEM3UZ3vk/zqkjRxT7WZ
+QJuP6pAbhIkI7roD6OfIiPlgj11gqmZnIn/wlzVpEFo4nZnFh0knsUx0WgRPEQLX
+x5Skb+n+bMuyMRS9F4cWEPW0MC6EocZGMaFosGWZ3f+kbhNxWxwUch0g8HelhQKB
+gFsL10wE/vlBlVzjNroGw89CTEsMioSzwwnFwGX9eU99JE9HiX68DlgbJmZ97Hyw
+mzOs5BTUNkUy1OP3MglE17BwY9KOBINnRDXGwuQ6ffjBxSssTkZUk4pIVOpnwSUD
+yP/M+tFLovKN0JmMHPQ0e8ppiDMox4e5H5lIfG3BlVMTAoGARM00CtxjrJatGtVX
+IRj8I0+pqs67NY4jyj+xZXJLk36ZEaCU9UpWkFGCpw9v40D/rCUFQ+5OaQ4iFMZO
+ediX19Rpswr3OD9/LPfRVOSv2oPRaSoAD+Q8/aEGIqQeyjK8mpeDTA5IlTSWp0n0
+axC4nlJHBrBnRWy7xg3JadPkWHw=
+-----END PRIVATE KEY-----"
+priv const RSRP_PSS384_PKCS8_NULL: str = "-----BEGIN PRIVATE KEY-----
+MIIEvAIBADANBgkqhkiG9w0BAQoFAASCBKYwggSiAgEAAoIBAQC5ir/6ToHT7GbM
+iKQUanqzB9IXuLu2MaU5XW8v4ZO/W4vgP7CShmNT2CwztPXJR22afM89hJhNF3sb
+7iMdG7wBsQP01UXUVdte0TtcJKZrvPhAjcmtWrfqJfB1YUR3q+Qzr5pYvT28j2yt
+di+/JexJEY4EEbA4lT3h3lsOvFbQvy/8gkAVzuoF438E2R4tn1wgIY2V+3YTxKno
+wxC9nqZoCYBraWqcEFfcQpGOpz/V3h6qvhn9kt5UpTaxV0gMGzNjYlwSj2SCetCY
+CCvwTu6/aBDxpNXnCVHIycbEZdm4bqWGfNYCr1lWmQaeKkDvuBBHUC+bQUTm493d
+tC4Kt8FLAgMBAAECggEAAKnNLL/mhupHJhZSZGlvUkkYTORELBhIMlso3gZhj7D+
+YCkjRQdl9cozea4hpRe0RuNkekT3FCHCgAzGdaVSl+E9jKqEOxqqU8/gPnLwzoHL
+AWbuEsiTqyqeaXGVSaXyhS8RPQtnAIa1BMCWRECrBm6z60RgWXgBZleYlOF5xNVE
+AgVMzxLhXCA42pqCryS6QCfy+C7hkrIp/5u+yEfrpRrkeKUBhW6cs/ONTC9z9QC7
+fwY/I38sPmbkgUd22V8Z7rXIAi3i8eHlISgMWw5Xvihgr5ELxEOWzpAZPHJ359uL
+0mEFLv2u8Wc8Wk/s9aZU1uxw49Qy3S6kXpVyWGWiQQKBgQDa3to92zSYYWDgyrOU
+6+gnv0xqva82scXBrKyErQFIFYw96wCYilFJoVENOFUGLvG8UYCNypQD5Uc8CZDv
+kP6xGtWTWdiMo9tc7USvZ6M5WObTt1VLHvyr2OXwZGFWz/u8Ycqd51G92lPQHMZ0
+tLJWjT9BlPCUmVmktIssEUjgVQKBgQDZBIAT7YSdp8ba09EVz3h9txenEjeY0gyC
+ZUQDS3nb8+5s13Vwf35InpE+sUlUALTkfMyqwzOV55G/xmdMVCQjRR3LQyGibLDE
+AERU7V746X7BqM8FmoxqJEk1T3tiZU0sWNlozA6xtnSe9di65kFxzKW9Bv+yilVT
+6zv5F207HwKBgEcOxPICIeA69TXl+UmnEVceL1QUQzdRne+T/OqSNHFPtZlAm4/q
+kBuEiQjuugPo58iI+WCPXWCqZmcif/CXNWkQWjidmcWHSSexTHRaBE8RAtfHlKRv
+6f5sy7IxFL0XhxYQ9bQwLoShxkYxoWiwZZnd/6RuE3FbHBRyHSDwd6WFAoGAWwvX
+TAT++UGVXOM2ugbDz0JMSwyKhLPDCcXAZf15T30kT0eJfrwOWBsmZn3sfLCbM6zk
+FNQ2RTLU4/cyCUTXsHBj0o4Eg2dENcbC5Dp9+MHFKyxORlSTikhU6mfBJQPI/8z6
+0Uui8o3QmYwc9DR7ymmIMyjHh7kfmUh8bcGVUxMCgYBEzTQK3GOslq0a1VchGPwj
+T6mqzrs1jiPKP7FlckuTfpkRoJT1SlaQUYKnD2/jQP+sJQVD7k5pDiIUxk552JfX
+1GmzCvc4P38s99FU5K/ag9FpKgAP5Dz9oQYipB7KMryal4NMDkiVNJanSfRrELie
+UkcGsGdFbLvGDclp0+RYfA==
+-----END PRIVATE KEY-----"
+priv const RSRP_RSA2048_PSS_PKCS8: str = "-----BEGIN PRIVATE KEY-----
+MIIEuwIBADALBgkqhkiG9w0BAQoEggSnMIIEowIBAAKCAQEAjnDT0acD2nQKDZWB
+2iHDNkTgjL6MQvFx0D53XJ0aWlk/ERy0rMUOUb4Gi2ZdK7PQZDL+HakVRI20gUe+
+g/Q++kZNnEF+whTcTUK+/SGY1MGNGdSutZeTIyHmL/mjdp0vCGJtlYz1YUX7jhBZ
+8429wUXUCv9HbuvS3BhxR56BY/yawmzUBBPezDOKV1p60hV3mhot3MmSXHOHVJEg
+Li6lPJCss5UZxq+KntzzLiBBRxsN/Zv/b3mDNjjB8yvkW7hO3RQmzpbnitbSShuf
+FrcIQ1lQEjSV9iKrGa7eoKie2P+Pz0krRiOLRkxB4UN/J1xr59ZjgZ+w7F+aI699
+OgeIlwIDAQABAoIBADXFWfD2/3lj/LeMDOzveeXusmXvOLu8sZ5PNnf7xor8zdYD
+5CCkcvdgqM/O4LUyuCRbK5q+zYyHgfCbyMu/VFbeW0X1Y4iYn2F7JOYh3LPULRPn
+OdzLT3wfu+m4b4DDbZHYtk2SXL9Pz9qdSZerlkpztcxA+hJha8QyZfEHYQkBLqwN
+k38aB21rwGhSwpvdZTV13jyWFaAYsdsSSlJY2QMadeK3J1a4ni+8ny1S3YHG2JN8
+6LE7+nkLrspYgaYOCLTmJlkPI3U8X2cA1M3gZD3Aii3wVQYerp+ZzOyKXIiP7Rt+
+N4Xcp7uHFLkvXYkPCVG/aAts7NPX+Vbj6HmbamECgYEAwRfJadsnbjD+HiLd04CD
+LbKShLfSZH4gmX4KCCAxbrk6FGRwGo+eLEE2jUzhNJizDdWb5ZISgICHQNZykC6n
+HoNcxK/gT/xVXFlHjRZPKia3Ku6792IQ5Obp3uvf+ROB+y6FZprZ26mbbrkANE5M
+fPu6JRF5Tpa6Q9RJL+XB2M0CgYEAvNiURTuIlHTD89c+KkA6kjmzFRtReGPd8H1J
+0li1Hg1BuVOam3xwTxbNRlyRmB5863pvULn3GAPmJ5rjq9seCGDY6tdCB/giy0tY
+z7+zN73MvI+EAzbxpcQWSMcLW5xik6QACv2ckxeXXfpmvGCmxuO98BkYhAS4Hb27
+0kJ5tvMCgYAa7Sk+JLx75kMZir0qSEqCrds2vLePIfOD1AqsFWkvSo8p1tO3MH3b
+KADmdWkWP5EAheAmhFcmKkYyKXVyW78cRy9BklESdlqk9SJAL3M8qodyajY2CivW
+78h/OJ9UCX9fup4Jr+BffGhbaVr48E5EQ4oyrxwedHBnEwxdrIl6pQKBgDrCiSAh
+rhXDX1V4G/e5lH/7RCXFIkx7hotV8Kpqv7BiH5ky0mCfD7MMPUMven4CvovmxMwx
+kRj/3ZVlNII849NnjxdDc2BXbTwkbbX2yCUIAbSKU2FMr1QM94IdrQMMXf/if8Dr
+uNRr+sVbLKxgxoQMSQV0SZSKg199sftyg7zRAoGBAJEsfOfXx1NLGG4xxax5pb+V
+ucbFKd944IfGNtXTRb8n651I/CpgPf7k3bvcVsVgPXdUkVv6FyjHjinRsDOzJTuQ
+13uNuysXVMolqY1VnyGYth8KYuUbv8tONOQ47Zbyun4gvPBDQpa5j/Sy/ib5iupX
++SeXs7Zupv+r+Mww8qcY
+-----END PRIVATE KEY-----"
+
 test "RSAPSS loader rejects oversized p and q slices, small factors and composite factors cleanly" {
     assert sct_check_key(sct_key_result(RSRP_RSA3072_OVERSIZED), ServerConfigError.UnsupportedKey)
     assert sct_check_key(sct_key_result(RSRP_RSA4096_OVERSIZED), ServerConfigError.UnsupportedKey)
@@ -807,14 +1049,101 @@ test "RSAPSS loader rejects oversized p and q slices, small factors and composit
     assert sct_check_key(sct_key_result(RSRP_RSA_COMPOSITE), ServerConfigError.UnsupportedKey)
 }
 
-test "id-RSASSA-PSS leaf certificate is rejected by ServerKey.matches" {
+test "ServerKey matches and promotes plain RSA keys against unrestricted id-RSASSA-PSS leaves" {
     let chain: Vec<Vec<u8>> = cfg_chain_pem(RSRP_PSS_CHAIN)?
     let cert: Cert = Cert.parse(chain[0].view_of())?
-    let key: ServerKey = ServerKey.from_pem(RSRP_PSS_RSA_KEY)?
+    let plain: ServerKey = ServerKey.from_pem(RSRP_PSS_RSA_KEY)?
     assert cert.key is PublicKey.Rsa { form: RsaForm.Pss, .. }
-    assert !key.matches(cert.key, chain[0].view_of())
-    key.wipe()
-    assert sct_check_identity(sct_identity_result(RSRP_PSS_CHAIN, RSRP_PSS_RSA_KEY), ServerConfigError.KeyMismatch)
+    assert plain.scheme() == SigScheme.RsaPssRsaeSha256
+    assert plain.matches(cert.key, chain[0].view_of())
+    plain.wipe()
+    let old_identity: ServerIdentity = ServerIdentity.from_pem(RSRP_PSS_CHAIN, RSRP_PSS_RSA_KEY, ["example.test"])?
+    assert old_identity.key.scheme() == SigScheme.RsaPssPssSha256
+    old_identity.wipe()
+
+    let pub_info = rsrp_rsa_pub(RSRP_PSS_SAN_CHAIN)?
+    let der: Vec<u8> = pub_info.0
+    let n: [u8] = span_bytes(der.view_of(), pub_info.1)
+    let e: [u8] = span_bytes(der.view_of(), pub_info.2)
+    let promoted: ServerIdentity = ServerIdentity.from_pem(RSRP_PSS_SAN_CHAIN, RSRP_PSS_SAN_PKCS1, ["example.test"])?
+    defer promoted.wipe()
+    assert promoted.key.scheme() == SigScheme.RsaPssPssSha256
+    let msg: str = "TLS 1.3, server CertificateVerify"
+    let seed: [u8; 32] = [0x41; 32]
+    let d256: [u8; 32] = [0; 32]
+    hash_into(HashAlg.Sha256, msg, mut d256)
+    let s256: Vec<u8> = promoted.key.sign_scheme(SigScheme.RsaPssPssSha256, msg, seed)?
+    rsa_pss_verify(n, e, HashAlg.Sha256, d256, s256.view_of())?
+    let d384: [u8; 48] = [0; 48]
+    hash_into(HashAlg.Sha384, msg, mut d384)
+    let s384: Vec<u8> = promoted.key.sign_scheme(SigScheme.RsaPssPssSha384, msg, seed)?
+    rsa_pss_verify(n, e, HashAlg.Sha384, d384, s384.view_of())?
+    let d512: [u8; 64] = [0; 64]
+    hash_into(HashAlg.Sha512, msg, mut d512)
+    let s512: Vec<u8> = promoted.key.sign_scheme(SigScheme.RsaPssPssSha512, msg, seed)?
+    rsa_pss_verify(n, e, HashAlg.Sha512, d512, s512.view_of())?
+    zeroize_bytes(mut d256)
+    zeroize_bytes(mut d384)
+    zeroize_bytes(mut d512)
+    let rejected_rsae: bool = try { let _ = promoted.key.sign_scheme(SigScheme.RsaPssRsaeSha256, msg, seed)?; false } catch { BadSignature {} => true }
+    assert rejected_rsae
+}
+
+test "PKCS8 id-RSASSA-PSS keys parse unrestricted and fixed-hash forms" {
+    let unrestricted: ServerKey = ServerKey.from_pem(RSRP_PSS_SAN_PKCS8)?
+    defer unrestricted.wipe()
+    assert unrestricted.scheme() == SigScheme.RsaPssPssSha256
+    let sig: Vec<u8> = unrestricted.sign("id-RSASSA-PSS PKCS8")?
+    assert sig.len() == 256
+
+    let msg: str = "id-RSASSA-PSS PKCS8"
+    let seed: [u8; 32] = [0x42; 32]
+    let fixed384: ServerKey = ServerKey.from_pem(RSRP_PSS384_PKCS8)?
+    defer fixed384.wipe()
+    assert fixed384.scheme() == SigScheme.RsaPssPssSha384
+    let wrong256: bool = try { let _ = fixed384.sign_scheme(SigScheme.RsaPssPssSha256, msg, seed)?; false } catch { BadSignature {} => true }
+    let wrong512: bool = try { let _ = fixed384.sign_scheme(SigScheme.RsaPssPssSha512, msg, seed)?; false } catch { BadSignature {} => true }
+    assert wrong256 && wrong512
+    let pub_info = rsrp_rsa_pub(RSRP_PSS384_SAN_CHAIN)?
+    let der: Vec<u8> = pub_info.0
+    let digest: [u8; 48] = [0; 48]
+    hash_into(HashAlg.Sha384, msg, mut digest)
+    let s384: Vec<u8> = fixed384.sign_scheme(SigScheme.RsaPssPssSha384, msg, seed)?
+    rsa_pss_verify(span_bytes(der.view_of(), pub_info.1), span_bytes(der.view_of(), pub_info.2), HashAlg.Sha384, digest, s384.view_of())?
+    zeroize_bytes(mut digest)
+
+    let fixed256: ServerKey = ServerKey.from_pem(RSRP_PSS384_PKCS8_SHA256)?
+    assert fixed256.scheme() == SigScheme.RsaPssPssSha256
+    fixed256.wipe()
+    let fixed512: ServerKey = ServerKey.from_pem(RSRP_PSS384_PKCS8_SHA512)?
+    assert fixed512.scheme() == SigScheme.RsaPssPssSha512
+    fixed512.wipe()
+    assert sct_check_key(sct_key_result(RSRP_PSS384_PKCS8_NULL), ServerConfigError.BadPem)
+
+    let promoted: ServerIdentity = ServerIdentity.from_pem(RSRP_PSS_SAN_CHAIN, RSRP_PSS_SAN_PKCS8, ["example.test"])?
+    assert promoted.key.scheme() == SigScheme.RsaPssPssSha256
+    promoted.wipe()
+}
+
+test "id-RSASSA-PSS form mismatches are rejected as KeyMismatch" {
+    assert sct_check_identity(sct_identity_result(RSRP_RSA2048_CHAIN, RSRP_RSA2048_PSS_PKCS8), ServerConfigError.KeyMismatch)
+    assert sct_check_identity(sct_identity_result(RSRP_PSS384_SAN_CHAIN, RSRP_PSS384_PKCS8_SHA256), ServerConfigError.KeyMismatch)
+    assert sct_check_key(sct_key_result(RSRP_PSS384_PKCS8_NULL), ServerConfigError.BadPem)
+
+    let chain: Vec<Vec<u8>> = cfg_chain_pem(RSRP_RSA2048_CHAIN)?
+    let key: ServerKey = ServerKey.from_pem(RSRP_RSA2048_PSS_PKCS8)?
+    let outcome: Result<TlsServer, ServerConfigError> = try {
+        Result.Ok(TlsServer.from_config(ServerConfig {
+            identities: [ServerIdentity { chain, key, names: ["example.test"] }],
+            fallback: Option.Some(0),
+        })?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match outcome {
+        Result.Ok(server) => { server.close(); assert false }
+        Result.Err(err) => assert err == ServerConfigError.KeyMismatch
+    }
 }
 
 test "TLS 1.3 client rejects an unoffered CertificateVerify signature scheme" {
@@ -827,12 +1156,12 @@ test "TLS 1.3 client rejects an unoffered CertificateVerify signature scheme" {
         transcript: Sha2.new(suite.hash()), schedule: KeySchedule.early(suite.hash()),
         client_secret: [0; 48], server_secret: [0; 48],
         read: HalfConn.from_secret(suite, key), write: HalfConn.from_secret(suite, key),
-        inbox: std.bytes.Bytes.new(), alpn: Option.None, cert_request: false,
+        inbox: std.bytes.Bytes.new(), alpn: Option.None, did_hrr: false, cert_request: false,
         ccs_sent: false, idle: 0,
     }
     let leaf: Leaf = Leaf {
         key_buf: [], key: PublicKey.Rsa { n: std.bytes.Span { off: 0, len: 0 }, e: std.bytes.Span { off: 0, len: 0 }, form: RsaForm.Rsae },
-        not_after: 0, chain_len: 1, scheme: Option.None,
+        not_after: 0, chain_len: 1, peer_certificates: [], verified_chain: [], scheme: Option.None,
     }
     let msg = std.bytes.Bytes.new()
     msg.push_byte(0x0f)
@@ -1026,13 +1355,17 @@ priv fn rsrp_drive_server(move first: ServerHandshake, client: [u8], mut rx: std
 }
 
 priv fn rsrp_exchange(chain_pem: str, key_pem: str, root_pem: str, want: SigScheme, order: u8) needs { std.test.Asserts } fails { Error, ServerConfigError } {
-    let chain: Vec<Vec<u8>> = cfg_chain_pem(chain_pem)?
-    let roots: TrustStore = TrustStore.from_pem(root_pem)?
-    let key: ServerKey = ServerKey.from_pem(key_pem)?
     let offered: Vec<SigScheme> = []
     if order == 1 { offered.push(SigScheme.RsaPssRsaeSha384); offered.push(SigScheme.RsaPssRsaeSha256) }
     if order == 2 { offered.push(SigScheme.RsaPssRsaeSha512); offered.push(SigScheme.RsaPssRsaeSha384); offered.push(SigScheme.RsaPssRsaeSha256) }
     if order == 3 { offered.push(SigScheme.RsaPssRsaeSha384) }
+    rsrp_exchange_schemes(chain_pem, key_pem, root_pem, move offered, want)?
+}
+
+priv fn rsrp_exchange_schemes(chain_pem: str, key_pem: str, root_pem: str, move offered: Vec<SigScheme>, want: SigScheme) needs { std.test.Asserts } fails { Error, ServerConfigError } {
+    let chain: Vec<Vec<u8>> = cfg_chain_pem(chain_pem)?
+    let roots: TrustStore = TrustStore.from_pem(root_pem)?
+    let key: ServerKey = ServerKey.from_pem(key_pem)?
     let cfg: ClientConfig = ClientConfig { server_name: ServerName.Dns { name: "example.test" }, roots, sig_schemes: offered }
     let listener: TlsServer = TlsServer.from_config(ServerConfig {
         identities: [ServerIdentity { chain, key, names: ["example.test"] }],
@@ -1156,11 +1489,11 @@ test "TLS 1.3 client restricted to one signature scheme completes when the serve
     rsrp_exchange(RSRP_RSA2048_CHAIN, RSRP_RSA2048_KEY, RSRP_RSA2048_ROOT, SigScheme.RsaPssRsaeSha384, 3)?
 }
 
-test "TLS 1.3 rejects no common signature scheme for an RSA identity" {
-    let chain: Vec<Vec<u8>> = cfg_chain_pem(RSRP_RSA2048_CHAIN)?
-    let roots: TrustStore = TrustStore.from_pem(RSRP_RSA2048_ROOT)?
-    let key: ServerKey = ServerKey.from_pem(RSRP_RSA2048_KEY)?
-    let cfg: ClientConfig = ClientConfig { server_name: ServerName.Dns { name: "example.test" }, roots, sig_schemes: [SigScheme.Ed25519] }
+priv fn rsrp_rejects_no_common(chain_pem: str, key_pem: str, root_pem: str, move offered: Vec<SigScheme>) -> bool fails { Error, ServerConfigError } {
+    let chain: Vec<Vec<u8>> = cfg_chain_pem(chain_pem)?
+    let roots: TrustStore = TrustStore.from_pem(root_pem)?
+    let key: ServerKey = ServerKey.from_pem(key_pem)?
+    let cfg: ClientConfig = ClientConfig { server_name: ServerName.Dns { name: "example.test" }, roots, sig_schemes: offered }
     let listener: TlsServer = TlsServer.from_config(ServerConfig {
         identities: [ServerIdentity { chain, key, names: ["example.test"] }],
         fallback: Option.Some(0),
@@ -1199,7 +1532,28 @@ test "TLS 1.3 rejects no common signature scheme for an RSA identity" {
         err => Result.Err(err)
     }
     let _ = c1.abort()
-    assert outcome == Result.Err(Error.Protocol { rule: Rule.NoCommonSignature, at: Phase.ClientHello })
+    outcome == Result.Err(Error.Protocol { rule: Rule.NoCommonSignature, at: Phase.ClientHello })
+}
+
+test "TLS 1.3 rejects no common signature scheme for an RSA identity" {
+    let offered: Vec<SigScheme> = [SigScheme.Ed25519]
+    assert rsrp_rejects_no_common(RSRP_RSA2048_CHAIN, RSRP_RSA2048_KEY, RSRP_RSA2048_ROOT, move offered)?
+}
+
+test "TLS 1.3 promotes plain RSA keys to id-RSASSA-PSS leaves and negotiates rsa_pss_pss_*" {
+    for scheme in [SigScheme.RsaPssPssSha256, SigScheme.RsaPssPssSha384, SigScheme.RsaPssPssSha512] {
+        let offered: Vec<SigScheme> = [scheme]
+        rsrp_exchange_schemes(RSRP_PSS_SAN_CHAIN, RSRP_PSS_SAN_PKCS1, RSRP_PSS_SAN_CHAIN, move offered, scheme)?
+    }
+}
+
+test "TLS 1.3 negotiates fixed-hash id-RSASSA-PSS identities and rejects unmatched PSS hashes" {
+    let offered: Vec<SigScheme> = [SigScheme.RsaPssPssSha256, SigScheme.RsaPssPssSha384]
+    rsrp_exchange_schemes(RSRP_PSS384_SAN_CHAIN, RSRP_PSS384_PKCS8, RSRP_PSS384_SAN_CHAIN, move offered, SigScheme.RsaPssPssSha384)?
+    let offered_unrestricted: Vec<SigScheme> = [SigScheme.RsaPssPssSha512, SigScheme.RsaPssPssSha256]
+    rsrp_exchange_schemes(RSRP_PSS_SAN_CHAIN, RSRP_PSS_SAN_PKCS8, RSRP_PSS_SAN_CHAIN, move offered_unrestricted, SigScheme.RsaPssPssSha512)?
+    let offered_256: Vec<SigScheme> = [SigScheme.RsaPssPssSha256]
+    assert rsrp_rejects_no_common(RSRP_PSS384_SAN_CHAIN, RSRP_PSS384_PKCS8, RSRP_PSS384_SAN_CHAIN, move offered_256)?
 }
 
 priv fn rsrp_sign_fails(secret: [u8], digest: [u8], salt: [u8]) -> bool {

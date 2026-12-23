@@ -9,7 +9,7 @@ priv fn hex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
 priv fn seed(n: u8) -> [u8; 32] { [n; 32] }
 priv fn now() -> std.time.Timestamp { std.time.Timestamp { ns: 1800000000i64 * 1000000000 } }
 
-priv fn server() -> tls.TlsServer fails { tls.ServerConfigError } {
+priv fn server_with_keylog(keylog: bool) -> tls.TlsServer fails { tls.ServerConfigError } {
     let raw_key: Vec<u8> = hex(KEY)
     let key: tls.ServerKey = tls.ServerKey.ed25519(tls.array32(raw_key.view_of()))
     std.crypto.Wipe.wipe_in_place(mut raw_key)
@@ -17,14 +17,25 @@ priv fn server() -> tls.TlsServer fails { tls.ServerConfigError } {
         identities: [tls.ServerIdentity { chain: [hex(LEAF)], key, names: ["example.test"] }],
         fallback: .Some(0),
         alpn: ["h2"],
+        keylog,
     })?
 }
 
-priv fn client_cfg() -> tls.ClientConfig fails { tls.CertRejected } {
+priv fn server() -> tls.TlsServer fails { tls.ServerConfigError } {
+    server_with_keylog(false)?
+}
+
+priv fn client_cfg_with_keylog(keylog: bool) -> tls.ClientConfig fails { tls.CertRejected } {
     let roots = tls.TrustStore.new()
     let root: Vec<u8> = hex(ROOT)
     roots.insert_der(root.view_of())?
-    tls.ClientConfig { server_name: tls.ServerName.Dns { name: "example.test" }, roots, alpn: ["http/1.1", "h2"] }
+    let cfg: tls.ClientConfig = tls.ClientConfig { server_name: tls.ServerName.Dns { name: "example.test" }, roots, alpn: ["http/1.1", "h2"] }
+    cfg.keylog = keylog
+    cfg
+}
+
+priv fn client_cfg() -> tls.ClientConfig fails { tls.CertRejected } {
+    client_cfg_with_keylog(false)?
 }
 
 /// Returns listener, client, server; all three remain owned by the caller.
@@ -112,10 +123,10 @@ priv fn read_ready(move s: Stream, mut plain: std.bytes.Bytes) -> (Stream, Flow)
     }
 }
 
-priv fn connected() -> (Stream, Stream) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { HandshakeError, tls.Error, tls.ServerConfigError, tls.CertRejected, std.sys.IoError } {
+priv fn connected_with(keylog: bool) -> (Stream, Stream) needs { std.sys.Net, std.sys.Clock } fails { HandshakeError, tls.Error, tls.ServerConfigError, tls.CertRejected, std.sys.IoError } {
     let (listener, client_fd, server_fd) = pair()?
     let identity: tls.TlsServer = try {
-        server()?
+        server_with_keylog(keylog)?
     } catch {
         err => {
             std.sys.Net.close(move listener) ?? ()
@@ -125,7 +136,7 @@ priv fn connected() -> (Stream, Stream) needs { std.sys.Net, std.sys.Clock, std.
         }
     }
     let cfg: tls.ClientConfig = try {
-        client_cfg()?
+        client_cfg_with_keylog(keylog)?
     } catch {
         err => {
             identity.close()
@@ -175,6 +186,10 @@ priv fn connected() -> (Stream, Stream) needs { std.sys.Net, std.sys.Clock, std.
         }
     }
     (client, server)
+}
+
+priv fn connected() -> (Stream, Stream) needs { std.sys.Net, std.sys.Clock } fails { HandshakeError, tls.Error, tls.ServerConfigError, tls.CertRejected, std.sys.IoError } {
+    connected_with(false)?
 }
 
 /// One mocked socket call: move at most `max` bytes and return short, fail with `code`, or do
@@ -1132,6 +1147,36 @@ test "a buffered read fails the session closed on a drain error" {
     }
 }
 
+test "streams expose the handshake's peer certificate context" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = connected()?
+        let want_wire: Vec<Vec<u8>> = [hex(LEAF)]
+        let want_chain: Vec<Vec<u8>> = [hex(LEAF), hex(ROOT)]
+        let client_ok: bool = match client.client_peer() {
+            Option.Some(info) => info.did_hrr == false
+                && info.sni == Option.Some { value: "example.test" }
+                && info.peer_certificates == want_wire
+                && info.verified_chain == want_chain
+                && info.chain_len == 1,
+            Option.None => false,
+        }
+        let server_ok: bool = match server.server_peer() {
+            Option.Some(info) => info.did_hrr == false
+                && info.sni == Option.Some { value: "example.test" }
+                && info.local_certificate == want_wire
+                && info.alpn == Option.Some { value: "h2" },
+            Option.None => false,
+        }
+        let client_has_server = client.server_peer() is Option.Some
+        let server_has_client = server.client_peer() is Option.Some
+        let alpn_ok: bool = client.alpn() == Option.Some { value: "h2" }
+            && server.alpn() == Option.Some { value: "h2" }
+        client.close()
+        server.close()
+        assert client_ok && server_ok && !client_has_server && !server_has_client && alpn_ok
+    }
+}
+
 test "sealed Wire, Handshake, and Stream accessors track buffers and release fds" {
     provide { std.sys.Net.Live, std.sys.Clock.Live } {
         let (listener, cfd, sfd) = pair()?
@@ -1332,5 +1377,50 @@ test "Wire.drain compacts under sustained backpressure and preserves byte stream
         w.close()
         peer.close()
         assert blocked && ok && done_ok && end_ok
+    }
+}
+
+priv fn st_ekm_vec(s: Stream, label: str, context: [u8], out_len: u64) -> Vec<u8> {
+    try {
+        s.export_keying_material(label, context, out_len)?
+    } catch {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => []
+    }
+}
+
+priv fn st_ekm_into_ok(s: Stream, label: str, context: [u8], mut out: [u8]) -> bool {
+    try {
+        s.export_keying_material_into(label, context, mut out)?
+        true
+    } catch {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => false
+    }
+}
+
+test "Stream forwards ExportKeyingMaterial and drains NSS keylog for both roles" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client, server) = connected_with(true)?
+        let clog: Vec<u8> = client.take_keylog()
+        let slog: Vec<u8> = server.take_keylog()
+        assert clog.len() > 0 && clog.view_of().eq(slog.view_of())
+        assert client.take_keylog().len() == 0 && server.take_keylog().len() == 0
+        let ce: Vec<u8> = st_ekm_vec(client, "EXPORTER-test", "context", 32)
+        let se: Vec<u8> = st_ekm_vec(server, "EXPORTER-test", "context", 32)
+        assert ce.len() == 32 && ce.view_of().eq(se.view_of())
+        let into: [u8; 32] = [0; 32]
+        assert st_ekm_into_ok(client, "EXPORTER-test", "context", mut into)
+        assert ce.view_of().eq(into)
+        assert st_ekm_vec(client, "EXPORTER-test", "context", 0).len() == 0
+        let empty: [u8; 1] = [7u8]
+        assert st_ekm_into_ok(client, "EXPORTER-test", "context", mut empty[0..0])
+        assert empty[0] == 7u8
+        let long: str = ""
+        for _ in 0..250 { long.push("a") }
+        let bad: Result<Vec<u8>, tls.Error> = try {
+            Result.Ok(client.export_keying_material(long, "", 32)?)
+        } catch { err => Result.Err(err) }
+        assert bad == Result.Err(tls.Error.Protocol { rule: tls.Rule.IllegalParameter, at: tls.Phase.Connected })
+        client.close()
+        server.close()
     }
 }

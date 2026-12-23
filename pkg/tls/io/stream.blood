@@ -11,10 +11,11 @@ priv enum Role {
 }
 
 /// What one role-agnostic step left the caller holding: either the next linear handshake, or the
-/// established session.
+/// established session and what the handshake proved about the peer.
 priv enum RoleStep {
     NeedMore { role: Role }
-    Established { session: tls.Session, alpn: Option<str> }
+    EstablishedClient { session: tls.Session, peer: tls.PeerInfo }
+    EstablishedServer { session: tls.Session, peer: tls.ServerPeer }
 }
 
 pub struct Handshake {
@@ -29,6 +30,10 @@ pub struct Stream {
     priv peer_closed: bool,
     /// Negotiated protocol for the lifetime of this stream; absent if ALPN was omitted.
     priv alpn: Option<str> = .None,
+    /// What a client handshake proved about the server; absent on server-role or generic streams.
+    priv client_peer: Option<tls.PeerInfo> = .None,
+    /// What a server handshake recorded about the client; absent on client-role or generic streams.
+    priv server_peer: Option<tls.ServerPeer> = .None,
 }
 
 @derive(Eq, Show, Copy)
@@ -52,11 +57,11 @@ priv fn step_role(move role: Role, mut rx: std.bytes.Bytes, mut tx: std.bytes.By
     match role {
         Role.Server { hs } => match hs.step(mut rx, mut tx)? {
             tls.ServerProgress.NeedMore { hs: next } => RoleStep.NeedMore { role: Role.Server { hs: next } }
-            tls.ServerProgress.Established { session, peer } => RoleStep.Established { session, alpn: peer.alpn }
+            tls.ServerProgress.Established { session, peer } => RoleStep.EstablishedServer { session, peer }
         }
         Role.Client { hs } => match hs.step(mut rx, mut tx)? {
             tls.Progress.NeedMore { hs: next } => RoleStep.NeedMore { role: Role.Client { hs: next } }
-            tls.Progress.Established { session, peer } => RoleStep.Established { session, alpn: peer.alpn }
+            tls.Progress.Established { session, peer } => RoleStep.EstablishedClient { session, peer }
         }
     }
 }
@@ -121,11 +126,44 @@ pub fn Stream.from_session(move wire: Wire, move session: tls.Session, alpn: Opt
     Stream { wire, session, peer_closed: false, alpn: alpn.clone() }
 }
 
+/// Wraps an established client session together with what its handshake proved about the server.
+pub fn Stream.from_client_session(move wire: Wire, move session: tls.Session, move peer: tls.PeerInfo) -> Stream {
+    let alpn: Option<str> = peer.alpn.clone()
+    Stream { wire, session, peer_closed: false, alpn, client_peer: Option.Some(peer), server_peer: Option.None }
+}
+
+/// Wraps an established server session together with what its handshake recorded about the client.
+pub fn Stream.from_server_session(move wire: Wire, move session: tls.Session, move peer: tls.ServerPeer) -> Stream {
+    let alpn: Option<str> = peer.alpn.clone()
+    Stream { wire, session, peer_closed: false, alpn, client_peer: Option.None, server_peer: Option.Some(peer) }
+}
+
 /// Negotiated ALPN protocol for the lifetime of this stream, or `None` if omitted.
 pub fn Stream.alpn(s: Stream) -> Option<str> { s.alpn.clone() }
 
+/// What a client handshake proved about the server, when this stream was opened by a client.
+pub fn Stream.client_peer(s: Stream) -> Option<tls.PeerInfo> { s.client_peer.clone() }
+
+/// What a server handshake recorded about the client, when this stream was opened by a server.
+pub fn Stream.server_peer(s: Stream) -> Option<tls.ServerPeer> { s.server_peer.clone() }
+
 /// True while the underlying TLS session has not failed closed.
 pub fn Stream.is_alive(s: Stream) -> bool { s.session.is_alive() }
+
+/// Exports keying material (RFC 8446 §7.5) into `out`.
+pub fn Stream.export_keying_material_into(s: Stream, label: str, context: [u8], mut out: [u8]) fails { tls.Error } {
+    s.session.export_keying_material_into(label, context, mut out)?
+}
+
+/// Allocates and returns `out_len` bytes of exported keying material (RFC 8446 §7.5).
+pub fn Stream.export_keying_material(s: Stream, label: str, context: [u8], out_len: u64) -> Vec<u8> fails { tls.Error } {
+    s.session.export_keying_material(label, context, out_len)?
+}
+
+/// Drains NSS SSLKEYLOGFILE lines captured for this stream's session, zeroizing the buffer.
+pub fn Stream.take_keylog(mut s: Stream) -> Vec<u8> {
+    s.session.take_keylog()
+}
 
 /// True once the peer's `close_notify` alert has been received.
 pub fn Stream.peer_closed(s: Stream) -> bool { s.peer_closed }
@@ -217,16 +255,23 @@ pub fn Handshake.advance(move state: Handshake) -> Drive needs { std.sys.Net } f
                 }
                 break Drive.Waiting { hs: next }
             }
-            RoleStep.Established { session, alpn } => {
-                let stream: Stream = Stream.from_session(move wire, move session, alpn)
-                if stream.flush() is Flush.Failed { error } {
-                    stream.close()
-                    fail error
-                }
-                break Drive.Open { stream }
+            RoleStep.EstablishedClient { session, peer } => {
+                break stream_opened(Stream.from_client_session(move wire, move session, move peer))?
+            }
+            RoleStep.EstablishedServer { session, peer } => {
+                break stream_opened(Stream.from_server_session(move wire, move session, move peer))?
             }
         }
     }
+}
+
+/// Flushes an established stream's queued ciphertext, failing closed on a send error.
+priv fn stream_opened(move stream: Stream) -> Drive needs { std.sys.Net } fails { tls.Error } {
+    if stream.flush() is Flush.Failed { error } {
+        stream.close()
+        fail error
+    }
+    Drive.Open { stream }
 }
 
 /// Drops both directions and any partial send of one wire. A dead session keeps no ciphertext.

@@ -130,7 +130,7 @@ priv fn cfg_pkcs8_attrs(r: DerReader, der: [u8], item: DerItem) fails { BadDer }
 }
 
 /// Parses an RFC 8017 §A.1.1 RSAPublicKey carried inside a PKCS#8 v2 `[1] publicKey` BIT STRING.
-priv fn cfg_pkcs8_rsa_pub(r: DerReader, der: [u8], body: std.bytes.Span) -> PublicKey fails { BadDer } {
+priv fn cfg_pkcs8_rsa_pub(r: DerReader, der: [u8], body: std.bytes.Span, form: RsaForm) -> PublicKey fails { BadDer } {
     let outer: DerReader = r.over(body)?
     let seq: DerItem = outer.expect(der, DER_SEQUENCE)?
     outer.finish()?
@@ -138,12 +138,13 @@ priv fn cfg_pkcs8_rsa_pub(r: DerReader, der: [u8], body: std.bytes.Span) -> Publ
     let n: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
     let e: std.bytes.Span = der_uint(der, fields.expect(der, DER_INTEGER)?)?
     fields.finish()?
-    PublicKey.Rsa { n, e, form: RsaForm.Rsae }
+    PublicKey.Rsa { n, e, form }
 }
 
 @derive(Copy)
 priv struct CfgPkcs8 {
     kind: ServerKeyKind
+    form: RsaForm
     private: std.bytes.Span
     public: Option<PublicKey>
 }
@@ -162,6 +163,7 @@ priv fn cfg_pkcs8_parse(der: [u8]) -> CfgPkcs8 fails { ServerConfigError } {
         let alg: DerReader = fields.enter(alg_item)?
         let oid: DerItem = alg.expect(der, DER_OID)?
         let algorithm: [u8] = span_bytes(der, der_oid(der, oid)?)
+        let rsa_form: RsaForm = RsaForm.Rsae
         let kind: ServerKeyKind = if algorithm.eq([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]) {
             let curve_item: DerItem = alg.expect(der, DER_OID)?
             let curve_oid: [u8] = span_bytes(der, der_oid(der, curve_item)?)
@@ -180,6 +182,18 @@ priv fn cfg_pkcs8_parse(der: [u8]) -> CfgPkcs8 fails { ServerConfigError } {
             if !alg.done() {
                 let params: DerItem = alg.next(der)?
                 if params.tag != DER_NULL || params.body.len != 0 { fail cfg_bad_pem() }
+            }
+            ServerKeyKind.Rsa
+        } else if algorithm.eq([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]) {
+            rsa_form = if alg.done() {
+                RsaForm.Pss
+            } else {
+                let params: DerItem = alg.next(der)?
+                if params.tag == DER_NULL { fail cfg_bad_pem() }
+                match x509_read_pss(alg, der, Option.Some(params))? {
+                    Option.Some(SigAlg.RsaPss { hash }) => RsaForm.PssFixed { hash }
+                    _ => fail ServerConfigError.UnsupportedKey
+                }
             }
             ServerKeyKind.Rsa
         } else {
@@ -223,22 +237,22 @@ priv fn cfg_pkcs8_parse(der: [u8]) -> CfgPkcs8 fails { ServerConfigError } {
                 ServerKeyKind.P256 => PublicKey.P256 { point: pub_span }
                 ServerKeyKind.P384 => PublicKey.P384 { point: pub_span }
                 ServerKeyKind.P521 => PublicKey.P521 { point: pub_span }
-                ServerKeyKind.Rsa => cfg_pkcs8_rsa_pub(fields, der, pub_span)?
+                ServerKeyKind.Rsa => cfg_pkcs8_rsa_pub(fields, der, pub_span, rsa_form)?
             }
             Option.Some(parsed_pub)
         } else {
             Option.None
         }
-        CfgPkcs8 { kind, private: key_body, public }
+        CfgPkcs8 { kind, form: rsa_form, private: key_body, public }
     } catch {
         BadDer { .. } => fail cfg_bad_pem()
         err => fail err
     }
 }
 
-/// RFC 5958 OneAsymmetricKey (v1 or v2) holding id-Ed25519, id-ecPublicKey/P-256/P-384/P-521 or
-/// an rsaEncryption PKCS#1 private key. Other algorithms fail; when v2 carries `[1] publicKey`,
-/// it must match the private key.
+/// RFC 5958 OneAsymmetricKey (v1 or v2) holding id-Ed25519, id-ecPublicKey/P-256/P-384/P-521,
+/// rsaEncryption, or id-RSASSA-PSS (unrestricted or hash-parameterized) private keys. Other
+/// algorithms fail; when v2 carries `[1] publicKey`, it must match the private key.
 priv fn cfg_pkcs8(der: [u8]) -> ServerKey fails { ServerConfigError } {
     let parsed: CfgPkcs8 = cfg_pkcs8_parse(der)?
     let key: ServerKey = match parsed.kind {
@@ -255,6 +269,7 @@ priv fn cfg_pkcs8(der: [u8]) -> ServerKey fails { ServerConfigError } {
         ServerKeyKind.P384 => cfg_sec1_params(span_bytes(der, parsed.private), false, Option.Some(Curve.P384))?
         ServerKeyKind.P521 => cfg_sec1_params(span_bytes(der, parsed.private), false, Option.Some(Curve.P521))?
     }
+    if parsed.kind is ServerKeyKind.Rsa { key.form = parsed.form }
     let matched: bool = match parsed.public {
         .Some(public) => key.matches(public, der)
         .None => true
@@ -471,6 +486,15 @@ pub fn ServerIdentity.from_pem(chain_pem: [u8], key_pem: [u8], move names: Vec<s
     if !key.matches(public, chain[0].view_of()) {
         key.wipe()
         fail ServerConfigError.KeyMismatch
+    }
+    if public is PublicKey.Rsa { form: cert_form, .. } {
+        match rsa_form_narrow(key.form, cert_form) {
+            Option.Some(eff) => key.form = eff,
+            Option.None => {
+                key.wipe()
+                fail ServerConfigError.KeyMismatch
+            }
+        }
     }
     ServerIdentity { chain, key, names }
 }

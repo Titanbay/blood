@@ -1164,6 +1164,38 @@ test "verify_server_chain fails cleanly with CertRejected on an empty certificat
     assert oob_rejected
 }
 
+test "Verified reports wire path spans and the matched anchor index" {
+    let leaf: Vec<u8> = hex(X509_LEAF)
+    let int: Vec<u8> = hex(X509_INT)
+    let src = std.bytes.Bytes.new()
+    src.push_bytes(leaf.view_of())
+    src.push_bytes(int.view_of())
+    let spans: Vec<std.bytes.Span> = [
+        std.bytes.Span { off: 0, len: leaf.len().to_u32() },
+        std.bytes.Span { off: leaf.len().to_u32(), len: int.len().to_u32() },
+    ]
+    let store: TrustStore = TrustStore.new()
+    let ec: Vec<u8> = hex(X509_ROOT_EC)
+    let rsa: Vec<u8> = hex(X509_ROOT_RSA)
+    store.insert_der(ec.view_of())?
+    store.insert_der(rsa.view_of())?
+    let name: ServerName = ServerName.parse("example.test")?
+    let when = std.time.Timestamp { ns: X509_NOW * 1000000000 }
+    let v: Verified = verify_server_chain(store, src.view_of(), spans, name, when)?
+    assert v.chain_len == 2
+    assert v.anchor_index == Option.Some(1u64)
+    assert v.path_spans[0].off == 0 && v.path_spans[0].len == leaf.len().to_u32()
+    assert v.path_spans[1].off == leaf.len().to_u32() && v.path_spans[1].len == int.len().to_u32()
+    assert v.path_spans[2].off == 0 && v.path_spans[2].len == 0
+    // A leaf that is itself the anchor is pinned: no anchored root is reported.
+    let pinned: TrustStore = TrustStore.new()
+    pinned.insert_der(leaf.view_of())?
+    let leaf_only: Vec<std.bytes.Span> = [std.bytes.Span { off: 0, len: leaf.len().to_u32() }]
+    let pv: Verified = verify_server_chain(pinned, leaf.view_of(), leaf_only, name, when)?
+    assert pv.chain_len == 1 && pv.anchor_index is Option.None
+    assert pv.path_spans[0].off == 0 && pv.path_spans[0].len == leaf.len().to_u32()
+}
+
 test "malformed intermediate DER reports BadEncoding at the intermediate's depth instead of UnknownIssuer" {
     // Trailing byte on depth-1 intermediate: BadEncoding at depth 1 (not UnknownIssuer at depth 0).
     let int_trailing: str = "${X509_INT}00"

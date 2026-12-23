@@ -337,10 +337,18 @@ priv fn x509_ed25519(key: [u8], msg: [u8], sig: [u8]) fails { BadSignature } {
     if !(std.crypto.ed25519_verify_bytes(array32(key), msg, sig) is std.crypto.SignatureCheck.Valid) { fail BadSignature {} }
 }
 
-/// A server path that verified: its leaf, parsed, and how many certificates the path holds
-/// below its anchor.
+/// A server path that verified: its leaf, parsed, how many certificates the path holds
+/// below its anchor, where those certificates sit in the bytes the server sent, and which
+/// anchor in the store ended the path when it was not pinned.
 @derive(Copy)
-pub struct Verified { pub leaf: Cert, pub chain_len: u8 }
+pub struct Verified {
+    pub leaf: Cert,
+    pub chain_len: u8,
+    /// Wire path spans in leaf-to-intermediate order; first `chain_len` entries are populated.
+    pub path_spans: [std.bytes.Span; 8],
+    /// Index into `TrustStore.anchors` for the matched root anchor when not pinned; `None` when pinned.
+    pub anchor_index: Option<u64>,
+}
 
 /// At most this many certificates sit between a leaf and its anchor, the leaf included.
 priv const X509_MAX_DEPTH: u8 = 8
@@ -447,7 +455,10 @@ pub fn verify_server_chain(roots: TrustStore, src: [u8], certs: Vec<std.bytes.Sp
     let path: Vec<X509Link> = [X509Link { at: certs[0], cert: leaf }]
     let search: X509Search = X509Search { signatures: 0, comparisons: 0, reach: 0, worst: CertRejected { fault: CertError.UnknownIssuer, depth: 0 } }
     if !x509_climb(roots, src, sent, when, mut path, mut search)? { fail search.worst }
-    Verified { leaf, chain_len: path.len().to_u8() }
+    let zero_span: std.bytes.Span = std.bytes.Span { off: 0, len: 0 }
+    let path_spans: [std.bytes.Span; 8] = [zero_span; 8]
+    for i in 0..path.len() { path_spans[i] = path[i].at }
+    Verified { leaf, chain_len: path.len().to_u8(), path_spans, anchor_index: search.anchor_index }
 }
 
 /// A certificate on the path being built: where it sits in the bytes the server sent, and what
@@ -475,6 +486,7 @@ priv struct X509Search {
     /// as the failure of a search that finds nothing.
     priv reach: u8
     priv worst: CertRejected
+    priv anchor_index: Option<u64> = .None
 }
 
 /// `now` in whole Unix seconds, rounded down: a validity is told in seconds (§4.1.2.5).
@@ -654,25 +666,27 @@ priv fn x509_climb(roots: TrustStore, src: [u8], sent: Vec<X509Sent>, when: i64,
     let top_der: [u8] = span_bytes(src, top.at)
     let tbs_ready: bool = false
     let tbs_buf: [u8; 64] = [0; 64]
-    for anchor in roots.anchors {
-        let der: [u8] = anchor.der.view_of()
+    for anchor_idx in 0..roots.anchors.len() {
+        let der: [u8] = roots.anchors[anchor_idx].der.view_of()
+        let anchor_cert: Cert = roots.anchors[anchor_idx].cert
         // An anchor that is the top of the path byte for byte is a pinned certificate and issues nothing.
         let pinned: bool = depth == 0 && std.bytes.eq(top_der, der)
-        if !pinned && !std.bytes.eq(span_bytes(der, anchor.cert.subject), wanted) { continue }
+        if !pinned && !std.bytes.eq(span_bytes(der, anchor_cert.subject), wanted) { continue }
         named = true
         if roots.is_denied(der) {
             x509_note(mut search, depth + 1, CertError.UnknownIssuer, depth + 1)
             continue
         }
-        if x509_anchor_fault(anchor.cert, counted_for_anchor, when, pinned) is .Some(fault) {
+        if x509_anchor_fault(anchor_cert, counted_for_anchor, when, pinned) is .Some(fault) {
             x509_note(mut search, depth + 1, fault, depth + 1)
             continue
         }
-        if !pinned && !x509_signed_min(top, src, anchor.cert.key, der, RSA_ANCHOR_MIN_E, depth, mut tbs_ready, mut tbs_buf, mut search)? { continue }
-        let broken: Option<u8> = x509_constrained(anchor.cert, der, src, path, mut search)?
+        if !pinned && !x509_signed_min(top, src, anchor_cert.key, der, RSA_ANCHOR_MIN_E, depth, mut tbs_ready, mut tbs_buf, mut search)? { continue }
+        let broken: Option<u8> = x509_constrained(anchor_cert, der, src, path, mut search)?
         if broken is .Some(below) {
             x509_note(mut search, depth + 1, CertError.NameConstraints, below)
         } else {
+            search.anchor_index = if !pinned { Option.Some(anchor_idx) } else { Option.None }
             return true
         }
     }
