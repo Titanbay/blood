@@ -449,7 +449,7 @@ test "a recorded exchange with OpenSSL: AES-128-GCM, X25519, ECDSA P-256 and ALP
             assert peer == PeerInfo {
                 suite: CipherSuite.Aes128GcmSha256,
                 group: Group.X25519,
-                scheme: SigScheme.EcdsaP256Sha256,
+                scheme: Option.Some { value: SigScheme.EcdsaP256Sha256 },
                 alpn: Option.Some { value: "h2" },
                 did_hrr: false,
                 sni: Option.Some { value: "example.test" },
@@ -493,7 +493,7 @@ test "a recorded exchange with OpenSSL: ChaCha20-Poly1305, X25519 and RSA-PSS" {
             assert peer == PeerInfo {
                 suite: CipherSuite.ChaCha20Poly1305Sha256,
                 group: Group.X25519,
-                scheme: SigScheme.RsaPssRsaeSha256,
+                scheme: Option.Some { value: SigScheme.RsaPssRsaeSha256 },
                 alpn: Option.None,
                 did_hrr: false,
                 sni: Option.Some { value: "example.test" },
@@ -537,7 +537,7 @@ test "a recorded exchange with OpenSSL: AES-256-GCM, X25519 and ECDSA P-384" {
             assert peer == PeerInfo {
                 suite: CipherSuite.Aes256GcmSha384,
                 group: Group.X25519,
-                scheme: SigScheme.EcdsaP384Sha384,
+                scheme: Option.Some { value: SigScheme.EcdsaP384Sha384 },
                 alpn: Option.None,
                 did_hrr: false,
                 sni: Option.Some { value: "example.test" },
@@ -632,7 +632,7 @@ test "a recorded exchange with OpenSSL: a HelloRetryRequest to P-256, ChaCha20-P
             assert peer == PeerInfo {
                 suite: CipherSuite.ChaCha20Poly1305Sha256,
                 group: Group.Secp256r1,
-                scheme: SigScheme.Ed25519,
+                scheme: Option.Some { value: SigScheme.Ed25519 },
                 alpn: Option.None,
                 did_hrr: true,
                 sni: Option.Some { value: "example.test" },
@@ -676,7 +676,7 @@ test "a recorded exchange with OpenSSL: a client certificate asked for and decli
             assert peer == PeerInfo {
                 suite: CipherSuite.Aes128GcmSha256,
                 group: Group.X25519,
-                scheme: SigScheme.EcdsaP256Sha256,
+                scheme: Option.Some { value: SigScheme.EcdsaP256Sha256 },
                 alpn: Option.None,
                 did_hrr: false,
                 sni: Option.Some { value: "example.test" },
@@ -3647,7 +3647,7 @@ test "custom_verify accept fires hooks once with full PeerInfo across coalesced,
     let want_peer = PeerInfo {
         suite: CipherSuite.Aes128GcmSha256,
         group: Group.X25519,
-        scheme: SigScheme.EcdsaP256Sha256,
+        scheme: Option.Some { value: SigScheme.EcdsaP256Sha256 },
         alpn: Option.Some { value: "h2" },
         did_hrr: false,
         sni: Option.Some { value: "example.test" },

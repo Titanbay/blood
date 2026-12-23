@@ -238,6 +238,19 @@ priv fn check_common_expectations(
     .None
 }
 
+/// Resumption expectations for one established connection. `-expect-no-session` forbids PSK
+/// resumption; `resume_expected` is set only for a later `-resume-count` connection that must
+/// resume (`-no-ticket` and `-expect-no-session` clear it).
+priv fn check_resumption(cfg: ShimConfig, resume_expected: bool, did_resume: bool) -> Option<str> {
+    if cfg.expect_no_session && did_resume {
+        return .Some("EXPECT_MISMATCH:unexpected session resumption")
+    }
+    if resume_expected && !did_resume {
+        return .Some("EXPECT_MISMATCH:expected session resumption")
+    }
+    .None
+}
+
 priv fn seal_and_drain(
     fd: std.os.Fd,
     mut session: tls.Session,
@@ -261,6 +274,7 @@ priv fn run_exchange(
     mut tx: std.bytes.Bytes,
     mut waiter: FdWaiter,
     deadline_ns: u64,
+    mut tickets: Vec<tls.SessionTicket>,
 ) -> ShimOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if drain_tx(fd, mut tx, mut waiter, deadline_ns) is .Err(e) {
         session.abort()
@@ -376,6 +390,10 @@ priv fn run_exchange(
         return .Fail { msg: "TLS_ERR TRUNCATED PHASE:Connected" }
     }
 
+    // NewSessionTickets arrive as post-handshake records read above; take them before close_notify
+    // consumes the session, which discards its queue.
+    let queued: Vec<tls.SessionTicket> = session.take_tickets()
+    for t in move queued { tickets.push(move t) }
     session.close_notify(mut tx)
     flush_best_effort(fd, mut tx, mut waiter, deadline_ns)
     std.sys.Net.shutdown_write(fd) ?? ()
@@ -445,6 +463,8 @@ priv fn prepare_client(cfg: ShimConfig) -> Result<tls.ClientConfig, ShimOutcome>
     }
     let alpn: Vec<str> = []
     for p in cfg.advertise_alpn { alpn.push(p.clone()) }
+    // Offer a ticket only when `-resume-count` needs a later connection to resume. Single-connection
+    // tests keep the ClientHello they had before resumption was wired (`-no-ticket` always disables it).
     .Ok(tls.ClientConfig {
         server_name,
         roots,
@@ -452,22 +472,38 @@ priv fn prepare_client(cfg: ShimConfig) -> Result<tls.ClientConfig, ShimOutcome>
         sig_schemes,
         suites,
         groups,
+        allow_resumption: cfg.resume_count > 0 && !cfg.no_ticket,
     })
+}
+
+/// The ClientSecrets for one connection: the cached ticket when the cache holds one, else none.
+priv fn client_secrets_for(cache: tls.ClientSessionCache, now: std.time.Timestamp) -> tls.ClientSecrets {
+    match cache.get(TICKET_CACHE_KEY, now) {
+        .Some(ticket) => {
+            let secrets: tls.ClientSecrets = tls.ClientSecrets.with_resume_ticket(ticket)
+            ticket.wipe()
+            secrets
+        }
+        .None => tls.ClientSecrets.empty(),
+    }
 }
 
 priv fn run_client(
     cfg: ShimConfig,
-    move client_cfg: tls.ClientConfig,
+    client: tls.Client,
+    cache: tls.ClientSessionCache,
     fd: std.os.Fd,
     seed: [u8; 32],
     mut rx: std.bytes.Bytes,
     mut tx: std.bytes.Bytes,
     mut waiter: FdWaiter,
     deadline_ns: u64,
+    resume_expected: bool,
 ) -> ShimOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let sniffer = sniffer_new()
     let now: std.time.Timestamp = std.sys.Clock.wall()
-    let hs: tls.TlsHandshake = tls.TlsHandshake.client(move client_cfg, seed, now)
+    let secrets: tls.ClientSecrets = client_secrets_for(cache, now)
+    let hs: tls.TlsHandshake = client.handshake_with_secrets(move secrets, seed, now)
     loop (cur: tls.TlsHandshake = move hs) {
         let step: Result<tls.Progress, tls.Error> = try {
             .Ok(cur.step(mut rx, mut tx)?)
@@ -519,16 +555,27 @@ priv fn run_client(
                     session.abort()
                     return .Fail { msg: "EXPECT_MISMATCH:expected no peer cert" }
                 }
-                if cfg.expect_peer_sigalg is .Some(want) && want != peer.scheme.code() {
-                    let got = peer.scheme.code()
+                let got_scheme: u16 = match peer.scheme {
+                    .Some(s) => s.code()
+                    .None => 0u16
+                }
+                let has_scheme: bool = peer.scheme is .Some(_)
+                if !peer.did_resume && cfg.expect_peer_sigalg is .Some(want) && (!has_scheme || want != got_scheme) {
                     session.abort()
-                    return .Fail { msg: "EXPECT_MISMATCH:peer_sigalg:got $got want $want" }
+                    return .Fail { msg: "EXPECT_MISMATCH:peer_sigalg:got $got_scheme want $want" }
                 }
                 if check_common_expectations(cfg, peer.suite, peer.group, peer.alpn, sniffer_saw_hrr(sniffer)) is .Some(msg) {
                     session.abort()
                     return .Fail { msg }
                 }
-                return run_exchange(cfg, fd, move session, mut rx, mut tx, mut waiter, deadline_ns)
+                if check_resumption(cfg, resume_expected, peer.did_resume) is .Some(msg) {
+                    session.abort()
+                    return .Fail { msg }
+                }
+                let tickets: Vec<tls.SessionTicket> = []
+                let out: ShimOutcome = run_exchange(cfg, fd, move session, mut rx, mut tx, mut waiter, deadline_ns, mut tickets)
+                for t in move tickets { cache.put(TICKET_CACHE_KEY, move t) }
+                return out
             }
         }
     }
@@ -549,7 +596,7 @@ priv fn server_config_outcome(err: tls.ServerConfigError) -> ShimOutcome {
     }
 }
 
-priv fn prepare_server(cfg: ShimConfig) -> Result<tls.TlsServer, ShimOutcome> needs { std.sys.Fs } {
+priv fn prepare_server(cfg: ShimConfig) -> Result<tls.TlsServer, ShimOutcome> needs { std.sys.Fs, std.sys.Random } {
     let .Some(cert_path) = cfg.cert_file else {
         return .Err(.Unimplemented { msg: "server requires -cert-file" })
     }
@@ -590,6 +637,17 @@ priv fn prepare_server(cfg: ShimConfig) -> Result<tls.TlsServer, ShimOutcome> ne
     } else {
         []
     }
+    // Ticket keys exist only when `-resume-count` resumes a session: one random key per shim run, shared
+    // by every connection. Without keys pkg/tls issues no NewSessionTicket, so single-connection tests
+    // see the server they saw before resumption was wired.
+    let ticket_keys: Vec<tls.TicketKey> = []
+    if cfg.resume_count > 0 && !cfg.no_ticket {
+        let .Some(key) = random_seed() else {
+            return .Err(.Fail { msg: "IO:random_unavailable" })
+        }
+        ticket_keys.push(tls.TicketKey.from_bytes(key))
+        std.crypto.Wipe.wipe_in_place(mut key)
+    }
     let identity: tls.ServerIdentity = try {
         tls.ServerIdentity.from_pem(cert_pem.view_of(), key_pem.view_of(), [])?
     } catch {
@@ -602,6 +660,8 @@ priv fn prepare_server(cfg: ShimConfig) -> Result<tls.TlsServer, ShimOutcome> ne
             alpn,
             suites,
             groups,
+            ticket_keys,
+            session_tickets_disabled: cfg.no_ticket,
         })?
     } catch {
         err => return .Err(server_config_outcome(err)),
@@ -618,6 +678,7 @@ priv fn run_server(
     mut tx: std.bytes.Bytes,
     mut waiter: FdWaiter,
     deadline_ns: u64,
+    resume_expected: bool,
 ) -> ShimOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
 
     let in_sniffer = sniffer_new()
@@ -698,12 +759,18 @@ priv fn run_server(
                         }
                     }
                 }
-                // Check server HRR from outbound handshake bytes (ServerPeer exposes no HRR flag).
+                // Check server HRR from the outbound handshake bytes; `ServerPeer.did_hrr` reports the same fact from pkg/tls state.
                 if check_common_expectations(cfg, peer.suite, peer.group, peer.alpn, sniffer_saw_hrr(out_sniffer)) is .Some(msg) {
                     session.abort()
                     return .Fail { msg }
                 }
-                return run_exchange(cfg, fd, move session, mut rx, mut tx, mut waiter, deadline_ns)
+                if check_resumption(cfg, resume_expected, peer.did_resume) is .Some(msg) {
+                    session.abort()
+                    return .Fail { msg }
+                }
+                // Servers receive no NewSessionTicket, so the queue taken by run_exchange is empty.
+                let tickets: Vec<tls.SessionTicket> = []
+                return run_exchange(cfg, fd, move session, mut rx, mut tx, mut waiter, deadline_ns, mut tickets)
             }
         }
     }
@@ -728,21 +795,74 @@ priv fn connect_and_identify(
     .Ok(fd)
 }
 
-priv fn run_shim(cfg: ShimConfig) -> ShimOutcome
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc, BogoNetSys }
-{
+/// Whether connection `conn` (0-based) of `-resume-count` must resume an earlier connection's
+/// session: never the first, and never when `-no-ticket` or `-expect-no-session` turns that off.
+priv fn expects_resume(cfg: ShimConfig, conn: u64) -> bool {
+    conn > 0 && !cfg.no_ticket && !cfg.expect_no_session
+}
+
+/// One server connection: a fresh socket that sends `-shim-id`, then a handshake against the
+/// listener. Each connection draws its own handshake seed.
+priv fn run_server_connection(
+    cfg: ShimConfig,
+    server: tls.TlsServer,
+    mut waiter: FdWaiter,
+    resume_expected: bool,
+) -> ShimOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc, BogoNetSys } {
     let .Some(seed) = random_seed() else {
         return .Fail { msg: "IO:random_unavailable" }
     }
     defer { std.crypto.Wipe.wipe_in_place(mut seed) }
+    let deadline_ns: u64 = deadline_after_ms(DEFAULT_TIMEOUT_MS)
+    let tx = std.bytes.Bytes.new()
+    let fd: std.os.Fd = match move connect_and_identify(cfg, mut waiter, mut tx, deadline_ns) {
+        .Ok(f) => f,
+        .Err(msg) => return .Fail { msg },
+    }
+    defer {
+        deregister_waiter(mut waiter, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+    let rx = std.bytes.Bytes.new()
+    run_server(cfg, server, fd, seed, mut rx, mut tx, mut waiter, deadline_ns, resume_expected)
+}
 
+/// One client connection: a fresh socket that sends `-shim-id`, then a handshake that offers the
+/// ticket cached by an earlier connection, if there is one. Each connection draws its own seed.
+priv fn run_client_connection(
+    cfg: ShimConfig,
+    client: tls.Client,
+    cache: tls.ClientSessionCache,
+    mut waiter: FdWaiter,
+    resume_expected: bool,
+) -> ShimOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc, BogoNetSys } {
+    let .Some(seed) = random_seed() else {
+        return .Fail { msg: "IO:random_unavailable" }
+    }
+    defer { std.crypto.Wipe.wipe_in_place(mut seed) }
+    let deadline_ns: u64 = deadline_after_ms(DEFAULT_TIMEOUT_MS)
+    let tx = std.bytes.Bytes.new()
+    let fd: std.os.Fd = match move connect_and_identify(cfg, mut waiter, mut tx, deadline_ns) {
+        .Ok(f) => f,
+        .Err(msg) => return .Fail { msg },
+    }
+    defer {
+        deregister_waiter(mut waiter, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+    let rx = std.bytes.Bytes.new()
+    run_client(cfg, client, cache, fd, seed, mut rx, mut tx, mut waiter, deadline_ns, resume_expected)
+}
+
+/// Runs `1 + -resume-count` connections over one listener (server) or one client config and
+/// session cache (client), stopping at the first failure. `defer` closes the shared handles.
+priv fn run_shim(cfg: ShimConfig) -> ShimOutcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc, BogoNetSys }
+{
     let waiter: FdWaiter = try { open_waiter()? } catch {
         err => return .Fail { msg: "IO:poll_open:$err" },
     }
     defer { close_waiter(mut waiter) }
-
-    let rx = std.bytes.Bytes.new()
-    let tx = std.bytes.Bytes.new()
 
     if cfg.is_server {
         let server: tls.TlsServer = match move prepare_server(cfg) {
@@ -750,30 +870,34 @@ priv fn run_shim(cfg: ShimConfig) -> ShimOutcome
             .Err(out) => return out,
         }
         defer { server.close() }
-        let deadline_ns: u64 = deadline_after_ms(DEFAULT_TIMEOUT_MS)
-        let fd: std.os.Fd = match move connect_and_identify(cfg, mut waiter, mut tx, deadline_ns) {
-            .Ok(f) => f,
-            .Err(msg) => return .Fail { msg },
+        let conn: u64 = 0
+        loop {
+            match run_server_connection(cfg, server, mut waiter, expects_resume(cfg, conn)) {
+                .Ok => (),
+                out => return out,
+            }
+            if conn >= cfg.resume_count { break }
+            conn += 1
         }
-        defer {
-            deregister_waiter(mut waiter, fd.borrow())
-            std.sys.Net.close_quiet(move fd)
-        }
-        run_server(cfg, server, fd, seed, mut rx, mut tx, mut waiter, deadline_ns)
+        .Ok
     } else {
         let client_cfg: tls.ClientConfig = match move prepare_client(cfg) {
             .Ok(c) => c,
             .Err(out) => return out,
         }
-        let deadline_ns: u64 = deadline_after_ms(DEFAULT_TIMEOUT_MS)
-        let fd: std.os.Fd = match move connect_and_identify(cfg, mut waiter, mut tx, deadline_ns) {
-            .Ok(f) => f,
-            .Err(msg) => return .Fail { msg },
+        let client: tls.Client = tls.Client.from_config(move client_cfg)
+        defer { client.close() }
+        let cache: tls.ClientSessionCache = tls.ClientSessionCache.default()
+        defer { cache.close() }
+        let conn: u64 = 0
+        loop {
+            match run_client_connection(cfg, client, cache, mut waiter, expects_resume(cfg, conn)) {
+                .Ok => (),
+                out => return out,
+            }
+            if conn >= cfg.resume_count { break }
+            conn += 1
         }
-        defer {
-            deregister_waiter(mut waiter, fd.borrow())
-            std.sys.Net.close_quiet(move fd)
-        }
-        run_client(cfg, move client_cfg, fd, seed, mut rx, mut tx, mut waiter, deadline_ns)
+        .Ok
     }
 }

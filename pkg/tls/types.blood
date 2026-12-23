@@ -463,8 +463,10 @@ pub enum Rule {
     /// §4.2.8: a key share of the wrong length, off its curve, at infinity, or whose X25519
     /// result is all zero.
     BadKeyShare
-    /// §4.2.11: a pre-shared key or early data selected; neither is ever offered.
+    /// §4.2.11: a pre-shared key or early data selected where the peer does not support it.
     UnsupportedPsk
+    /// §4.2.11.2: a pre-shared key binder does not verify.
+    BadPskBinder
     /// §4.4.3: CertificateVerify under a scheme that was not offered, may not sign a handshake,
     /// or does not fit the leaf's key.
     BadSignatureScheme
@@ -503,6 +505,7 @@ pub fn Rule.alert(r: Rule) -> Alert {
         Rule.SecondHelloRetry => Alert.UnexpectedMessage
         Rule.BadKeyShare => Alert.IllegalParameter
         Rule.UnsupportedPsk => Alert.IllegalParameter
+        Rule.BadPskBinder => Alert.DecryptError
         Rule.BadSignatureScheme => Alert.IllegalParameter
         Rule.BadCertificateVerify => Alert.DecryptError
         Rule.BadFinished => Alert.DecryptError
@@ -1032,6 +1035,11 @@ pub struct ServerConfig {
     pub client_auth: ClientAuth = ClientAuth.NoClientCert
     /// Trust anchors used to verify client certificate chains when `client_auth` verifies them.
     pub client_cas: Option<TrustStore> = .None
+    /// Ticket encryption keys in priority order; empty disables ticket issuance until installed
+    /// with `TlsServer.set_ticket_keys`.
+    pub ticket_keys: Vec<TicketKey> = []
+    /// Refuse PSK resumption and stop issuing NewSessionTicket messages.
+    pub session_tickets_disabled: bool = false
 }
 
 @derive(Eq, Show, Copy)
@@ -1053,10 +1061,11 @@ pub fn ServerIdentity.wipe(move id: ServerIdentity) {
     key.wipe()
 }
 
-/// Wipes and consumes every identity's linear private key in `cfg`.
+/// Wipes and consumes every identity's linear private key and every ticket key in `cfg`.
 pub fn ServerConfig.wipe(move cfg: ServerConfig) {
-    let ServerConfig { identities, .. } = cfg
+    let ServerConfig { identities, ticket_keys, .. } = cfg
     for identity in move identities { identity.wipe() }
+    for key in move ticket_keys { key.wipe() }
 }
 
 /// Shareable inner key held inside `std.sync.Shared<SharedServerConfig>`.
@@ -1078,6 +1087,7 @@ priv struct SharedServerConfig {
     priv dynamic_hello: bool = false
     priv client_auth: ClientAuth = ClientAuth.NoClientCert
     priv client_cas: Option<TrustStore> = .None
+    priv session_tickets_disabled: bool = false
 }
 
 priv struct SharedClientIdentityInner {
@@ -1111,18 +1121,33 @@ pub fn SharedClientIdentity.close(move s: SharedClientIdentity) {
 /// Linear secrets kept separate from cloneable `ClientConfig`.
 pub linear struct ClientSecrets {
     pub client_identity: Option<SharedClientIdentity> = .None
+    /// A session ticket to offer for PSK resumption on the next handshake.
+    pub resume_ticket: Option<SessionTicket> = .None
 }
 
 pub fn ClientSecrets.empty() -> ClientSecrets {
-    ClientSecrets { client_identity: Option.None }
+    ClientSecrets { client_identity: Option.None, resume_ticket: Option.None }
 }
 
 pub fn ClientSecrets.with_client_identity(move id: SharedClientIdentity) -> ClientSecrets {
     ClientSecrets { client_identity: Option.Some(move id) }
 }
 
+pub fn ClientSecrets.with_resume_ticket(ticket: SessionTicket) -> ClientSecrets {
+    ClientSecrets { resume_ticket: Option.Some(ticket.duplicate()) }
+}
+
+pub fn ClientSecrets.with_identity_and_ticket(move id: SharedClientIdentity, ticket: SessionTicket) -> ClientSecrets {
+    ClientSecrets { client_identity: Option.Some(move id), resume_ticket: Option.Some(ticket.duplicate()) }
+}
+
 pub fn ClientSecrets.wipe(move s: ClientSecrets) {
-    let ClientSecrets { client_identity } = s
+    let ClientSecrets { client_identity, resume_ticket } = s
+    let ticket: Option<SessionTicket> = resume_ticket
+    match move ticket {
+        .Some(t) => t.wipe()
+        .None => ()
+    }
     match move client_identity {
         .Some(id) => id.close()
         .None => ()
@@ -1150,12 +1175,13 @@ priv fn srv_share_identity(move id: ServerIdentity) -> SharedServerIdentity {
 }
 
 priv fn srv_share_config(move cfg: ServerConfig) -> SharedServerConfig {
-    let ServerConfig { identities, fallback, alpn, suites, groups, keylog, dynamic_hello, client_auth, client_cas } = cfg
+    let ServerConfig { identities, fallback, alpn, suites, groups, keylog, dynamic_hello, client_auth, client_cas, ticket_keys, session_tickets_disabled } = cfg
+    for key in move ticket_keys { key.wipe() }
     let shared: Vec<SharedServerIdentity> = []
     for identity in move identities {
         shared.push(srv_share_identity(move identity))
     }
-    SharedServerConfig { identities: shared, fallback, alpn, suites, groups, keylog, dynamic_hello, client_auth, client_cas }
+    SharedServerConfig { identities: shared, fallback, alpn, suites, groups, keylog, dynamic_hello, client_auth, client_cas, session_tickets_disabled }
 }
 
 priv fn srv_wipe_shared_config(move cfg: SharedServerConfig) {
@@ -1167,7 +1193,10 @@ priv fn srv_wipe_shared_config(move cfg: SharedServerConfig) {
 }
 
 /// A listener-owned configuration, shared across in-flight handshakes without cloning its keys.
-pub linear struct TlsServer { priv cfg: std.sync.Shared<SharedServerConfig> }
+pub linear struct TlsServer {
+    priv cfg: std.sync.Shared<SharedServerConfig>
+    priv ticket_keys: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>>
+}
 
 /// A server handshake in progress (RFC 8446 §A.2).
 pub linear struct ServerHandshake { priv state: ServerHandshakeState }
@@ -1182,6 +1211,7 @@ priv struct ServerRetry {
 
 priv struct ServerHello {
     priv cfg: std.sync.Shared<SharedServerConfig>
+    priv ticket_keys: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>>
     priv seed: [u8; 32]
     priv now: std.time.Timestamp = std.time.Timestamp { ns: 0 }
     priv inbox: std.bytes.Bytes
@@ -1213,6 +1243,17 @@ priv struct ServerFlight {
     priv client_hs_secret: [u8; 48]
     priv read_secret: [u8; 48]
     priv write_secret: [u8; 48]
+    /// Shared rotating ticket key queue, released when the flight ends.
+    priv ticket_keys: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>>
+    /// Master Secret (§7.1), kept to derive `res master` for a NewSessionTicket.
+    priv master_secret: [u8; 48] = [0; 48]
+    /// Per-handshake seed for ticket salt, age_add and nonce.
+    priv ticket_seed: [u8; 32] = [0; 32]
+    priv client_psk_dhe_ke: bool = false
+    priv session_tickets_disabled: bool = false
+    priv resumed: bool = false
+    /// Raw ClientHello SNI host name, empty when absent.
+    priv client_hello_sni: str = ""
     /// exporter_master_secret (§7.5), in the first `suite.hash().len()` bytes.
     priv exporter_secret: [u8; 48] = [0; 48]
     /// Undrained NSS SSLKEYLOGFILE lines when key logging was enabled.
@@ -1268,6 +1309,8 @@ pub struct ServerPeer {
     pub peer_certificates: Vec<Vec<u8>> = []
     /// The verified client certificate path, leaf to the matched trust anchor; empty when unverified.
     pub verified_chain: Vec<Vec<u8>> = []
+    /// Whether this handshake resumed a session from a PSK ticket.
+    pub did_resume: bool = false
 }
 
 /// What a client asks of one connection.
@@ -1295,6 +1338,8 @@ pub struct ClientConfig {
     pub custom_verify: bool = false
     /// Yield the server's CertificateRequest to the caller to pick a client certificate dynamically.
     pub dynamic_client_cert: bool = false
+    /// Offer `psk_key_exchange_modes` and keep NewSessionTickets received after the handshake.
+    pub allow_resumption: bool = false
 }
 
 /// The per-handshake client configuration. Roots are shared; the other fields are cloned when a
@@ -1309,6 +1354,7 @@ priv struct ClientHandshakeConfig {
     priv keylog: bool
     priv custom_verify: bool
     priv dynamic_client_cert: bool
+    priv allow_resumption: bool
 }
 
 /// A reusable client configuration. Each handshake shares its trust store instead of copying
@@ -1335,7 +1381,8 @@ pub struct TrustStore { priv anchors: Vec<TrustAnchor>, priv skipped: u64 = 0, p
 pub struct PeerInfo {
     pub suite: CipherSuite
     pub group: Group
-    pub scheme: SigScheme
+    /// The signature scheme CertificateVerify verified under; `None` when the handshake resumed.
+    pub scheme: Option<SigScheme>
     /// The protocol the server chose among `ClientConfig.alpn`, when it chose one.
     pub alpn: Option<str>
     /// Whether a HelloRetryRequest preceded this handshake.
@@ -1350,6 +1397,8 @@ pub struct PeerInfo {
     pub chain_len: u8
     /// The leaf's notAfter, in Unix seconds.
     pub not_after: i64
+    /// Whether this handshake resumed a session from a PSK ticket.
+    pub did_resume: bool = false
 }
 
 /// 32 secret bytes: an (EC)DHE shared secret on its way into the key schedule. Linear, so it is

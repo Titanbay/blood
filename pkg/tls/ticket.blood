@@ -1,0 +1,649 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// TLS 1.3 session tickets (RFC 8446 §4.6.1): ticket key material, the encoded `SessionState`,
+/// encrypted ticket envelopes, and a client-side LRU session cache. Every secret buffer is
+/// zeroized in place on eviction, replacement, clear and close.
+namespace tls
+
+/// Longest ticket lifetime accepted from a server (RFC 8446 §4.6.1 recommends at most 7 days).
+pub const TICKET_MAX_LIFETIME_SEC: u32 = 604800
+/// Clock skew tolerated when validating a ticket's age.
+priv const TICKET_CLOCK_SKEW_SEC: i64 = 60
+/// Version byte of the encoded `SessionState` plaintext.
+priv const TICKET_FORMAT_VERSION: u8 = 1
+/// Version byte of the encrypted ticket envelope.
+priv const TICKET_ENVELOPE_VERSION: u8 = 1
+/// Per-ticket random salt length in bytes.
+priv const TICKET_SALT_LEN: u64 = 16
+/// Ticket master key length in bytes.
+priv const TICKET_KEY_LEN: u64 = 32
+/// Rotating ticket key queue capacity.
+priv const TICKET_QUEUE_CAP: u64 = 8
+/// Default number of sessions a [[ClientSessionCache]] keeps.
+pub const DEFAULT_SESSION_CACHE_CAP: u64 = 64
+/// Maximum PSK identities a ClientHello may offer.
+priv const TICKET_MAX_INSPECT: u64 = 5
+/// Most peer certificates a ticket may carry.
+priv const TICKET_MAX_CERT_COUNT: u64 = 16
+/// Largest DER certificate a ticket may carry, in bytes.
+priv const TICKET_MAX_CERT_LEN: u64 = 16384
+/// Largest SNI host name a ticket may carry, in bytes.
+priv const TICKET_MAX_SNI_LEN: u64 = 255
+
+/// A 32-byte ticket encryption key. Wipe it with [[TicketKey.wipe]] when retiring it.
+pub struct TicketKey { pub bytes: [u8; 32] }
+
+/// Builds a ticket key from its 32 bytes.
+pub fn TicketKey.from_bytes(bytes: [u8; 32]) -> TicketKey {
+    TicketKey { bytes }
+}
+
+/// Zeroes the key bytes in place.
+pub fn TicketKey.zeroize(mut k: TicketKey) {
+    zeroize_bytes(mut k.bytes)
+}
+
+/// Zeroes the key bytes and consumes the key.
+pub fn TicketKey.wipe(move k: TicketKey) {
+    k.zeroize()
+}
+
+/// Heap copy of one ticket key, so shared ticket state never holds raw key bytes inline in a
+/// `Shared<Mutex<...>>` payload (which would copy them to the stack on every lock).
+priv struct SharedTicketKey { priv bytes: std.bytes.Bytes }
+
+/// Copies `k` into a fresh heap buffer and zeroes the source key bytes.
+priv fn ticket_share_key(move k: TicketKey) -> SharedTicketKey {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(TICKET_KEY_LEN)
+    bytes.push_bytes(k.bytes)
+    zeroize_bytes(mut k.bytes)
+    SharedTicketKey { bytes }
+}
+
+/// Zeroes a shared ticket key's heap buffer in place.
+priv fn ticket_wipe_shared_key(mut k: SharedTicketKey) {
+    zeroize_buffer(mut k.bytes)
+}
+
+/// Zeroes every shared ticket key's heap buffer in place and clears the vector.
+priv fn ticket_wipe_shared_keys(mut keys: Vec<SharedTicketKey>) {
+    for key in mut keys {
+        zeroize_buffer(mut key.bytes)
+    }
+    keys.clear()
+}
+
+/// Builds a shared rotating key queue from `keys`, wiping each source key's bytes.
+priv fn ticket_new_shared_keys(move keys: Vec<TicketKey>) -> std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>> {
+    let shared: Vec<SharedTicketKey> = Vec.with_capacity<SharedTicketKey>(keys.len())
+    for k in move keys {
+        shared.push(ticket_share_key(move k))
+    }
+    std.sync.Shared.new_mutex<Vec<SharedTicketKey>>(move shared)
+}
+
+/// Replaces the shared rotating key queue with `keys`: wipes the previous heap keys in place and
+/// wipes each source key's bytes after copying it to a fresh heap buffer.
+priv fn ticket_replace_shared_keys(shared: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>>, move keys: Vec<TicketKey>) {
+    std.sync.Shared.with_mutex<Vec<SharedTicketKey>, ()>(shared, |mut existing: Vec<SharedTicketKey>| {
+        ticket_wipe_shared_keys(mut existing)
+        for k in move keys {
+            existing.push(ticket_share_key(move k))
+        }
+    })
+}
+
+/// Releases one reference to the shared key queue, wiping every remaining heap key on the last
+/// reference.
+priv fn ticket_release_shared_keys(move shared: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>>) {
+    std.sync.Shared.release_mutex_with<Vec<SharedTicketKey>>(move shared, |move keys: Vec<SharedTicketKey>| {
+        ticket_wipe_shared_keys(mut keys)
+    })
+}
+
+/// Whether any ticket key is installed.
+priv fn ticket_shared_keys_non_empty(shared: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>>) -> bool {
+    std.sync.Shared.with_mutex<Vec<SharedTicketKey>, bool>(shared, |mut keys: Vec<SharedTicketKey>| -> bool {
+        keys.len() > 0u64
+    })
+}
+
+/// A resumable TLS 1.3 session, as encoded into a ticket's encrypted plaintext.
+pub struct SessionState {
+    pub suite: CipherSuite
+    /// Empty when the client sent no SNI.
+    pub sni: str
+    pub created_at_sec: i64
+    pub lifetime_sec: u32
+    pub age_add: u32
+    /// The ticket PSK: 32 bytes for SHA-256 suites, 48 for SHA-384.
+    pub psk: std.bytes.Bytes
+    /// Peer DER certificate chain, in wire order; empty when the peer sent none.
+    pub peer_certificates: Vec<Vec<u8>>
+}
+
+/// Zeroes the session's PSK buffer in place.
+pub fn SessionState.zeroize(mut s: SessionState) {
+    zeroize_buffer(mut s.psk)
+}
+
+/// Zeroes the session's PSK buffer in place and consumes it.
+pub fn SessionState.wipe(move s: SessionState) {
+    s.zeroize()
+}
+
+/// Encodes `s` into `out`: version || suite || SNI || timestamps || PSK || certificates.
+/// Answers `false` (appending nothing) when a length is out of bounds or `psk` does not match
+/// the suite hash length.
+pub fn SessionState.encode(s: SessionState, mut out: std.bytes.Bytes) -> bool {
+    let psk_len: u64 = s.psk.len()
+    if psk_len != s.suite.hash().len() { return false }
+    if s.sni.len > TICKET_MAX_SNI_LEN { return false }
+    let cert_count: u64 = s.peer_certificates.len()
+    if cert_count > TICKET_MAX_CERT_COUNT { return false }
+    let total: u64 = 1u64 + 2u64 + 2u64 + s.sni.len + 8u64 + 4u64 + 4u64 + 1u64 + psk_len + 1u64
+    for cert in s.peer_certificates {
+        let clen: u64 = cert.len()
+        if clen > TICKET_MAX_CERT_LEN { return false }
+        total += 4u64 + clen
+    }
+    out.reserve(total)
+    out.push_byte(TICKET_FORMAT_VERSION)
+    out.push_u16_be(s.suite.code())
+    out.push_u16_be(s.sni.len.to_u16())
+    out.push_str(s.sni)
+    out.push_u64_be(s.created_at_sec.to_u64())
+    out.push_u32_be(s.lifetime_sec)
+    out.push_u32_be(s.age_add)
+    out.push_byte(psk_len.to_u8())
+    out.push_bytes(s.psk.view_of())
+    out.push_byte(cert_count.to_u8())
+    for cert in s.peer_certificates {
+        out.push_u32_be(cert.len().to_u32())
+        out.push_bytes(cert.view_of())
+    }
+    true
+}
+
+/// Decodes a [[SessionState]] from the ticket plaintext. Rejects an unknown version, a non-TLS-1.3
+/// suite, oversized SNI or certificates, invalid UTF-8 SNI, a mismatched PSK length, more than
+/// [[TICKET_MAX_CERT_COUNT]] certificates, trailing bytes, or truncation. Zeroes any partially
+/// allocated PSK buffer on failure.
+pub fn SessionState.decode(data: [u8]) -> Option<SessionState> {
+    if data.len < 5u64 { return .None }
+    if data[0] != TICKET_FORMAT_VERSION { return .None }
+    let .Some(suite) = CipherSuite.from_code(be16(data, 1)) else { return .None }
+    let sni_len: u64 = be16(data, 3).to_u64()
+    if sni_len > TICKET_MAX_SNI_LEN { return .None }
+    let at: u64 = 5u64
+    if data.len - at < sni_len { return .None }
+    let sni_slice: [u8] = data[at..at + sni_len]
+    if !std.bytes.is_valid_utf8(sni_slice) { return .None }
+    let sni: str = std.text.from_utf8_slice(sni_slice) ?? ""
+    at += sni_len
+    if data.len - at < 16u64 { return .None }
+    let created_at_sec: i64 = be64(data, at).to_i64()
+    at += 8u64
+    let lifetime_sec: u32 = be32(data, at)
+    at += 4u64
+    let age_add: u32 = be32(data, at)
+    at += 4u64
+    if data.len - at < 1u64 { return .None }
+    let psk_len: u64 = data[at].to_u64()
+    at += 1u64
+    if psk_len != suite.hash().len() { return .None }
+    if data.len - at < psk_len { return .None }
+    let psk_slice: [u8] = data[at..at + psk_len]
+    at += psk_len
+    if data.len - at < 1u64 { return .None }
+    let cert_count: u64 = data[at].to_u64()
+    at += 1u64
+    if cert_count > TICKET_MAX_CERT_COUNT { return .None }
+    let psk = std.bytes.Bytes.with_capacity(psk_len)
+    psk.push_bytes(psk_slice)
+    let certs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(cert_count)
+    let i: u64 = 0
+    while i < cert_count {
+        if data.len - at < 4u64 { zeroize_buffer(mut psk); return .None }
+        let cert_len: u64 = be32(data, at).to_u64()
+        at += 4u64
+        if cert_len > TICKET_MAX_CERT_LEN || data.len - at < cert_len { zeroize_buffer(mut psk); return .None }
+        certs.push(std.slice.to_vec(data[at..at + cert_len]))
+        at += cert_len
+        i += 1u64
+    }
+    if at != data.len { zeroize_buffer(mut psk); return .None }
+    .Some(SessionState { suite, sni, created_at_sec, lifetime_sec, age_add, psk, peer_certificates: certs })
+}
+
+/// Derives a per-ticket 32-byte AES-256-GCM key from `key_bytes` and the ticket's random `salt`.
+priv fn ticket_derive_aead_key(key_bytes: [u8], salt: [u8; 16], mut out: [u8; 32]) {
+    let prk: [u8; 32] = [0; 32]
+    defer zeroize_bytes(mut prk)
+    hkdf_extract(HashAlg.Sha256, salt, key_bytes, mut prk)
+    hkdf_expand(HashAlg.Sha256, prk, "blood-tls ticket v1", mut out)
+}
+
+/// Encrypts `state` into a ticket envelope appended to `out`:
+/// `version (1B) || salt (16B) || AES-256-GCM ciphertext || tag (16B)`, with zero 12-byte nonce
+/// and AAD = `version || salt`. Answers `false` (restoring `out` to its starting length) on
+/// encoding or sealing failure, wiping the plaintext and both key derivations.
+pub fn wrap_session(key: TicketKey, salt: [u8; 16], state: SessionState, mut out: std.bytes.Bytes) -> bool {
+    let start: u64 = out.len()
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer zeroize_buffer(mut plain)
+    if !state.encode(mut plain) { return false }
+    let aead_key: [u8; 32] = [0; 32]
+    defer zeroize_bytes(mut aead_key)
+    ticket_derive_aead_key(key.bytes, salt, mut aead_key)
+    let aes: std.crypto.AesGcmKey = std.crypto.Wipe.wipe_blank()
+    defer aes.wipe()
+    try {
+        aes.init_in_place(aead_key[0..32])?
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => {
+            out.truncate(start)
+            return false
+        }
+    }
+    let nonce: [u8; 12] = [0; 12]
+    let aad: [u8; 17] = [0; 17]
+    aad[0] = TICKET_ENVELOPE_VERSION
+    let _ = std.slice.copy_bytes(mut aad[1..17], salt)
+    out.push_byte(TICKET_ENVELOPE_VERSION)
+    out.push_bytes(salt)
+    try {
+        aes.seal(nonce, aad, plain.view_of(), mut out)?
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => {
+            out.truncate(start)
+            return false
+        }
+    }
+    true
+}
+
+/// Opens a ticket envelope produced by [[wrap_session]] under the first matching key in `keys`.
+/// Wipes the derived key, the AES schedule and the plaintext buffer on failure and success.
+pub fn unwrap_session(keys: [TicketKey], ticket: [u8]) -> Option<SessionState> {
+    if ticket.len < 33u64 || ticket[0] != TICKET_ENVELOPE_VERSION { return .None }
+    let salt: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut salt, ticket[1..17])
+    let aad: [u8] = ticket[0..17]
+    let sealed: [u8] = ticket[17..ticket.len]
+    let nonce: [u8; 12] = [0; 12]
+    let aes: std.crypto.AesGcmKey = std.crypto.Wipe.wipe_blank()
+    defer aes.wipe()
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer zeroize_buffer(mut plain)
+    let aead_key: [u8; 32] = [0; 32]
+    defer zeroize_bytes(mut aead_key)
+    let idx: u64 = 0
+    while idx < keys.len {
+        ticket_derive_aead_key(keys[idx].bytes, salt, mut aead_key)
+        plain.clear()
+        let opened: bool = try {
+            aes.init_in_place(aead_key[0..32])?
+            aes.open(nonce, aad, sealed, mut plain)?
+            true
+        } catch {
+            std.crypto.AeadError.BadTag
+            | std.crypto.AeadError.InvalidKeyLength
+            | std.crypto.AeadError.InvalidNonceLength
+            | std.crypto.AeadError.InputTooLong => false
+        }
+        zeroize_bytes(mut aead_key)
+        if opened {
+            return SessionState.decode(plain.view_of())
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+/// Locks `shared`, derives the first key's per-ticket AEAD key into `aead_key`, then releases
+/// the lock before sealing `plain` into `out`. Answers `false` when no ticket key is installed
+/// or sealing fails (restoring `out` to its starting length).
+priv fn ticket_wrap_with_shared(
+    shared: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>>,
+    salt: [u8; 16],
+    state: SessionState,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let start: u64 = out.len()
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer zeroize_buffer(mut plain)
+    if !state.encode(mut plain) { return false }
+    let derived: Option<[u8; 32]> = std.sync.Shared.with_mutex<Vec<SharedTicketKey>, Option<[u8; 32]>>(
+        shared,
+        |mut keys: Vec<SharedTicketKey>| -> Option<[u8; 32]> {
+            if keys.len() == 0u64 { return .None }
+            let aead_key: [u8; 32] = [0; 32]
+            ticket_derive_aead_key(keys[0].bytes.view_of(), salt, mut aead_key)
+            .Some(aead_key)
+        },
+    )
+    let aead_key: [u8; 32] = match derived {
+        .Some(k) => k,
+        .None => return false,
+    }
+    defer zeroize_bytes(mut aead_key)
+    let aes: std.crypto.AesGcmKey = std.crypto.Wipe.wipe_blank()
+    defer aes.wipe()
+    try {
+        aes.init_in_place(aead_key[0..32])?
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => {
+            out.truncate(start)
+            return false
+        }
+    }
+    let nonce: [u8; 12] = [0; 12]
+    let aad: [u8; 17] = [0; 17]
+    aad[0] = TICKET_ENVELOPE_VERSION
+    let _ = std.slice.copy_bytes(mut aad[1..17], salt)
+    out.push_byte(TICKET_ENVELOPE_VERSION)
+    out.push_bytes(salt)
+    try {
+        aes.seal(nonce, aad, plain.view_of(), mut out)?
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => {
+            out.truncate(start)
+            return false
+        }
+    }
+    true
+}
+
+/// Opens a ticket envelope under the shared rotating key queue, deriving each candidate key from
+/// the heap buffer inside the locked section without copying raw key bytes to the stack. Wipes
+/// every derived key, the AES schedule and plaintext before returning.
+priv fn ticket_unwrap_with_shared(
+    shared: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>>,
+    ticket: [u8],
+) -> Option<SessionState> {
+    if ticket.len < 33u64 || ticket[0] != TICKET_ENVELOPE_VERSION { return .None }
+    let salt: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut salt, ticket[1..17])
+    let aad: [u8] = ticket[0..17]
+    let sealed: [u8] = ticket[17..ticket.len]
+    std.sync.Shared.with_mutex<Vec<SharedTicketKey>, Option<SessionState>>(
+        shared,
+        |mut keys: Vec<SharedTicketKey>| -> Option<SessionState> {
+            let nonce: [u8; 12] = [0; 12]
+            let aes: std.crypto.AesGcmKey = std.crypto.Wipe.wipe_blank()
+            defer aes.wipe()
+            let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+            defer zeroize_buffer(mut plain)
+            let aead_key: [u8; 32] = [0; 32]
+            defer zeroize_bytes(mut aead_key)
+            let idx: u64 = 0
+            while idx < keys.len() {
+                ticket_derive_aead_key(keys[idx].bytes.view_of(), salt, mut aead_key)
+                plain.clear()
+                let opened: bool = try {
+                    aes.init_in_place(aead_key[0..32])?
+                    aes.open(nonce, aad, sealed, mut plain)?
+                    true
+                } catch {
+                    std.crypto.AeadError.BadTag
+                    | std.crypto.AeadError.InvalidKeyLength
+                    | std.crypto.AeadError.InvalidNonceLength
+                    | std.crypto.AeadError.InputTooLong => false
+                }
+                zeroize_bytes(mut aead_key)
+                if opened {
+                    let decoded: Option<SessionState> = SessionState.decode(plain.view_of())
+                    zeroize_buffer(mut plain)
+                    return decoded
+                }
+                idx += 1u64
+            }
+            .None
+        },
+    )
+}
+
+/// A received NewSessionTicket's resumption state, keyed by server name and stored in a
+/// [[ClientSessionCache]]. Wipe with [[SessionTicket.wipe]] when discarding it.
+pub struct SessionTicket {
+    /// The opaque ticket bytes received in NewSessionTicket.
+    pub ticket: Vec<u8>
+    /// The resumption PSK derived from the ticket.
+    pub psk: std.bytes.Bytes
+    pub suite: CipherSuite
+    /// Empty when no SNI was used.
+    pub sni: str
+    /// Local receive time of the ticket, in nanoseconds since the Unix epoch.
+    pub received_at_ns: i64
+    pub lifetime_sec: u32
+    pub age_add: u32
+    pub peer_certificates: Vec<Vec<u8>>
+    pub verified_chain: Vec<Vec<u8>>
+    /// Peer leaf certificate notAfter, in Unix seconds.
+    pub not_after: i64
+}
+
+/// Zeroes the ticket's PSK buffer in place.
+pub fn SessionTicket.zeroize(mut t: SessionTicket) {
+    zeroize_buffer(mut t.psk)
+}
+
+/// Zeroes the ticket's PSK buffer in place and consumes it.
+pub fn SessionTicket.wipe(move t: SessionTicket) {
+    t.zeroize()
+}
+
+/// Deep-copies `t`, giving the copy a fresh PSK buffer with exact capacity. (Blood reserves
+/// `.clone()` for the structural copy, which preserves `Bytes` capacity.)
+pub fn SessionTicket.duplicate(t: SessionTicket) -> SessionTicket {
+    let psk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.psk.len())
+    psk.push_bytes(t.psk.view_of())
+    SessionTicket {
+        ticket: t.ticket.clone(),
+        psk,
+        suite: t.suite,
+        sni: t.sni.clone(),
+        received_at_ns: t.received_at_ns,
+        lifetime_sec: t.lifetime_sec,
+        age_add: t.age_add,
+        peer_certificates: t.peer_certificates.clone(),
+        verified_chain: t.verified_chain.clone(),
+        not_after: t.not_after,
+    }
+}
+
+/// Whether the ticket has expired at `now`: true for a zero or overlong lifetime and when
+/// `now` is at or past `received_at_ns + lifetime_sec * 1e9` (overflow-safe).
+pub fn SessionTicket.is_expired(t: SessionTicket, now: std.time.Timestamp) -> bool {
+    if t.lifetime_sec == 0u32 || t.lifetime_sec > TICKET_MAX_LIFETIME_SEC { return true }
+    let ttl_ns: i64 = t.lifetime_sec.to_i64() * 1_000_000_000i64
+    let deadline: i64 = try {
+        t.received_at_ns.checked_add(ttl_ns)?
+    } catch {
+        std.Overflow {} => return false
+    }
+    now.ns >= deadline
+}
+
+/// One cached session ticket in a [[ClientSessionCache]], ordered LRU to MRU.
+priv struct CacheEntry {
+    priv key: str
+    priv ticket: SessionTicket
+}
+
+/// Locked state of a [[ClientSessionCache]]: `entries[0]` is the least-recently used entry and
+/// `entries[len - 1]` the most-recently used.
+priv struct ClientSessionCacheInner {
+    priv cap: u64
+    priv entries: Vec<CacheEntry>
+}
+
+/// A client-side LRU cache of resumption tickets, safe to share across connections. Linear: end
+/// its life with [[ClientSessionCache.close]] to wipe every cached PSK.
+pub linear struct ClientSessionCache {
+    priv state: std.sync.Shared<std.sync.Mutex<ClientSessionCacheInner>>
+}
+
+/// Zeroes an entry's PSK buffer in place and consumes the entry.
+priv fn cache_entry_wipe(move e: CacheEntry) {
+    let CacheEntry { key: _, ticket } = move e
+    ticket.wipe()
+}
+
+/// Zeroes every cached entry's PSK buffer in place and clears `entries`.
+priv fn cache_wipe_entries(mut entries: Vec<CacheEntry>) {
+    for entry in mut entries {
+        zeroize_buffer(mut entry.ticket.psk)
+    }
+    entries.clear()
+}
+
+/// A new cache keeping at most `cap` sessions; zero entries are never stored.
+pub fn ClientSessionCache.new(cap: u64) -> ClientSessionCache {
+    let entries: Vec<CacheEntry> = Vec.new<CacheEntry>()
+    let inner: ClientSessionCacheInner = ClientSessionCacheInner { cap, entries }
+    ClientSessionCache { state: std.sync.Shared.new_mutex<ClientSessionCacheInner>(move inner) }
+}
+
+/// A new cache with [[DEFAULT_SESSION_CACHE_CAP]] slots.
+pub fn ClientSessionCache.default() -> ClientSessionCache {
+    ClientSessionCache.new(DEFAULT_SESSION_CACHE_CAP)
+}
+
+/// Shares one reference to the cache; every handle must be closed with
+/// [[ClientSessionCache.close]].
+pub fn ClientSessionCache.share(c: ClientSessionCache) -> ClientSessionCache {
+    ClientSessionCache { state: std.sync.Shared.share<std.sync.Mutex<ClientSessionCacheInner>>(c.state) }
+}
+
+/// Releases one reference to the cache, wiping every cached PSK on the last reference.
+pub fn ClientSessionCache.close(move c: ClientSessionCache) {
+    let ClientSessionCache { state } = c
+    std.sync.Shared.release_mutex_with<ClientSessionCacheInner>(move state, |move inner: ClientSessionCacheInner| {
+        let ClientSessionCacheInner { entries, .. } = move inner
+        cache_wipe_entries(mut entries)
+    })
+}
+
+/// Stores `ticket` under `key`, replacing any previous entry for `key` and evicting the oldest
+/// entries until there is room. A zero-capacity cache wipes `ticket` without storing it.
+pub fn ClientSessionCache.put(c: ClientSessionCache, key: str, move ticket: SessionTicket) {
+    std.sync.Shared.with_mutex<ClientSessionCacheInner, ()>(c.state, |mut inner: ClientSessionCacheInner| {
+        if inner.cap == 0u64 {
+            ticket.wipe()
+        } else {
+            let i: u64 = 0
+            while i < inner.entries.len() {
+                if inner.entries[i].key == key {
+                    let removed: Option<CacheEntry> = inner.entries.try_remove(i)
+                    match move removed {
+                        .Some(old) => cache_entry_wipe(move old),
+                        .None => ()
+                    }
+                    break
+                }
+                i += 1u64
+            }
+            while inner.entries.len() >= inner.cap {
+                let removed: Option<CacheEntry> = inner.entries.try_remove(0u64)
+                match move removed {
+                    .Some(old) => cache_entry_wipe(move old),
+                    .None => break
+                }
+            }
+            inner.entries.push(CacheEntry { key: key.clone(), ticket })
+        }
+    })
+}
+
+/// Looks up `key`, returning a copy of the ticket. An expired entry is evicted and its PSK wiped;
+/// a hit moves the entry to the MRU end.
+pub fn ClientSessionCache.get(c: ClientSessionCache, key: str, now: std.time.Timestamp) -> Option<SessionTicket> {
+    std.sync.Shared.with_mutex<ClientSessionCacheInner, Option<SessionTicket>>(
+        c.state,
+        |mut inner: ClientSessionCacheInner| -> Option<SessionTicket> {
+            let i: u64 = 0
+            let found: bool = false
+            while i < inner.entries.len() {
+                if inner.entries[i].key == key {
+                    found = true
+                    break
+                }
+                i += 1u64
+            }
+            if !found { return .None }
+            if inner.entries[i].ticket.is_expired(now) {
+                let removed: Option<CacheEntry> = inner.entries.try_remove(i)
+                match move removed {
+                    .Some(old) => cache_entry_wipe(move old),
+                    .None => ()
+                }
+                return .None
+            }
+            let removed: Option<CacheEntry> = inner.entries.try_remove(i)
+            match move removed {
+                .Some(entry) => {
+                    let copy: SessionTicket = entry.ticket.duplicate()
+                    inner.entries.push(entry)
+                    .Some(copy)
+                }
+                .None => .None
+            }
+        },
+    )
+}
+
+/// Removes `key` from the cache, wiping its PSK in place.
+pub fn ClientSessionCache.remove(c: ClientSessionCache, key: str) {
+    std.sync.Shared.with_mutex<ClientSessionCacheInner, ()>(c.state, |mut inner: ClientSessionCacheInner| {
+        let i: u64 = 0
+        while i < inner.entries.len() {
+            if inner.entries[i].key == key {
+                let removed: Option<CacheEntry> = inner.entries.try_remove(i)
+                match move removed {
+                    .Some(old) => cache_entry_wipe(move old),
+                    .None => ()
+                }
+                return
+            }
+            i += 1u64
+        }
+    })
+}
+
+/// Removes every entry from the cache, wiping all PSKs in place.
+pub fn ClientSessionCache.clear(c: ClientSessionCache) {
+    std.sync.Shared.with_mutex<ClientSessionCacheInner, ()>(c.state, |mut inner: ClientSessionCacheInner| {
+        cache_wipe_entries(mut inner.entries)
+    })
+}
+
+/// Number of sessions currently cached.
+pub fn ClientSessionCache.len(c: ClientSessionCache) -> u64 {
+    std.sync.Shared.with_mutex<ClientSessionCacheInner, u64>(c.state, |mut inner: ClientSessionCacheInner| -> u64 {
+        inner.entries.len()
+    })
+}
+
+/// The SNI host name of `name`, or the empty string for IP literals (which are never sent as SNI).
+priv fn ticket_sni_string(name: ServerName) -> str {
+    match name {
+        ServerName.Dns { name: host } => host.clone()
+        ServerName.Ip4 { .. } => ""
+        ServerName.Ip6 { .. } => ""
+    }
+}

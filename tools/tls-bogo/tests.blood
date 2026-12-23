@@ -61,7 +61,12 @@ test "parse_args rejects lone -expect-cipher-no-aes and preserves typed flag val
     assert parse_args(mk_args(["-port", "0"]).view_of()) is .Fail { .. }
     assert parse_args(mk_args(["-port", "4433", "-read-size", "0"]).view_of()) is .Fail { .. }
     assert parse_args(mk_args(["-port", "4433", "-expect-cipher-no-aes", "bad"]).view_of()) is .Fail { .. }
-    assert parse_args(mk_args(["-port", "4433", "-resume-count", "1"]).view_of()) is .Unimplemented { .. }
+    match parse_args(mk_args(["-port", "4433", "-resume-count", "1"]).view_of()) {
+        .Ready { cfg } => {
+            assert cfg.resume_count == 1
+        }
+        _ => assert false,
+    }
     assert parse_args(mk_args(["-port", "4433", "-expect-total-renegotiations", "1"]).view_of()) is .Unimplemented { .. }
 
     let bad_utf8: Vec<std.bytes.Bytes> = mk_args(["-port", "4433", "-host-name"])
@@ -69,6 +74,78 @@ test "parse_args rejects lone -expect-cipher-no-aes and preserves typed flag val
     inv.push_bytes([0xffu8, 0xfeu8])
     bad_utf8.push(move inv)
     assert parse_args(bad_utf8.view_of()) is .Unimplemented { .. }
+}
+
+test "parse_args wires -no-ticket, -expect-no-session, and -resume-count into ShimConfig" {
+    match parse_args(mk_args(["-port", "4433", "-no-ticket", "-expect-no-session", "-resume-count", "2"]).view_of()) {
+        .Ready { cfg } => {
+            assert cfg.no_ticket && cfg.expect_no_session && cfg.resume_count == 2
+        }
+        _ => assert false,
+    }
+    match parse_args(mk_args(["-port", "4433"]).view_of()) {
+        .Ready { cfg } => {
+            assert !cfg.no_ticket && !cfg.expect_no_session && cfg.resume_count == 0
+        }
+        _ => assert false,
+    }
+    match parse_args(mk_args(["-port", "4433", "-expect-no-session-id"]).view_of()) {
+        .Ready { .. } => (),
+        _ => assert false,
+    }
+    assert parse_args(mk_args(["-port", "4433", "-resume-count", "bad"]).view_of()) is .Fail { .. }
+    assert parse_args(mk_args(["-port", "4433", "-resume-count", "-1"]).view_of()) is .Fail { .. }
+    assert parse_args(mk_args(["-port", "4433", "-resume-count"]).view_of()) is .Fail { .. }
+}
+
+test "check_resumption forbids resumption under -expect-no-session and requires it for later connections" {
+    let cfg = default_config()
+    assert check_resumption(cfg, false, false) is .None
+    assert check_resumption(cfg, false, true) is .None
+    assert check_resumption(cfg, true, true) is .None
+    assert check_resumption(cfg, true, false) is .Some("EXPECT_MISMATCH:expected session resumption")
+    cfg.expect_no_session = true
+    assert check_resumption(cfg, false, true) is .Some("EXPECT_MISMATCH:unexpected session resumption")
+    assert check_resumption(cfg, false, false) is .None
+}
+
+test "expects_resume skips the first connection and honors -no-ticket and -expect-no-session" {
+    let cfg = default_config()
+    assert !expects_resume(cfg, 0) && expects_resume(cfg, 1) && expects_resume(cfg, 2)
+    cfg.no_ticket = true
+    assert !expects_resume(cfg, 1)
+    cfg.no_ticket = false
+    cfg.expect_no_session = true
+    assert !expects_resume(cfg, 1)
+}
+
+test "prepare_client offers resumption only for -resume-count and never under -no-ticket" {
+    provide { std.sys.MemFs } {
+        let single = default_config()
+        match prepare_client(single) {
+            .Ok(c) => {
+                assert !c.allow_resumption
+            }
+            .Err(_) => assert false,
+        }
+        let resumed = default_config()
+        resumed.resume_count = 1
+        match prepare_client(resumed) {
+            .Ok(c) => {
+                assert c.allow_resumption
+            }
+            .Err(_) => assert false,
+        }
+        let off = default_config()
+        off.resume_count = 1
+        off.no_ticket = true
+        match prepare_client(off) {
+            .Ok(c) => {
+                assert !c.allow_resumption
+            }
+            .Err(_) => assert false,
+        }
+    }
 }
 
 test "client -curves and -tls13-ciphers map to ClientConfig groups and suites" {

@@ -1469,7 +1469,7 @@ priv fn rsrp_exchange_schemes(chain_pem: str, key_pem: str, root_pem: str, move 
     }
     let client: Session = match cp1 {
         Progress.Established { session, peer } => {
-            assert peer.scheme == want
+            assert peer.scheme == Option.Some { value: want }
             session
         }
         Progress.VerifyPeerCertificate { decision, .. } => {

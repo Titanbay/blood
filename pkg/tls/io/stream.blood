@@ -207,6 +207,11 @@ pub fn Stream.take_keylog(mut s: Stream) -> Vec<u8> {
     s.session.take_keylog()
 }
 
+/// Drains every NewSessionTicket queued for this stream's client session, leaving the queue empty.
+pub fn Stream.take_tickets(mut s: Stream) -> Vec<tls.SessionTicket> {
+    s.session.take_tickets()
+}
+
 /// True once the peer's `close_notify` alert has been received.
 pub fn Stream.peer_closed(s: Stream) -> bool { s.peer_closed }
 

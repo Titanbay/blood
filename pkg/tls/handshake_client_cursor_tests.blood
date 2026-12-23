@@ -18,7 +18,7 @@ priv fn hcc_peer_b() -> PeerInfo {
     PeerInfo {
         suite: CipherSuite.ChaCha20Poly1305Sha256,
         group: Group.X25519,
-        scheme: SigScheme.RsaPssRsaeSha256,
+        scheme: Option.Some { value: SigScheme.RsaPssRsaeSha256 },
         alpn: Option.None,
         did_hrr: false,
         sni: Option.Some { value: "example.test" },
@@ -33,7 +33,7 @@ priv fn hcc_peer_d() -> PeerInfo {
     PeerInfo {
         suite: CipherSuite.ChaCha20Poly1305Sha256,
         group: Group.Secp256r1,
-        scheme: SigScheme.Ed25519,
+        scheme: Option.Some { value: SigScheme.Ed25519 },
         alpn: Option.None,
         did_hrr: true,
         sni: Option.Some { value: "example.test" },

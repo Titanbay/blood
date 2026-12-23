@@ -2772,7 +2772,7 @@ test "dynamic_hello with_identity switches Ed25519 listener to P-256 identity" {
     let client_cfg: ClientConfig = hs_plain_cfg([SHT_P256_ROOT])
     let out: ShtHookOutcome = sht_run_hook_pair(move client_cfg, move server_cfg, 1, Option.Some(p256_id), Option.None, 100000, 0, sht_now(), false)?
     assert out.hello_hooks == 1
-    assert out.client_peer.scheme == SigScheme.EcdsaP256Sha256
+    assert out.client_peer.scheme == Option.Some { value: SigScheme.EcdsaP256Sha256 }
     assert out.server_peer.local_certificate[0] == hex(SHT_P256_LEAF)
     assert !out.client_peer.did_hrr && !out.server_peer.did_hrr
     let ekm_c: Vec<u8> = hs_ekm_ok(out.client, "EXPORTER-dyn-id", "", 32)
@@ -2833,7 +2833,7 @@ test "dynamic_hello with_identity with absent SNI never acknowledges server_name
     assert out.hello_info is Option.Some { value: ClientHelloInfo { sni: Option.None, .. } }
     assert out.client_peer.sni is Option.None
     assert out.server_peer.sni is Option.None
-    assert out.client_peer.scheme == SigScheme.EcdsaP256Sha256
+    assert out.client_peer.scheme == Option.Some { value: SigScheme.EcdsaP256Sha256 }
     assert out.server_peer.local_certificate[0] == leaf
     out.client.abort()
     out.server.abort()
@@ -2867,7 +2867,7 @@ test "dynamic_hello with_config swaps ALPN, suite, group, and identity" {
     assert out.server_peer.suite == CipherSuite.Aes256GcmSha384
     assert out.client_peer.group == Group.Secp256r1
     assert out.server_peer.group == Group.Secp256r1
-    assert out.client_peer.scheme == SigScheme.EcdsaP256Sha256
+    assert out.client_peer.scheme == Option.Some { value: SigScheme.EcdsaP256Sha256 }
     assert out.server_peer.local_certificate[0] == hex(SHT_P256_LEAF)
     let ekm_c: Vec<u8> = hs_ekm_ok(out.client, "EXPORTER-dyn-cfg", "swap", 32)
     let ekm_s: Vec<u8> = hs_ekm_ok(out.server, "EXPORTER-dyn-cfg", "swap", 32)
@@ -2960,7 +2960,7 @@ test "dynamic_hello fires only on CH1 across HRR for with_identity and with_conf
     assert out_a.hello_hooks == 1
     assert out_a.client_peer.did_hrr && out_a.server_peer.did_hrr
     assert out_a.client_peer.group == Group.Secp256r1 && out_a.server_peer.group == Group.Secp256r1
-    assert out_a.client_peer.scheme == SigScheme.EcdsaP256Sha256
+    assert out_a.client_peer.scheme == Option.Some { value: SigScheme.EcdsaP256Sha256 }
     assert out_a.server_peer.local_certificate[0] == hex(SHT_P256_LEAF)
     let ekm_ac: Vec<u8> = hs_ekm_ok(out_a.client, "EXPORTER-hrr-id", "ctx", 32)
     let ekm_as: Vec<u8> = hs_ekm_ok(out_a.server, "EXPORTER-hrr-id", "ctx", 32)
@@ -3104,7 +3104,7 @@ test "end-to-end client custom_verify reject alerts fail the server at Phase.Fin
         Option.Some(p) => {
             assert p.suite == CipherSuite.Aes128GcmSha256
             assert p.group == Group.X25519
-            assert p.scheme == SigScheme.Ed25519
+            assert p.scheme == Option.Some { value: SigScheme.Ed25519 }
             assert p.alpn == Option.Some { value: "h2" }
             assert p.sni == Option.Some { value: "example.test" }
             assert !p.did_hrr
@@ -3201,7 +3201,7 @@ test "custom_verify coalesced Cert+CertVerify in record 1 with Finished buffered
     // Step 2: ONE step must drain CV from fl.inbox and fall through to Finished in reframed -> VerifyConnection!
     let hs_after_conn: TlsHandshake = match hs_after_cert.step(mut reframed, mut cli_tx)? {
         Progress.VerifyConnection { decision, peer } => {
-            assert peer.scheme == SigScheme.Ed25519
+            assert peer.scheme == Option.Some { value: SigScheme.Ed25519 }
             assert reframed.len() == 0
             decision.accept()
         }
