@@ -348,7 +348,8 @@ cannot skip a check: CertificateVerify and Finished still verify after `VerifyPe
 - Session resumption (`NewSessionTicket` is parsed and discarded) and 0-RTT early data.
 - Client-certificate authentication (mTLS).
 - Revocation checking via OCSP, OCSP stapling, or CRLs.
-- Post-quantum key exchange or signatures (`X25519MLKEM768`, ML-DSA) and `X448`.
+- Post-quantum signatures (ML-DSA) and `X448` (post-quantum hybrid key exchange and opt-in
+  `MLKEM1024` are implemented and unaudited).
 - Encrypted private key loading (`ServerIdentity.from_pem` rejects encrypted keys).
 - Common-name (CN) host matching (only SAN DNS/IP entries establish host identity).
 - Linux kTLS (`std/os/ktls.blood`, 448 raw / 312 code LOC; zero non-test callers, unused by

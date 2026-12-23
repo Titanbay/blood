@@ -113,15 +113,29 @@ pub fn default_suites() -> [CipherSuite; 3] {
     default_suites_for(has_hw)
 }
 
-/// A key-exchange group (RFC 8446 §4.2.7). `X25519MLKEM768` (0x11ec) joins here with its module:
-/// nothing may assume a share is at most 133 bytes (its is 1,216).
+/// A key-exchange group (RFC 8446 §4.2.7): the PQ hybrid groups `X25519MLKEM768` (0x11ec),
+/// `SecP256r1MLKEM768` (0x11eb), and `SecP384r1MLKEM1024` (0x11ed), the classical curves
+/// `X25519`, `Secp256r1`, `Secp384r1`, `Secp521r1`, and opt-in `MLKEM1024` (0x0202).
+/// Nothing may assume a share is at most 133 bytes: hybrid client shares reach 1,665 bytes.
 @derive(Eq, Show, Copy)
-pub enum Group { X25519, Secp256r1, Secp384r1, Secp521r1 }
+pub enum Group { X25519, Secp256r1, Secp384r1, Secp521r1, X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, MLKEM1024 }
 
-/// The groups in the order `supported_groups` lists them when `ClientConfig.groups` is empty.
-/// ClientHello carries a share for the first only; a server that wants another says so with
-/// HelloRetryRequest (§4.1.4).
-pub const GROUPS: [Group; 4] = [Group.X25519, Group.Secp256r1, Group.Secp384r1, Group.Secp521r1]
+/// The groups in the order `supported_groups` lists them when `ClientConfig.groups` is empty:
+/// PQ hybrids first, then the classical curves. `MLKEM1024` is opt-in only (in `ALL_GROUPS`).
+/// The first ClientHello carries a share for the first configured group and, when that group is
+/// a PQ hybrid whose `classical_fallback` is also listed, the fallback's classical share too
+/// (dual-share CH1), so a peer without PQ support can answer in one round trip. A server that
+/// wants another offered group says so with HelloRetryRequest (§4.1.4).
+pub const GROUPS: [Group; 7] = [
+    Group.X25519MLKEM768, Group.SecP256r1MLKEM768, Group.SecP384r1MLKEM1024,
+    Group.X25519, Group.Secp256r1, Group.Secp384r1, Group.Secp521r1,
+]
+
+/// Every decodable `Group` wire code point: the `GROUPS` default list plus opt-in `MLKEM1024`.
+pub const ALL_GROUPS: [Group; 8] = [
+    Group.X25519MLKEM768, Group.SecP256r1MLKEM768, Group.SecP384r1MLKEM1024,
+    Group.X25519, Group.Secp256r1, Group.Secp384r1, Group.Secp521r1, Group.MLKEM1024,
+]
 
 pub fn Group.code(g: Group) -> u16 {
     match g {
@@ -129,22 +143,77 @@ pub fn Group.code(g: Group) -> u16 {
         Group.Secp256r1 => 0x0017
         Group.Secp384r1 => 0x0018
         Group.Secp521r1 => 0x0019
+        Group.X25519MLKEM768 => 0x11ec
+        Group.SecP256r1MLKEM768 => 0x11eb
+        Group.SecP384r1MLKEM1024 => 0x11ed
+        Group.MLKEM1024 => 0x0202
     }
 }
 
-/// Bytes of a KeyShareEntry's `key_exchange` (§4.2.8.2): a u-coordinate, or an uncompressed point.
-pub fn Group.share_len(g: Group) -> u64 {
+/// Bytes of a client KeyShareEntry's `key_exchange` (§4.2.8.2) for `g`: a classical u-coordinate
+/// or uncompressed point, a hybrid's classical share plus ML-KEM encapsulation key, or a bare
+/// ML-KEM-1024 encapsulation key.
+pub fn Group.client_share_len(g: Group) -> u64 {
     match g {
         Group.X25519 => 32
         Group.Secp256r1 => 65
         Group.Secp384r1 => 97
         Group.Secp521r1 => 133
+        Group.X25519MLKEM768 => 1216
+        Group.SecP256r1MLKEM768 => 1249
+        Group.SecP384r1MLKEM1024 => 1665
+        Group.MLKEM1024 => 1568
     }
 }
 
-/// Decodes a wire code point for an offered group in `GROUPS` (`0x001d`, `0x0017`, `0x0018`, `0x0019`).
+/// Bytes of a server KeyShareEntry's `key_exchange` (§4.2.8.2) for `g`: the server's classical
+/// public share and/or ML-KEM ciphertext, in the order the group fixes.
+pub fn Group.server_share_len(g: Group) -> u64 {
+    match g {
+        Group.X25519 => 32
+        Group.Secp256r1 => 65
+        Group.Secp384r1 => 97
+        Group.Secp521r1 => 133
+        Group.X25519MLKEM768 => 1120
+        Group.SecP256r1MLKEM768 => 1153
+        Group.SecP384r1MLKEM1024 => 1665
+        Group.MLKEM1024 => 1568
+    }
+}
+
+/// Whether `g` is a PQ or PQ hybrid group (the three hybrids and opt-in ML-KEM-1024).
+pub fn Group.is_pq(g: Group) -> bool {
+    match g {
+        Group.X25519 => false
+        Group.Secp256r1 => false
+        Group.Secp384r1 => false
+        Group.Secp521r1 => false
+        Group.X25519MLKEM768 => true
+        Group.SecP256r1MLKEM768 => true
+        Group.SecP384r1MLKEM1024 => true
+        Group.MLKEM1024 => true
+    }
+}
+
+/// The classical group sent alongside a PQ hybrid in the first ClientHello, or `None` for a
+/// classical or pure-PQ group.
+pub fn Group.classical_fallback(g: Group) -> Option<Group> {
+    match g {
+        Group.X25519MLKEM768 => .Some(Group.X25519)
+        Group.SecP256r1MLKEM768 => .Some(Group.Secp256r1)
+        Group.SecP384r1MLKEM1024 => .Some(Group.Secp384r1)
+        Group.X25519 => .None
+        Group.Secp256r1 => .None
+        Group.Secp384r1 => .None
+        Group.Secp521r1 => .None
+        Group.MLKEM1024 => .None
+    }
+}
+
+/// Decodes a wire code point for a group in `ALL_GROUPS` (`0x11ec`, `0x11eb`, `0x11ed`, `0x001d`,
+/// `0x0017`, `0x0018`, `0x0019`, `0x0202`).
 pub fn Group.from_code(code: u16) -> Option<Group> {
-    for g in GROUPS { if g.code() == code { return .Some(g) } }
+    for g in ALL_GROUPS { if g.code() == code { return .Some(g) } }
     .None
 }
 
@@ -915,7 +984,8 @@ pub struct ServerConfig {
     /// is answered in software order; a non-empty list is the server's preference and restricts
     /// negotiation.
     pub suites: Vec<CipherSuite> = []
-    /// Empty means GROUPS in server-preference order; one non-default group can require HRR.
+    /// Empty means GROUPS in server-preference order. PQ groups are preferred over classical
+    /// groups (1-RTT before HRR within each tier); a selected group with no client share requires HRR.
     pub groups: Vec<Group> = []
     /// Capture handshake and application secrets as NSS SSLKEYLOGFILE lines for `take_keylog`.
     pub keylog: bool = false
@@ -1104,8 +1174,11 @@ pub struct ClientConfig {
     pub sig_schemes: Vec<SigScheme> = []
     /// Cipher suites offered in ClientHello, most preferred first; empty offers `default_suites()`.
     pub suites: Vec<CipherSuite> = []
-    /// Groups offered in `supported_groups`, most preferred first; the first is the group that gets
-    /// the key share. Empty offers `GROUPS` in order.
+    /// Groups offered in `supported_groups`, most preferred first; empty offers `GROUPS` (PQ
+    /// hybrids first, opt-in `MLKEM1024` excluded). The first ClientHello carries a share for the
+    /// first group and, when it is a PQ hybrid whose `classical_fallback` is also listed, that
+    /// classical fallback's share too (dual-share CH1) so a classical server can answer in one
+    /// round trip.
     pub groups: Vec<Group> = []
     /// Capture handshake and application secrets as NSS SSLKEYLOGFILE lines for `take_keylog`.
     pub keylog: bool = false
@@ -1252,9 +1325,11 @@ pub fn Secret66.wipe(move s: Secret66) {
     let Secret66 { bytes: _ } = s
 }
 
-/// Variable-length (EC)DHE shared secret up to 80 bytes on its way into the key schedule.
-/// 80 bytes covers X25519 (32B), P-256 (32B), P-384 (48B), P-521 (66B), and future
-/// SecP384r1MLKEM1024 (32+48=80B). Linear, so it is wiped by the one thing that consumes it.
+/// Variable-length (EC)DHE or PQ hybrid shared secret up to 80 bytes on its way into the key
+/// schedule. 80 bytes covers X25519 (32B), P-256 (32B), P-384 (48B), P-521 (66B), hybrid
+/// X25519MLKEM768 (32+32=64B, ML-KEM first), SecP256r1MLKEM768 (32+32=64B, ECDH first),
+/// SecP384r1MLKEM1024 (48+32=80B, ECDH first), and MLKEM1024 (32B). Linear, so it is wiped by
+/// the one thing that consumes it.
 pub linear struct SharedSecret { priv bytes: [u8; 80], priv len: u8 }
 
 impl std.Show for SharedSecret {

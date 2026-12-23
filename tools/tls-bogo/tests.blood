@@ -72,9 +72,12 @@ test "parse_args rejects lone -expect-cipher-no-aes and preserves typed flag val
 }
 
 test "client -curves and -tls13-ciphers map to ClientConfig groups and suites" {
-    match map_groups([0x001du16, 0x0018u16]) {
+    match map_groups([0x001du16, 0x0018u16, 0x11ecu16, 0x11ebu16, 0x11edu16, 0x0202u16]) {
         .Some(gs) => {
-            assert gs.len() == 2 && gs[0] == tls.Group.X25519 && gs[1] == tls.Group.Secp384r1
+            assert gs.len() == 6
+            assert gs[0] == tls.Group.X25519 && gs[1] == tls.Group.Secp384r1
+            assert gs[2] == tls.Group.X25519MLKEM768 && gs[3] == tls.Group.SecP256r1MLKEM768
+            assert gs[4] == tls.Group.SecP384r1MLKEM1024 && gs[5] == tls.Group.MLKEM1024
         }
         .None => assert false,
     }

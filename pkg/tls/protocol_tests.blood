@@ -1,14 +1,94 @@
 /// Key lifecycle, record and post-handshake conformance with authenticated wire inputs.
 namespace tls
 
-test "both roles agree and clear the private scalar on success, bad length and invalid point" {
-    let seed: [u8; 32] = [0x29; 32]
-    let zeros: [u8; 133] = [0; 133]
-    for group in GROUPS {
+test "both roles agree across all groups, reject bad shares, and clear classical scalars" {
+    let client_seed: [u8; 32] = [0x29; 32]
+    let server_seed: [u8; 32] = [0x53; 32]
+    let zeros66: [u8; 66] = [0; 66]
+    let zeros80: [u8; 80] = [0; 80]
+    let max_zeros: Vec<u8> = Vec.filled<u8>(1665, 0)
+    let bad_ek: Vec<u8> = Vec.filled<u8>(1665, 0xff)
+    for group in ALL_GROUPS {
+        let client_share = std.bytes.Bytes.with_capacity(group.client_share_len())
+        let server_share = std.bytes.Bytes.with_capacity(group.server_share_len())
+        hs_push_client_share(client_seed, group, mut client_share)
+        assert client_share.len() == group.client_share_len()
+        let server_secret = SharedSecret.from_slice([])
+        try {
+            hs_server_respond(server_seed, group, client_share.view_of(), mut server_share, mut server_secret)?
+        } catch {
+            err => {
+                server_secret.wipe()
+                fail err
+            }
+        }
+        assert server_share.len() == group.server_share_len()
+        let (expected_buf, expected_len) = server_secret.expose()
+        server_secret.wipe()
+        let client_secret = SharedSecret.from_slice([])
+        try {
+            hs_client_finish_kex(client_seed, group, server_share.view_of(), mut client_secret)?
+        } catch {
+            err => {
+                client_secret.wipe()
+                fail err
+            }
+        }
+        let (actual_buf, actual_len) = client_secret.expose()
+        client_secret.wipe()
+        assert expected_len == actual_len && expected_len > 0
+        assert std.crypto.ct_eq(expected_buf[0..expected_len.to_u64()], actual_buf[0..actual_len.to_u64()])
+
+        // Wrong client share length fails BadKeyShare and leaves both outputs cleared.
+        let bad_srv_share = std.bytes.Bytes.with_capacity(group.server_share_len())
+        let bad_srv_secret = SharedSecret.from_slice([0xaau8; 80])
+        let srv_len_refused = try {
+            hs_server_respond(server_seed, group, max_zeros.view_of()[0..group.client_share_len() - 1], mut bad_srv_share, mut bad_srv_secret)?
+            false
+        } catch {
+            RuleBroken { rule } => rule == Rule.BadKeyShare
+        }
+        let bad_srv_wiped: bool = bad_srv_secret.len == 0 && std.crypto.ct_eq(bad_srv_secret.bytes, zeros80)
+        bad_srv_secret.wipe()
+        assert srv_len_refused && bad_srv_share.len() == 0 && bad_srv_wiped
+
+        // Wrong server share length fails BadKeyShare and wipes SharedSecret.
+        let bad_cli_secret = SharedSecret.from_slice([0xaau8; 80])
+        let cli_len_refused = try {
+            hs_client_finish_kex(client_seed, group, max_zeros.view_of()[0..group.server_share_len() - 1], mut bad_cli_secret)?
+            false
+        } catch {
+            RuleBroken { rule } => rule == Rule.BadKeyShare
+        }
+        let bad_cli_wiped: bool = bad_cli_secret.len == 0 && std.crypto.ct_eq(bad_cli_secret.bytes, zeros80)
+        bad_cli_secret.wipe()
+        assert cli_len_refused && bad_cli_wiped
+
+        // Classical/hybrid reject an all-zero share; pure MLKEM1024 rejects ek coeffs >= 3329
+        // (an all-zero ML-KEM encapsulation key is a valid polynomial with all coeffs 0 < 3329).
+        let invalid_input: [u8] = if group == Group.MLKEM1024 {
+            bad_ek.view_of()[0..group.client_share_len()]
+        } else {
+            max_zeros.view_of()[0..group.client_share_len()]
+        }
+        let inv_srv_share = std.bytes.Bytes.with_capacity(group.server_share_len())
+        let inv_srv_secret = SharedSecret.from_slice([0xaau8; 80])
+        let inv_refused = try {
+            hs_server_respond(server_seed, group, invalid_input, mut inv_srv_share, mut inv_srv_secret)?
+            false
+        } catch {
+            RuleBroken { rule } => rule == Rule.BadKeyShare
+        }
+        let inv_wiped: bool = inv_srv_secret.len == 0 && std.crypto.ct_eq(inv_srv_secret.bytes, zeros80)
+        inv_srv_secret.wipe()
+        assert inv_refused && inv_srv_share.len() == 0 && inv_wiped
+    }
+    let classical: [Group; 4] = [Group.X25519, Group.Secp256r1, Group.Secp384r1, Group.Secp521r1]
+    for group in classical {
         let client: [u8; 66] = [0; 66]
         let server: [u8; 66] = [0; 66]
-        hs_private_into(seed, group, .Client, mut client)
-        hs_private_into(seed, group, .Server, mut server)
+        hs_private_into(client_seed, group, .Client, mut client)
+        hs_private_into(client_seed, group, .Server, mut server)
         assert !std.crypto.ct_eq(client, server)
         let a = std.bytes.Bytes.new()
         let b = std.bytes.Bytes.new()
@@ -38,19 +118,19 @@ test "both roles agree and clear the private scalar on success, bad length and i
         right.wipe()
         assert expected_len == actual_len
         assert std.crypto.ct_eq(expected_buf[0..expected_len.to_u64()], actual_buf[0..actual_len.to_u64()])
-        assert std.crypto.ct_eq(client, zeros[0..66]) && std.crypto.ct_eq(server, zeros[0..66])
-        for n in [group.share_len() - 1, group.share_len()] {
+        assert std.crypto.ct_eq(client, zeros66) && std.crypto.ct_eq(server, zeros66)
+        for n in [group.client_share_len() - 1, group.client_share_len()] {
             let private: [u8; 66] = [0; 66]
-            hs_private_into(seed, group, .Client, mut private)
+            hs_private_into(client_seed, group, .Client, mut private)
             let unexpected = SharedSecret.from_slice([])
             let refused = try {
-                hs_shared_into(mut private, group, zeros[0..n], mut unexpected)?
+                hs_shared_into(mut private, group, max_zeros.view_of()[0..n], mut unexpected)?
                 false
             } catch {
                 RuleBroken { rule } => rule == Rule.BadKeyShare
             }
             unexpected.wipe()
-            assert refused && std.crypto.ct_eq(private, zeros[0..66])
+            assert refused && std.crypto.ct_eq(private, zeros66)
         }
     }
 }

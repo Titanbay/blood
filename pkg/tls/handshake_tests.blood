@@ -132,7 +132,7 @@ pub fn hs_hello_is(move cfg: ClientConfig, seed: str, group: Group, cookie: str,
     let c: Vec<u8> = hex(cookie)
     let out = std.bytes.Bytes.new()
     let plan = HelloPlan { cfg: hs_config(move cfg), seed: hex32(seed), now: hs_now() }
-    client_hello(plan, group, c.view_of(), mut out)
+    client_hello(plan, [group], c.view_of(), mut out)
     hs_end_plan(move plan)
     holds_hex(out, want)
 }
@@ -145,7 +145,7 @@ priv fn hs_error_of(move cfg: ClientConfig, seed: str, server: str) -> Error {
     let rx = std.bytes.Bytes.new()
     let tx = std.bytes.Bytes.new()
     try {
-        match hs_drive(TlsHandshake.client(cfg, hex32(seed), hs_now()), bytes.view_of(), 100000, mut rx, mut tx)? {
+        match hs_drive(TlsHandshake.client(move cfg, hex32(seed), hs_now()), bytes.view_of(), 100000, mut rx, mut tx)? {
             Progress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
             Progress.VerifyPeerCertificate { decision, .. } => {
                 decision.abort()
@@ -208,8 +208,8 @@ test "ClientHello offers cfg.suites in their order, and default_suites() when it
     let b = std.bytes.Bytes.new()
     let plan_a = HelloPlan { cfg: hs_config(move unset), seed: hex32(HS_B_SEED), now: hs_now() }
     let plan_b = HelloPlan { cfg: hs_config(move listed), seed: hex32(HS_B_SEED), now: hs_now() }
-    client_hello(plan_a, GROUPS[0], "", mut a)
-    client_hello(plan_b, GROUPS[0], "", mut b)
+    client_hello(plan_a, [GROUPS[0]], "", mut a)
+    client_hello(plan_b, [GROUPS[0]], "", mut b)
     hs_end_plan(move plan_a)
     hs_end_plan(move plan_b)
     assert a.len() > 0 && a.view_of().eq(b.view_of())
@@ -225,7 +225,7 @@ test "cfg.groups leads with the group that gets the first key share, in supporte
     g.groups = [Group.Secp256r1, Group.X25519]
     let tx = std.bytes.Bytes.new()
     let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(move g), seed: hex32(HS_B_SEED), now: hs_now() }, mut tx)?
-    assert sent.group == Group.Secp256r1
+    assert sent.groups[0] == Group.Secp256r1 && sent.group_count == 1
     let _ = hs_end_sent(move sent)
 }
 
@@ -239,22 +239,22 @@ test "a configuration that names a suite or a group twice is refused before anyt
     let once: ClientConfig = hs_plain_cfg([])
     once.groups = [Group.Secp256r1, Group.X25519]
     let twice_suite_hs = hs_config(twice_suite.clone())
-    assert !hs_cfg_valid(twice_suite_hs, Group.X25519)
+    assert !hs_cfg_valid(twice_suite_hs, [Group.X25519])
     hs_release_config(move twice_suite_hs)
     let twice_group_hs = hs_config(twice_group.clone())
-    assert !hs_cfg_valid(twice_group_hs, Group.Secp256r1)
+    assert !hs_cfg_valid(twice_group_hs, [Group.Secp256r1])
     hs_release_config(move twice_group_hs)
     let p384_hs = hs_config(p384.clone())
-    assert hs_cfg_valid(p384_hs, Group.Secp384r1)
+    assert hs_cfg_valid(p384_hs, [Group.Secp384r1])
     hs_release_config(move p384_hs)
     let once_hs = hs_config(move once)
-    assert hs_cfg_valid(once_hs, Group.Secp256r1)
+    assert hs_cfg_valid(once_hs, [Group.Secp256r1])
     hs_release_config(move once_hs)
     assert hs_start_refuses(move twice_suite)
     assert hs_start_refuses(move twice_group)
     let tx = std.bytes.Bytes.new()
     let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(move p384), seed: hex32(HS_B_SEED), now: hs_now() }, mut tx)?
-    assert sent.group == Group.Secp384r1 && tx.len() > 0
+    assert sent.groups[0] == Group.Secp384r1 && sent.group_count == 1 && tx.len() > 0
     let _ = hs_end_sent(move sent)
 }
 
@@ -1900,13 +1900,15 @@ test "wipes both directions' keys, IVs and traffic secrets in place with hs_kill
 
 test "wipes out when hs_shared_into rejects a bad key share" {
     let zeros: [u8; 133] = [0; 133]
-    for group in GROUPS {
+    // Classical groups only; PQ/hybrid bad-key-share zeroization is tested in pq_tests.blood.
+    let classical: [Group; 4] = [Group.X25519, Group.Secp256r1, Group.Secp384r1, Group.Secp521r1]
+    for group in classical {
         let out = SharedSecret.from_slice([0xaau8; 80])
         let k: [u8; 66] = [0; 66]
         hs_private_into([0x29; 32], group, .Client, mut k)
         assert !std.crypto.ct_eq(out.bytes, zeros[0..80])
         let rejected: bool = try {
-            hs_shared_into(mut k, group, zeros[0..group.share_len()], mut out)?
+            hs_shared_into(mut k, group, zeros[0..group.client_share_len()], mut out)?
             false
         } catch {
             RuleBroken { rule } => rule == Rule.BadKeyShare

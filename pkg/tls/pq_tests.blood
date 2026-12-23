@@ -1,0 +1,870 @@
+/// Post-quantum hybrid and opt-in ML-KEM-1024 handshake conformance tests (Stage 2B).
+namespace tls
+
+/// A parsed `key_share` entry from a wire ClientHello or ServerHello message.
+@derive(Copy)
+priv struct PqWireShare {
+    priv code: u16
+    priv off: u64
+    priv len: u64
+}
+
+/// Extracts all `key_share` entries from a single handshake message (type 1 or 2, without record header).
+priv fn pq_parse_hello_shares(msg: [u8], is_client: bool) -> Vec<PqWireShare> fails { RuleBroken } {
+    let out: Vec<PqWireShare> = []
+    let r = HsReader { at: 0, end: msg.len }
+    let kind: u8 = hs_u8(mut r, msg)?
+    let expected: u8 = if is_client { HS_CLIENT_HELLO } else { HS_SERVER_HELLO }
+    if kind != expected { fail RuleBroken { rule: .Decode } }
+    let body: HsReader = hs_vec(mut r, msg, 3)?
+    hs_done(r)?
+    let _ = hs_u16(mut body, msg)? // legacy_version
+    if hs_left(body) < 32 { fail RuleBroken { rule: .Decode } }
+    body.at += 32 // random
+    let _ = hs_vec(mut body, msg, 1)? // session_id
+    if is_client {
+        let _ = hs_vec(mut body, msg, 2)? // cipher_suites
+        let _ = hs_vec(mut body, msg, 1)? // compression_methods
+    } else {
+        let _ = hs_u16(mut body, msg)? // cipher_suite
+        let _ = hs_u8(mut body, msg)? // compression_method
+    }
+    let exts: HsReader = hs_vec(mut body, msg, 2)?
+    hs_done(body)?
+    while exts.at < exts.end {
+        let ext_type: u16 = hs_u16(mut exts, msg)?
+        let ext_body: HsReader = hs_vec(mut exts, msg, 2)?
+        if ext_type == hs_ext_code(HsExt.KeyShare) {
+            if is_client {
+                let entries: HsReader = hs_vec(mut ext_body, msg, 2)?
+                hs_done(ext_body)?
+                while entries.at < entries.end {
+                    let code: u16 = hs_u16(mut entries, msg)?
+                    let share: HsReader = hs_vec(mut entries, msg, 2)?
+                    out.push(PqWireShare { code, off: share.at, len: hs_left(share) })
+                }
+            } else {
+                let code: u16 = hs_u16(mut ext_body, msg)?
+                if hs_left(ext_body) == 0 {
+                    // HelloRetryRequest KeyShare carries only the selected group code.
+                    out.push(PqWireShare { code, off: 0, len: 0 })
+                } else {
+                    let share: HsReader = hs_vec(mut ext_body, msg, 2)?
+                    hs_done(ext_body)?
+                    out.push(PqWireShare { code, off: share.at, len: hs_left(share) })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Summary of a full PQ/classical client <-> server handshake exchange.
+@derive(Copy)
+priv struct PqPairResult {
+    priv client_group: Group
+    priv server_group: Group
+    priv client_hrr: bool
+    priv server_hrr: bool
+    priv ch1_first_len: u64
+    priv sh_share_len: u64
+    priv ekm_ok: bool
+    priv data_ok: bool
+}
+
+/// Runs a full in-process client <-> server TLS 1.3 handshake with explicit group lists,
+/// checks EKM equality and application data round-trip, and reports wire key_share sizes.
+priv fn pq_run_pair(
+    move client_groups: Vec<Group>,
+    move server_groups: Vec<Group>,
+    suite: CipherSuite,
+    chunk: u64,
+    client_seed: [u8; 32],
+    server_seed: [u8; 32],
+) -> PqPairResult fails { Error, ServerConfigError, RuleBroken } {
+    let listener: TlsServer = sht_server_with([suite], move server_groups)?
+    let server_wait: ServerHandshake = listener.handshake(server_seed)
+    listener.close()
+
+    let rx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+
+    let client_cfg: ClientConfig = hs_plain_cfg([SHT_ROOT])
+    client_cfg.suites = [suite]
+    client_cfg.groups = client_groups
+
+    let client_p1: Progress = try {
+        TlsHandshake.client(move client_cfg, client_seed, sht_now()).step(mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_wait.abort()
+            fail err
+        }
+    }
+    let client_first: TlsHandshake = match client_p1 {
+        Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.Established { session, .. } => {
+            session.abort()
+            let _ = server_wait.abort()
+            fail Error.Truncated { at: Phase.ServerHello }
+        }
+    }
+
+    let ch1_rec_len: u64 = be16(tx_c.view_of(), 3).to_u64()
+    let ch1_shares: Vec<PqWireShare> = try {
+        pq_parse_hello_shares(tx_c.view_of()[5..5 + ch1_rec_len], true)?
+    } catch {
+        err => {
+            let _ = client_first.abort()
+            let _ = server_wait.abort()
+            fail err
+        }
+    }
+    let ch1_first_len: u64 = if ch1_shares.len() > 0 { ch1_shares[0].len } else { 0 }
+
+    let sp1: ServerProgress = try {
+        sht_drive(move server_wait, tx_c.view_of(), chunk, mut rx_s, mut tx_s)?
+    } catch {
+        err => {
+            let _ = client_first.abort()
+            fail err
+        }
+    }
+    server_wait = match sp1 {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.NeedHelloDecision { decision, .. } => {
+            decision.abort()
+            let _ = client_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+        }
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            let _ = client_first.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+
+    let sh_first_len: u64 = be16(tx_s.view_of(), 3).to_u64()
+    let sh_shares: Vec<PqWireShare> = try {
+        pq_parse_hello_shares(tx_s.view_of()[5..5 + sh_first_len], false)?
+    } catch {
+        err => {
+            let _ = client_first.abort()
+            let _ = server_wait.abort()
+            fail err
+        }
+    }
+    let sh_share_len: u64 = if sh_shares.len() > 0 { sh_shares[0].len } else { 0 }
+
+    tx_c.clear()
+    let cp2: Progress = try {
+        hs_drive(move client_first, tx_s.view_of(), chunk, mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_wait.abort()
+            fail err
+        }
+    }
+    let (client_sess, client_peer) = match cp2 {
+        Progress.Established { session, peer } => (session, peer)
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedMore { hs: client_retry } => {
+            tx_s.clear()
+            let sp2: ServerProgress = try {
+                sht_drive(move server_wait, tx_c.view_of(), chunk, mut rx_s, mut tx_s)?
+            } catch {
+                err => {
+                    let _ = client_retry.abort()
+                    fail err
+                }
+            }
+            server_wait = match sp2 {
+                ServerProgress.NeedMore { hs } => hs
+                ServerProgress.NeedHelloDecision { decision, .. } => {
+                    decision.abort()
+                    let _ = client_retry.abort()
+                    fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+                }
+                ServerProgress.Established { session, .. } => {
+                    session.abort()
+                    let _ = client_retry.abort()
+                    fail Error.Truncated { at: Phase.Connected }
+                }
+            }
+            let sh2_len: u64 = be16(tx_s.view_of(), 3).to_u64()
+            let sh2_shares: Vec<PqWireShare> = try {
+                pq_parse_hello_shares(tx_s.view_of()[5..5 + sh2_len], false)?
+            } catch {
+                err => {
+                    let _ = client_retry.abort()
+                    let _ = server_wait.abort()
+                    fail err
+                }
+            }
+            sh_share_len = if sh2_shares.len() > 0 { sh2_shares[0].len } else { 0 }
+
+            tx_c.clear()
+            let cp3: Progress = try {
+                hs_drive(move client_retry, tx_s.view_of(), chunk, mut rx_c, mut tx_c)?
+            } catch {
+                err => {
+                    let _ = server_wait.abort()
+                    fail err
+                }
+            }
+            match cp3 {
+                Progress.Established { session, peer } => (session, peer)
+                Progress.VerifyPeerCertificate { decision, .. } => {
+                    decision.abort()
+                    let _ = server_wait.abort()
+                    fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+                }
+                Progress.VerifyConnection { decision, .. } => {
+                    decision.abort()
+                    let _ = server_wait.abort()
+                    fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+                }
+                Progress.NeedMore { hs } => {
+                    let at: Phase = hs.abort()
+                    let _ = server_wait.abort()
+                    fail Error.Truncated { at }
+                }
+            }
+        }
+    }
+
+    let sp_final: ServerProgress = try {
+        sht_drive(move server_wait, tx_c.view_of(), chunk, mut rx_s, mut tx_s)?
+    } catch {
+        err => {
+            client_sess.abort()
+            fail err
+        }
+    }
+    let (server_sess, server_peer) = match sp_final {
+        ServerProgress.Established { session, peer } => (session, peer)
+        ServerProgress.NeedHelloDecision { decision, .. } => {
+            decision.abort()
+            client_sess.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+        }
+        ServerProgress.NeedMore { hs } => {
+            let at: Phase = hs.abort()
+            client_sess.abort()
+            fail Error.Truncated { at }
+        }
+    }
+
+    let ekm_c: Vec<u8> = hs_ekm_ok(client_sess, "EXPORTER-pq-test", "stage2b", 32)
+    let ekm_s: Vec<u8> = hs_ekm_ok(server_sess, "EXPORTER-pq-test", "stage2b", 32)
+    let ekm_ok: bool = ekm_c.len() == 32 && ekm_c.view_of().eq(ekm_s.view_of())
+    let data_ok: bool = sht_roundtrip_app_data(mut client_sess, mut server_sess)
+    client_sess.abort()
+    server_sess.abort()
+
+    PqPairResult {
+        client_group: client_peer.group,
+        server_group: server_peer.group,
+        client_hrr: client_peer.did_hrr,
+        server_hrr: server_peer.did_hrr,
+        ch1_first_len,
+        sh_share_len,
+        ekm_ok,
+        data_ok,
+    }
+}
+
+/// Captures the ClientHello handshake message emitted by a client with `client_groups`.
+priv fn pq_capture_ch1(move client_groups: Vec<Group>, seed: [u8; 32]) -> Vec<u8> fails { Error } {
+    let cfg: ClientConfig = hs_plain_cfg([SHT_ROOT])
+    cfg.groups = client_groups
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    match TlsHandshake.client(move cfg, seed, sht_now()).step(mut rx, mut tx)? {
+        Progress.NeedMore { hs } => { let _ = hs.abort() }
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.Established { session, .. } => {
+            session.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.ServerHello }
+        }
+    }
+    let rec_len: u64 = be16(tx.view_of(), 3).to_u64()
+    let out: Vec<u8> = []
+    out.push_bytes(tx.view_of()[5..5 + rec_len])
+    out
+}
+
+/// Checks `srv_choose_group` against `cfg_groups` and returns `Result`.
+priv fn pq_choose(move cfg_groups: Vec<Group>, supported: ServerSupportedGroups, shares: ServerShares) -> Result<(Group, Option<HsReader>), RuleBroken> {
+    let cfg: ServerConfig = sct_config()
+    cfg.groups = cfg_groups
+    sct_group_outcome(move cfg, supported, shares)
+}
+
+/// Calls `hs_client_finish_kex` inside an explicit zero-allocation budget wrapper.
+@budget(max_heap_allocs: 0)
+priv fn pq_client_finish_zero_alloc(seed: [u8; 32], group: Group, server_share: [u8], mut shared: SharedSecret) fails { RuleBroken } {
+    hs_client_finish_kex(seed, group, server_share, mut shared)?
+}
+
+test "all 4 PQ groups complete 1-RTT and HRR handshakes with exact wire share sizes, EKM, and data" {
+    let pq_groups: [Group; 4] = [
+        Group.X25519MLKEM768,
+        Group.SecP256r1MLKEM768,
+        Group.SecP384r1MLKEM1024,
+        Group.MLKEM1024,
+    ]
+    let c_seed: [u8; 32] = hex32(SHT_CLIENT_SEED)
+    let s_seed: [u8; 32] = hex32(SHT_SERVER_SEED)
+    for group in pq_groups {
+        // 1-RTT handshake
+        let direct: PqPairResult = pq_run_pair([group], [group], CipherSuite.Aes256GcmSha384, 100000, c_seed, s_seed)?
+        assert direct.client_group == group && direct.server_group == group
+        assert !direct.client_hrr && !direct.server_hrr
+        assert direct.ch1_first_len == group.client_share_len()
+        assert direct.sh_share_len == group.server_share_len()
+        assert direct.ekm_ok && direct.data_ok
+
+        // HRR handshake: lead with Secp521r1 (no classical fallback) so CH1 lacks the PQ share.
+        let hrr: PqPairResult = pq_run_pair([Group.Secp521r1, group], [group], CipherSuite.Aes256GcmSha384, 100000, c_seed, s_seed)?
+        assert hrr.client_group == group && hrr.server_group == group
+        assert hrr.client_hrr && hrr.server_hrr
+        assert hrr.ch1_first_len == Group.Secp521r1.client_share_len()
+        assert hrr.sh_share_len == group.server_share_len()
+        assert hrr.ekm_ok && hrr.data_ok
+    }
+}
+
+test "default dual-share CH1 emits X25519MLKEM768 and reused X25519 share, completing 1-RTT for both peers" {
+    let c_seed: [u8; 32] = hex32(SHT_CLIENT_SEED)
+    let s_seed: [u8; 32] = hex32(SHT_SERVER_SEED)
+    let ch1: Vec<u8> = pq_capture_ch1([], c_seed)?
+    let entries: Vec<PqWireShare> = pq_parse_hello_shares(ch1.view_of(), true)?
+    assert entries.len() == 2
+    assert entries[0].code == Group.X25519MLKEM768.code()
+    assert entries[0].len == Group.X25519MLKEM768.client_share_len()
+    assert entries[1].code == Group.X25519.code()
+    assert entries[1].len == Group.X25519.client_share_len()
+    // Entry 1's X25519 public key must be byte-identical to the tail 32 bytes of entry 0.
+    let tail32: [u8] = ch1.view_of()[entries[0].off + 1184..entries[0].off + 1216]
+    let x_pub: [u8] = ch1.view_of()[entries[1].off..entries[1].off + 32]
+    assert std.bytes.eq(tail32, x_pub)
+
+    // Against a classical-only X25519 server: 1-RTT fallback with no HRR.
+    let fallback: PqPairResult = pq_run_pair([], [Group.X25519], CipherSuite.Aes128GcmSha256, 100000, c_seed, s_seed)?
+    assert fallback.client_group == Group.X25519 && fallback.server_group == Group.X25519
+    assert !fallback.client_hrr && !fallback.server_hrr
+    assert fallback.sh_share_len == Group.X25519.server_share_len()
+    assert fallback.ekm_ok && fallback.data_ok
+
+    // Against a default server: 1-RTT PQ negotiation with no HRR.
+    let pq: PqPairResult = pq_run_pair([], [], CipherSuite.Aes128GcmSha256, 100000, c_seed, s_seed)?
+    assert pq.client_group == Group.X25519MLKEM768 && pq.server_group == Group.X25519MLKEM768
+    assert !pq.client_hrr && !pq.server_hrr
+    assert pq.sh_share_len == Group.X25519MLKEM768.server_share_len()
+    assert pq.ekm_ok && pq.data_ok
+}
+
+test "dual-share CH1 for SecP256r1MLKEM768 and SecP384r1MLKEM1024 reuses classical key and falls back in 1-RTT" {
+    let c_seed: [u8; 32] = hex32(SHT_CLIENT_SEED)
+    let s_seed: [u8; 32] = hex32(SHT_SERVER_SEED)
+
+    // SecP256r1MLKEM768 + Secp256r1
+    let ch_p256: Vec<u8> = pq_capture_ch1([Group.SecP256r1MLKEM768, Group.Secp256r1], c_seed)?
+    let e256: Vec<PqWireShare> = pq_parse_hello_shares(ch_p256.view_of(), true)?
+    assert e256.len() == 2
+    assert e256[0].code == Group.SecP256r1MLKEM768.code() && e256[0].len == 1249
+    assert e256[1].code == Group.Secp256r1.code() && e256[1].len == 65
+    assert std.bytes.eq(ch_p256.view_of()[e256[0].off..e256[0].off + 65], ch_p256.view_of()[e256[1].off..e256[1].off + 65])
+
+    let p256_pq: PqPairResult = pq_run_pair([Group.SecP256r1MLKEM768, Group.Secp256r1], [Group.SecP256r1MLKEM768], CipherSuite.Aes128GcmSha256, 100000, c_seed, s_seed)?
+    assert p256_pq.client_group == Group.SecP256r1MLKEM768 && p256_pq.server_group == Group.SecP256r1MLKEM768
+    assert !p256_pq.client_hrr && !p256_pq.server_hrr && p256_pq.ekm_ok && p256_pq.data_ok
+
+    let p256_fb: PqPairResult = pq_run_pair([Group.SecP256r1MLKEM768, Group.Secp256r1], [Group.Secp256r1], CipherSuite.Aes128GcmSha256, 100000, c_seed, s_seed)?
+    assert p256_fb.client_group == Group.Secp256r1 && p256_fb.server_group == Group.Secp256r1
+    assert !p256_fb.client_hrr && !p256_fb.server_hrr && p256_fb.ekm_ok && p256_fb.data_ok
+
+    // SecP384r1MLKEM1024 + Secp384r1
+    let ch_p384: Vec<u8> = pq_capture_ch1([Group.SecP384r1MLKEM1024, Group.Secp384r1], c_seed)?
+    let e384: Vec<PqWireShare> = pq_parse_hello_shares(ch_p384.view_of(), true)?
+    assert e384.len() == 2
+    assert e384[0].code == Group.SecP384r1MLKEM1024.code() && e384[0].len == 1665
+    assert e384[1].code == Group.Secp384r1.code() && e384[1].len == 97
+    assert std.bytes.eq(ch_p384.view_of()[e384[0].off..e384[0].off + 97], ch_p384.view_of()[e384[1].off..e384[1].off + 97])
+
+    let p384_pq: PqPairResult = pq_run_pair([Group.SecP384r1MLKEM1024, Group.Secp384r1], [Group.SecP384r1MLKEM1024], CipherSuite.Aes256GcmSha384, 100000, c_seed, s_seed)?
+    assert p384_pq.client_group == Group.SecP384r1MLKEM1024 && p384_pq.server_group == Group.SecP384r1MLKEM1024
+    assert !p384_pq.client_hrr && !p384_pq.server_hrr && p384_pq.ekm_ok && p384_pq.data_ok
+
+    let p384_fb: PqPairResult = pq_run_pair([Group.SecP384r1MLKEM1024, Group.Secp384r1], [Group.Secp384r1], CipherSuite.Aes256GcmSha384, 100000, c_seed, s_seed)?
+    assert p384_fb.client_group == Group.Secp384r1 && p384_fb.server_group == Group.Secp384r1
+    assert !p384_fb.client_hrr && !p384_fb.server_hrr && p384_fb.ekm_ok && p384_fb.data_ok
+}
+
+test "server prefers PQ over classical across all 4 tiers, even when classical is listed first" {
+    // Full wire handshake: server lists [X25519, X25519MLKEM768], client offers
+    // supported_groups [X25519, X25519MLKEM768] with only an X25519 share -> server HRRs to PQ.
+    let c_seed: [u8; 32] = hex32(SHT_CLIENT_SEED)
+    let s_seed: [u8; 32] = hex32(SHT_SERVER_SEED)
+    let res: PqPairResult = pq_run_pair([Group.X25519, Group.X25519MLKEM768], [Group.X25519, Group.X25519MLKEM768], CipherSuite.Aes128GcmSha256, 100000, c_seed, s_seed)?
+    assert res.client_group == Group.X25519MLKEM768 && res.server_group == Group.X25519MLKEM768
+    assert res.client_hrr && res.server_hrr
+    assert res.ekm_ok && res.data_ok
+
+    let x_sh = HsReader { at: 0, end: 32 }
+    let p_sh = HsReader { at: 32, end: 97 }
+    let xpq_sh = HsReader { at: 97, end: 97 + 1216 }
+    let ppq_sh = HsReader { at: 0, end: 1249 }
+
+    // Tier 1: PQ with share beats earlier classical with share and earlier PQ without share.
+    let t1 = pq_choose(
+        [Group.X25519, Group.X25519MLKEM768, Group.SecP256r1MLKEM768],
+        ServerSupportedGroups { x25519: true, x25519_mlkem768: true, p256_mlkem768: true },
+        ServerShares { x25519: .Some(x_sh), p256_mlkem768: .Some(ppq_sh) },
+    )
+    assert t1 is .Ok((Group.SecP256r1MLKEM768, .Some(_)))
+
+    // Tier 1 preserves configured order among PQ groups with shares.
+    let t1_ord = pq_choose(
+        [Group.SecP256r1MLKEM768, Group.X25519MLKEM768],
+        ServerSupportedGroups { x25519_mlkem768: true, p256_mlkem768: true },
+        ServerShares { x25519_mlkem768: .Some(xpq_sh), p256_mlkem768: .Some(ppq_sh) },
+    )
+    assert t1_ord is .Ok((Group.SecP256r1MLKEM768, .Some(_)))
+
+    // Tier 2: PQ without share (HRR) beats earlier classical with share.
+    let t2 = pq_choose(
+        [Group.X25519, Group.Secp256r1, Group.X25519MLKEM768, Group.SecP256r1MLKEM768],
+        ServerSupportedGroups { x25519: true, p256: true, x25519_mlkem768: true, p256_mlkem768: true },
+        ServerShares { x25519: .Some(x_sh), p256: .Some(p_sh) },
+    )
+    assert t2 is .Ok((Group.X25519MLKEM768, .None))
+
+    // Tier 3: classical with share beats earlier classical without share (HRR) when no PQ overlaps.
+    let t3 = pq_choose(
+        [Group.Secp256r1, Group.X25519, Group.X25519MLKEM768],
+        ServerSupportedGroups { x25519: true, p256: true },
+        ServerShares { x25519: .Some(x_sh) },
+    )
+    assert t3 is .Ok((Group.X25519, .Some(_)))
+
+    // Tier 4: classical without share (HRR) preserves configured order when no share matches.
+    let t4 = pq_choose(
+        [Group.Secp256r1, Group.X25519],
+        ServerSupportedGroups { x25519: true, p256: true },
+        ServerShares {},
+    )
+    assert t4 is .Ok((Group.Secp256r1, .None))
+
+    // No common group.
+    let none = pq_choose(
+        [Group.MLKEM1024],
+        ServerSupportedGroups { x25519: true, x25519_mlkem768: true },
+        ServerShares { x25519: .Some(x_sh), x25519_mlkem768: .Some(xpq_sh) },
+    )
+    assert none is .Err(RuleBroken { rule: .NoCommonGroup })
+}
+
+test "hs_retry rejects HRR naming any group already sent in dual-share CH1" {
+    let already_groups: [Group; 2] = [Group.X25519, Group.X25519MLKEM768]
+    for asked in already_groups {
+        let cfg: ClientConfig = hs_plain_cfg([SHT_ROOT])
+        cfg.groups = []
+        let tx = std.bytes.Bytes.new()
+        let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(move cfg), seed: hex32(SHT_CLIENT_SEED), now: sht_now() }, mut tx)?
+        assert sent.group_count == 2
+        assert sent.groups[0] == Group.X25519MLKEM768 && sent.groups[1] == Group.X25519
+        let body: [u8; 2] = [0, 0]
+        put_be16(mut body, 0, asked.code())
+        let out_tx = std.bytes.Bytes.new()
+        let outcome: Result<(), RuleBroken> = try {
+            hs_retry(mut sent, CipherSuite.Aes128GcmSha256, .Some(HsReader { at: 0, end: 2 }), .None, body, false, mut out_tx)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        }
+        let _ = hs_end_sent(move sent)
+        assert outcome is .Err(RuleBroken { rule: .IllegalParameter })
+        assert out_tx.len() == 0
+    }
+}
+
+test "MLKEM1024 is opt-in: default server rejects it, configured server completes 1-RTT and HRR" {
+    let c_seed: [u8; 32] = hex32(SHT_CLIENT_SEED)
+    let s_seed: [u8; 32] = hex32(SHT_SERVER_SEED)
+
+    // Default server rejects MLKEM1024-only client with NoCommonGroup.
+    let refused: Error = try {
+        let _ = pq_run_pair([Group.MLKEM1024], [], CipherSuite.Aes256GcmSha384, 100000, c_seed, s_seed)?
+        Error.Truncated { at: Phase.Connected }
+    } catch {
+        Error.Cert { fault, depth } => Error.Cert { fault, depth }
+        Error.Alert { code, at } => Error.Alert { code, at }
+        Error.Protocol { rule, at } => Error.Protocol { rule, at }
+        Error.Truncated { at } => Error.Truncated { at }
+        Error.Io { fault } => Error.Io { fault }
+        ServerConfigError.EmptyChain | ServerConfigError.ChainTooLarge | ServerConfigError.BadPem | ServerConfigError.EncryptedKey | ServerConfigError.UnsupportedKey | ServerConfigError.KeyMismatch | ServerConfigError.BadChain { .. } | ServerConfigError.BadFallback | ServerConfigError.BadName => Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+        RuleBroken { rule } => Error.Protocol { rule, at: Phase.ClientHello }
+    }
+    assert refused == Error.Protocol { rule: Rule.NoCommonGroup, at: Phase.ClientHello }
+
+    // Server configured with MLKEM1024 completes 1-RTT and HRR.
+    let direct: PqPairResult = pq_run_pair([Group.MLKEM1024], [Group.MLKEM1024], CipherSuite.Aes256GcmSha384, 100000, c_seed, s_seed)?
+    assert direct.client_group == Group.MLKEM1024 && direct.server_group == Group.MLKEM1024
+    assert !direct.client_hrr && !direct.server_hrr && direct.ekm_ok && direct.data_ok
+
+    let hrr: PqPairResult = pq_run_pair([Group.X25519, Group.MLKEM1024], [Group.MLKEM1024], CipherSuite.Aes256GcmSha384, 100000, c_seed, s_seed)?
+    assert hrr.client_group == Group.MLKEM1024 && hrr.server_group == Group.MLKEM1024
+    assert hrr.client_hrr && hrr.server_hrr && hrr.ekm_ok && hrr.data_ok
+}
+
+test "invalid ML-KEM ek, invalid hybrid classical share, and wrong lengths fail BadKeyShare and wipe outputs" {
+    let c_seed: [u8; 32] = hex32(SHT_CLIENT_SEED)
+    let s_seed: [u8; 32] = hex32(SHT_SERVER_SEED)
+    let zeros80: [u8; 80] = [0; 80]
+    let pq_groups: [Group; 4] = [
+        Group.X25519MLKEM768,
+        Group.SecP256r1MLKEM768,
+        Group.SecP384r1MLKEM1024,
+        Group.MLKEM1024,
+    ]
+    for group in pq_groups {
+        // 1. Invalid ML-KEM ek with coefficient >= 3329 (0xff bytes -> 0xfff = 4095).
+        let share = std.bytes.Bytes.with_capacity(group.client_share_len())
+        hs_push_client_share(c_seed, group, mut share)
+        let ek_off: u64 = match group {
+            .X25519MLKEM768 => 0
+            .SecP256r1MLKEM768 => 65
+            .SecP384r1MLKEM1024 => 97
+            _ => 0
+        }
+        share.set(ek_off, 0xff)
+        share.set(ek_off + 1, 0xff)
+        share.set(ek_off + 2, 0xff)
+        let bad_srv = std.bytes.Bytes.with_capacity(group.server_share_len())
+        let bad_sec = SharedSecret.from_slice([0xaau8; 80])
+        let ek_refused: bool = try {
+            hs_server_respond(s_seed, group, share.view_of(), mut bad_srv, mut bad_sec)?
+            false
+        } catch {
+            RuleBroken { rule } => rule == Rule.BadKeyShare
+        }
+        let ek_wiped: bool = bad_sec.len == 0 && std.crypto.ct_eq(bad_sec.bytes, zeros80)
+        bad_sec.wipe()
+        assert ek_refused && bad_srv.len() == 0 && ek_wiped
+
+        // 2. Wrong client share length fails BadKeyShare and clears/wipes outputs.
+        let short_srv = std.bytes.Bytes.with_capacity(group.server_share_len())
+        let short_sec = SharedSecret.from_slice([0xaau8; 80])
+        let len_refused: bool = try {
+            hs_server_respond(s_seed, group, share.view_of()[0..group.client_share_len() - 1], mut short_srv, mut short_sec)?
+            false
+        } catch {
+            RuleBroken { rule } => rule == Rule.BadKeyShare
+        }
+        let len_wiped: bool = short_sec.len == 0 && std.crypto.ct_eq(short_sec.bytes, zeros80)
+        short_sec.wipe()
+        assert len_refused && short_srv.len() == 0 && len_wiped
+
+        // 3. Wrong server share length fails BadKeyShare and wipes SharedSecret.
+        let cli_short_sec = SharedSecret.from_slice([0xaau8; 80])
+        let cli_len_refused: bool = try {
+            hs_client_finish_kex(c_seed, group, share.view_of()[0..group.server_share_len() - 1], mut cli_short_sec)?
+            false
+        } catch {
+            RuleBroken { rule } => rule == Rule.BadKeyShare
+        }
+        let cli_len_wiped: bool = cli_short_sec.len == 0 && std.crypto.ct_eq(cli_short_sec.bytes, zeros80)
+        cli_short_sec.wipe()
+        assert cli_len_refused && cli_len_wiped
+    }
+
+    // 4. Invalid classical component inside each hybrid share.
+    let hybrids: [Group; 3] = [Group.X25519MLKEM768, Group.SecP256r1MLKEM768, Group.SecP384r1MLKEM1024]
+    for group in hybrids {
+        let share = std.bytes.Bytes.with_capacity(group.client_share_len())
+        hs_push_client_share(c_seed, group, mut share)
+        let (cl_off, cl_len) = match group {
+            .X25519MLKEM768 => (1184u64, 32u64)
+            .SecP256r1MLKEM768 => (0u64, 65u64)
+            _ => (0u64, 97u64)
+        }
+        for i in cl_off..cl_off + cl_len { share.set(i, 0) }
+        let out_srv = std.bytes.Bytes.with_capacity(group.server_share_len())
+        let out_sec = SharedSecret.from_slice([0xaau8; 80])
+        let cl_refused: bool = try {
+            hs_server_respond(s_seed, group, share.view_of(), mut out_srv, mut out_sec)?
+            false
+        } catch {
+            RuleBroken { rule } => rule == Rule.BadKeyShare
+        }
+        let cl_wiped: bool = out_sec.len == 0 && std.crypto.ct_eq(out_sec.bytes, zeros80)
+        out_sec.wipe()
+        assert cl_refused && out_srv.len() == 0 && cl_wiped
+    }
+}
+
+test "tampered ML-KEM ciphertext triggers implicit rejection and fails full handshake cleanly" {
+    let c_seed: [u8; 32] = hex32(SHT_CLIENT_SEED)
+    let s_seed: [u8; 32] = hex32(SHT_SERVER_SEED)
+    let pq_groups: [Group; 4] = [
+        Group.X25519MLKEM768,
+        Group.SecP256r1MLKEM768,
+        Group.SecP384r1MLKEM1024,
+        Group.MLKEM1024,
+    ]
+    for group in pq_groups {
+        // Low-level implicit rejection: different shared secret, no BadKeyShare error.
+        let c_share = std.bytes.Bytes.with_capacity(group.client_share_len())
+        hs_push_client_share(c_seed, group, mut c_share)
+        let s_share = std.bytes.Bytes.with_capacity(group.server_share_len())
+        let s_sec = SharedSecret.from_slice([])
+        try {
+            hs_server_respond(s_seed, group, c_share.view_of(), mut s_share, mut s_sec)?
+        } catch {
+            err => {
+                s_sec.wipe()
+                fail err
+            }
+        }
+        let (srv_buf, srv_len) = s_sec.expose()
+        s_sec.wipe()
+
+        let ct_off: u64 = match group {
+            .X25519MLKEM768 => 0
+            .SecP256r1MLKEM768 => 65
+            .SecP384r1MLKEM1024 => 97
+            _ => 0
+        }
+        s_share.set(ct_off + 7, s_share.byte(ct_off + 7) ^ 0x40)
+        let c_sec = SharedSecret.from_slice([])
+        try {
+            hs_client_finish_kex(c_seed, group, s_share.view_of(), mut c_sec)?
+        } catch {
+            err => {
+                c_sec.wipe()
+                fail err
+            }
+        }
+        let (cli_buf, cli_len) = c_sec.expose()
+        c_sec.wipe()
+        assert cli_len == srv_len
+        assert !std.crypto.ct_eq(srv_buf[0..srv_len.to_u64()], cli_buf[0..cli_len.to_u64()])
+    }
+
+    // Full handshake with tampered ML-KEM ciphertext in ServerHello fails BadRecordMac or BadFinished.
+    let listener: TlsServer = sht_server_with([CipherSuite.Aes128GcmSha256], [Group.X25519MLKEM768])?
+    let server_wait: ServerHandshake = listener.handshake(s_seed)
+    listener.close()
+    let rx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let cfg: ClientConfig = hs_plain_cfg([SHT_ROOT])
+    cfg.groups = [Group.X25519MLKEM768]
+    let client_p1: Progress = try {
+        TlsHandshake.client(move cfg, c_seed, sht_now()).step(mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_wait.abort()
+            fail err
+        }
+    }
+    let client_first: TlsHandshake = match client_p1 {
+        Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.Established { session, .. } => {
+            session.abort()
+            let _ = server_wait.abort()
+            fail Error.Truncated { at: Phase.ServerHello }
+        }
+    }
+    let sp1: ServerProgress = try {
+        sht_drive(move server_wait, tx_c.view_of(), 100000, mut rx_s, mut tx_s)?
+    } catch {
+        err => {
+            let _ = client_first.abort()
+            fail err
+        }
+    }
+    match sp1 {
+        ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+        ServerProgress.NeedHelloDecision { decision, .. } => { decision.abort() }
+        ServerProgress.Established { session, .. } => { session.abort() }
+    }
+    let sh_len: u64 = be16(tx_s.view_of(), 3).to_u64()
+    let sh_entries: Vec<PqWireShare> = try {
+        pq_parse_hello_shares(tx_s.view_of()[5..5 + sh_len], false)?
+    } catch {
+        err => {
+            let _ = client_first.abort()
+            fail err
+        }
+    }
+    assert sh_entries.len() == 1 && sh_entries[0].code == Group.X25519MLKEM768.code()
+    let flip_at: u64 = 5 + sh_entries[0].off + 11
+    tx_s.set(flip_at, tx_s.byte(flip_at) ^ 0x55)
+    let verdict: Error = try {
+        match hs_drive(move client_first, tx_s.view_of(), 100000, mut rx_c, mut tx_c)? {
+            Progress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            Progress.VerifyPeerCertificate { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+            }
+            Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
+            Progress.Established { session, .. } => {
+                session.abort()
+                Error.Truncated { at: Phase.Connected }
+            }
+        }
+    } catch {
+        err => err
+    }
+    match verdict {
+        Error.Protocol { rule: Rule.BadRecordMac, .. } => ()
+        Error.Protocol { rule: Rule.BadFinished, .. } => ()
+        _ => assert false
+    }
+}
+
+test "hs_client_finish_kex runs with zero heap allocations across all 8 groups" {
+    let c_seed: [u8; 32] = hex32(SHT_CLIENT_SEED)
+    let s_seed: [u8; 32] = hex32(SHT_SERVER_SEED)
+    for group in ALL_GROUPS {
+        let c_share = std.bytes.Bytes.with_capacity(group.client_share_len())
+        hs_push_client_share(c_seed, group, mut c_share)
+        let s_share = std.bytes.Bytes.with_capacity(group.server_share_len())
+        let s_sec = SharedSecret.from_slice([])
+        try {
+            hs_server_respond(s_seed, group, c_share.view_of(), mut s_share, mut s_sec)?
+        } catch {
+            err => {
+                s_sec.wipe()
+                fail err
+            }
+        }
+        let (srv_buf, srv_len) = s_sec.expose()
+        s_sec.wipe()
+
+        let c_sec = SharedSecret.from_slice([])
+        let before: u64 = std.perf.heap_allocs()
+        try {
+            pq_client_finish_zero_alloc(c_seed, group, s_share.view_of(), mut c_sec)?
+        } catch {
+            err => {
+                c_sec.wipe()
+                fail err
+            }
+        }
+        let after: u64 = std.perf.heap_allocs()
+        let (cli_buf, cli_len) = c_sec.expose()
+        c_sec.wipe()
+        assert after == before
+        assert cli_len == srv_len
+        assert std.crypto.ct_eq(srv_buf[0..srv_len.to_u64()], cli_buf[0..cli_len.to_u64()])
+    }
+}
+
+test "property: all 8 groups agree across 1-RTT, HRR, and dual-share classical fallback" {
+    let proof: verify.Proof<()> = verify.check(
+        name: "pq_all_groups_handshake_roundtrip",
+        seed: 0x2b2b_7680_1024_11ecu64,
+        trials: 24u64,
+        shrink_replays: 16u64,
+    ) { mut t =>
+        let g_idx: u64 = t.pick(8u64)
+        let group: Group = ALL_GROUPS[g_idx]
+        let suite_idx: u64 = t.pick(3u64)
+        let suite: CipherSuite = SUITES[suite_idx]
+        let mode: u64 = t.pick(3u64) // 0=1-RTT, 1=HRR, 2=dual-share classical fallback (or 1-RTT if none)
+        let c_byte: u8 = t.uint_span(1u64, 250u64).to_u8()
+        let s_byte: u8 = t.uint_span(1u64, 250u64).to_u8()
+        let c_seed: [u8; 32] = [c_byte; 32]
+        let s_seed: [u8; 32] = [s_byte; 32]
+
+        let (client_groups, server_groups, want_group, want_hrr): (Vec<Group>, Vec<Group>, Group, bool) = match mode {
+            0u64 => ([group], [group], group, false)
+            1u64 => {
+                let lead: Group = if group == Group.Secp521r1 { Group.X25519 } else { Group.Secp521r1 }
+                ([lead, group], [group], group, true)
+            }
+            _ => match group.classical_fallback() {
+                .Some(fb) => ([group, fb], [fb], fb, false)
+                .None => ([group], [group], group, false)
+            }
+        }
+        let outcome: Result<PqPairResult, u8> = try {
+            Result.Ok(pq_run_pair(client_groups, server_groups, suite, 100000, c_seed, s_seed)?)
+        } catch {
+            Error.Cert { .. } | Error.Alert { .. } | Error.Protocol { .. } | Error.Truncated { .. } | Error.Io { .. } => Result.Err(1u8)
+            ServerConfigError.EmptyChain | ServerConfigError.ChainTooLarge | ServerConfigError.BadPem | ServerConfigError.EncryptedKey | ServerConfigError.UnsupportedKey | ServerConfigError.KeyMismatch | ServerConfigError.BadChain { .. } | ServerConfigError.BadFallback | ServerConfigError.BadName => Result.Err(2u8)
+            RuleBroken { .. } => Result.Err(3u8)
+        }
+        match outcome {
+            Result.Ok(res) => {
+                let ok: bool = res.client_group == want_group
+                    && res.server_group == want_group
+                    && res.client_hrr == want_hrr
+                    && res.server_hrr == want_hrr
+                    && res.ekm_ok
+                    && res.data_ok
+                if !ok {
+                    t.show("group_idx", g_idx)
+                    t.show("mode", mode)
+                    t.show("client_hrr", res.client_hrr)
+                    t.show("server_hrr", res.server_hrr)
+                    t.show("ekm_ok", res.ekm_ok)
+                    t.show("data_ok", res.data_ok)
+                }
+                ok
+            }
+            Result.Err(_) => {
+                t.show("group_idx", g_idx)
+                t.show("mode", mode)
+                false
+            }
+        }
+    }
+    proof.assert_ok()
+}
