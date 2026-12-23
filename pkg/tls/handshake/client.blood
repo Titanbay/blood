@@ -159,12 +159,27 @@ priv fn hs_establish(mut flight: Flight, move peer: PeerInfo, mut tx: std.bytes.
     flight.write.seal(.Handshake, msg[0..len], mut tx)
     flight.transcript.update(msg[0..len])
     zeroize_bytes(mut msg)
+    // RFC 8446 §7.1: resumption_master_secret is derived over ClientHello..client Finished.
+    let t_cf: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut t_cf)
+    flight.transcript.finish_into(mut t_cf[0..n])
+    let rms: [u8; 48] = [0; 48]
+    defer zeroize_bytes(mut rms)
+    flight.schedule.derive("res master", t_cf[0..n], mut rms[0..n])
     let read = HalfConn.from_secret(flight.suite, read_secret[0..n])
     let write = HalfConn.from_secret(flight.suite, write_secret[0..n])
     let state = TrafficState {
         suite: flight.suite, role: .Client, read, write, read_secret, write_secret,
         exporter_secret, keylog,
         inbox: std.bytes.Bytes.new(), peer_closed: false, idle: 0,
+        resumption_secret: rms,
+        has_resumption_master: true,
+        allow_resumption: flight.cfg.allow_resumption,
+        established_at_ns: flight.now.ns,
+        sni: ticket_sni_string(flight.cfg.server_name),
+        peer_certificates: peer.peer_certificates.clone(),
+        verified_chain: peer.verified_chain.clone(),
+        peer_not_after: peer.not_after,
     }
     zeroize_bytes(mut read_secret)
     zeroize_bytes(mut write_secret)
@@ -344,10 +359,13 @@ priv fn hs_await_hello(move sent: HelloSent, mut rx: std.bytes.Bytes, mut tx: st
 /// older, whatever else it holds), two bytes long (`Decode`) and says 0x0304
 /// (`IllegalParameter`: any other is a version never offered, §4.2.1); legacy_version is 0x0303,
 /// legacy_session_id_echo is the id sent, the suite is one the ClientHello offered and compression is 0
-/// (`IllegalParameter`); then its extensions in the order sent: `pre_shared_key` or
-/// `early_data` is `UnsupportedPsk`, any extension besides supported_versions, key_share and,
-/// in a HelloRetryRequest, cookie is `UnsupportedExtension`, and one of those three sent twice
-/// is `IllegalParameter` (§4.2).
+/// (`IllegalParameter`); then its extensions in the order sent: `pre_shared_key` in a
+/// ServerHello carries a two-byte `selected_identity` (`Decode` for any other length) and must
+/// select an offered ticket with the same hash (`IllegalParameter`) or be absent (`UnsupportedPsk`
+/// when the client offered none); `pre_shared_key` in a HelloRetryRequest and `early_data` are
+/// refused (`IllegalParameter` / `UnsupportedPsk`), any extension besides supported_versions,
+/// key_share, pre_shared_key and, in a HelloRetryRequest, cookie is `UnsupportedExtension`, and
+/// one of those sent twice is `IllegalParameter` (§4.2).
 ///   HelloRetryRequest (§4.1.4): a second one is `SecondHelloRetry`. Its key_share, when it
 ///   has one, names a group `cfg` offers other than the one already shared, and it may carry
 ///   a cookie; one with neither, or naming any other group, would change nothing in the
@@ -361,7 +379,9 @@ priv fn hs_await_hello(move sent: HelloSent, mut rx: std.bytes.Bytes, mut tx: st
 ///   ServerHello: carries key_share (`MissingExtension`) for the group a share was sent for
 ///   (`IllegalParameter`), after a retry repeats its suite (`IllegalParameter`), and must end
 ///   its record (`KeyBoundary`). `x25519_shared` or `p256_shared` gives the secret
-///   (`BadKeyShare`), the key schedule enters the Handshake Secret, and both handshake traffic
+///   (`BadKeyShare`), the key schedule enters the Handshake Secret (from the ticket PSK's Early
+///   Secret when `pre_shared_key` selected one, skipping Certificate/CertificateVerify and
+///   reporting `PeerInfo.scheme = None` and `did_resume = true`), and both handshake traffic
 ///   secrets and their keys are derived over ClientHello..ServerHello.
 ///
 /// From here every record is protected. Before and after, a change_cipher_spec whose content is
@@ -569,8 +589,12 @@ priv fn hs_end_plan(move p: HelloPlan) {
 priv fn hs_end_sent(move s: HelloSent) -> [u8; 32] {
     hs_wipe_sent(mut s)
     let wiped = s.plan.seed
-    let HelloSent { plan, .. } = s
-    let HelloPlan { cfg, secrets, .. } = plan
+    let HelloSent { plan, resume_ticket, .. } = s
+    let leftover: Option<SessionTicket> = resume_ticket
+    hs_wipe_opt_ticket(mut leftover)
+    let HelloPlan { cfg, secrets, resume_ticket: plan_ticket, .. } = plan
+    let leftover_plan: Option<SessionTicket> = plan_ticket
+    hs_wipe_opt_ticket(mut leftover_plan)
     hs_release_config(move cfg)
     secrets.wipe()
     wiped
@@ -671,10 +695,11 @@ priv fn hs_disarm_traffic(move t: TrafficState) {
     tls.internal.disarm_half_conn(move write)
 }
 
-/// Overwrites the seed every private key and random byte of a handshake comes from, and wipes
-/// any configured client identity handle.
+/// Overwrites the seed every private key and random byte of a handshake comes from, wipes any
+/// configured client identity handle, and wipes any offered resumption ticket.
 priv fn hs_wipe_plan(mut p: HelloPlan) {
     zeroize_bytes(mut p.seed)
+    hs_wipe_opt_ticket(mut p.resume_ticket)
     let old_secrets = std.mem.replace<ClientSecrets>(mut p.secrets, ClientSecrets.empty())
     old_secrets.wipe()
 }
@@ -683,12 +708,17 @@ priv fn hs_wipe_plan(mut p: HelloPlan) {
 /// any configured `ClientSecrets` and shared `cfg` intact to move into `Flight`.
 priv fn hs_wipe_sent_ephemeral(mut s: HelloSent) {
     zeroize_bytes(mut s.plan.seed)
+    hs_wipe_opt_ticket(mut s.plan.resume_ticket)
+    hs_wipe_opt_ticket(mut s.resume_ticket)
 }
 
-/// Overwrites what a ClientHello that is out holds of a secret: its plan's seed and any
-/// configured client identity handle. The transcript and the inbox hold what went over the wire
-/// in the clear.
-priv fn hs_wipe_sent(mut s: HelloSent) { hs_wipe_plan(mut s.plan) }
+/// Overwrites what a ClientHello that is out holds of a secret: its plan's seed, any configured
+/// client identity handle, and any offered resumption ticket. The transcript and the inbox hold
+/// what went over the wire in the clear.
+priv fn hs_wipe_sent(mut s: HelloSent) {
+    hs_wipe_plan(mut s.plan)
+    hs_wipe_opt_ticket(mut s.resume_ticket)
+}
 
 /// Overwrites everything secret a flight holds: the key schedule, the transcript hash state built
 /// over the handshake, both handshake traffic secrets, the client signing seed, both directions'
@@ -704,6 +734,8 @@ priv fn hs_wipe_flight(mut f: Flight) {
     f.write.retire()
     zeroize_buffer(mut f.inbox)
     zeroize_buffer(mut f.keylog)
+    f.cached_peer_certs.clear()
+    f.cached_verified_chain.clear()
     let old_secrets = std.mem.replace<ClientSecrets>(mut f.secrets, ClientSecrets.empty())
     old_secrets.wipe()
 }
@@ -719,6 +751,10 @@ priv fn hs_kill(mut t: TrafficState) {
     zeroize_bytes(mut t.read_secret)
     zeroize_bytes(mut t.write_secret)
     zeroize_bytes(mut t.exporter_secret)
+    zeroize_bytes(mut t.resumption_secret)
+    t.has_resumption_master = false
+    let old_tickets: Vec<SessionTicket> = std.mem.replace<Vec<SessionTicket>>(mut t.ticket_queue, [])
+    for ticket in move old_tickets { ticket.wipe() }
     zeroize_buffer(mut t.inbox)
     zeroize_buffer(mut t.keylog)
     t.key_update_tail = .None
@@ -806,17 +842,23 @@ pub fn Session.update_keys(mut s: Session, request: UpdateRequest, mut tx: std.b
     .Ok(())
 }
 
-/// NewSessionTicket (§4.6.1). Parse but never cache it. The only recognized ticket extension
-/// is early_data, a uint32 here rather than the empty client/server indication (§4.2.10).
-priv fn hs_read_ticket(msg: [u8]) fails { RuleBroken } {
+/// NewSessionTicket (§4.6.1). Parses and validates the wire format and ticket extensions (only
+/// early_data, a uint32 here rather than the empty client/server indication, §4.2.10), returning
+/// `(lifetime, age_add, nonce, ticket)`.
+priv fn hs_read_ticket(msg: [u8]) -> (u32, u32, Vec<u8>, Vec<u8>) fails { RuleBroken } {
     let r = hs_body(msg)
-    let _times = hs_take(mut r, 8)?
-    let _nonce = hs_vec(mut r, msg, 1)?
+    let times: u64 = hs_take(mut r, 8)?
+    let lifetime: u32 = be32(msg, times)
+    let age_add: u32 = be32(msg, times + 4)
+    let nonce_r = hs_vec(mut r, msg, 1)?
     let ticket = hs_vec(mut r, msg, 2)?
     if hs_left(ticket) == 0 { fail RuleBroken { rule: .Decode } }
     let exts = hs_vec(mut r, msg, 2)?
     hs_done(r)?
     hs_check_ticket_extensions(msg, exts)?
+    let nonce: Vec<u8> = std.slice.to_vec(msg[nonce_r.at..nonce_r.end])
+    let ticket_bytes: Vec<u8> = std.slice.to_vec(msg[ticket.at..ticket.end])
+    (lifetime, age_add, nonce, ticket_bytes)
 }
 
 /// Drains complete post-handshake messages already buffered in `t.inbox`, swapping `t.inbox` out
@@ -955,6 +997,12 @@ pub fn Session.take_keylog(mut s: Session) -> Vec<u8> {
     keylog_take(mut s.state.keylog)
 }
 
+/// Drains every NewSessionTicket queued from post-handshake messages, leaving the queue empty.
+/// The caller owns the tickets and must wipe each with [[SessionTicket.wipe]] when done.
+pub fn Session.take_tickets(mut s: Session) -> Vec<SessionTicket> {
+    std.mem.replace<Vec<SessionTicket>>(mut s.state.ticket_queue, [])
+}
+
 /// Ends a session the transport failed under, in place: for a peer that vanished mid-stream, so
 /// a stream cannot stay alive and writable behind a cut (`Truncated`). Both directions' keys,
 /// IVs and traffic secrets are overwritten and both sequence numbers are exhausted, so every
@@ -1090,8 +1138,10 @@ priv const HS_READ_UPDATE_AFTER: u64 = KEY_UPDATE_AFTER + 1048576
 /// saved.len`), letting the next `update_requested` queue a fresh answer.
 ///
 /// Post-handshake messages (§4.6) are reassembled across records, and no other record may come
-/// between the parts of one (`UnexpectedMessage`, §5.1). NewSessionTicket is dropped once it
-/// parses (`Decode`) with no extension type twice (`IllegalParameter`, §4.2): nothing is resumed. KeyUpdate (§4.6.3) must end its record
+/// between the parts of one (`UnexpectedMessage`, §5.1). NewSessionTicket parses and validates
+/// (`Decode`, no extension type twice by `IllegalParameter`, §4.2); when this client handshake
+/// had `allow_resumption` set it queues a [[SessionTicket]] derived from `resumption_master_secret`
+/// and `ticket_nonce`, drained by [[Session.take_tickets]], otherwise it is dropped. KeyUpdate (§4.6.3) must end its record
 /// (`KeyBoundary`) and carry 0 or 1 (`IllegalParameter`): the read secret and key move on, and
 /// for update_requested the client's own KeyUpdate with update_not_requested is appended to
 /// `tx` under the old write key before its write secret and key move on too, unless this session

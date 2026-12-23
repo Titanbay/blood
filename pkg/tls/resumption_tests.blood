@@ -1,0 +1,3228 @@
+/// Deterministic TLS 1.3 session resumption tests covering full/NST/resumed handshakes across
+/// suites and groups, chained resumption, HRR, key rotation, silent fallbacks, binder tampering,
+/// mTLS resumption, hooks, ticket cache and age edge cases, properties, and zero-alloc binders.
+namespace tls
+
+priv const RT_NOW_SEC: i64 = 1800000000i64
+priv const RT_NOW: std.time.Timestamp = std.time.Timestamp { ns: RT_NOW_SEC * 1000000000i64 }
+priv const RT_LATER: std.time.Timestamp = std.time.Timestamp { ns: (RT_NOW_SEC + 3600i64) * 1000000000i64 }
+priv const RT_YEAR_LATER: std.time.Timestamp = std.time.Timestamp { ns: (RT_NOW_SEC + 315360000i64) * 1000000000i64 }
+priv const RT_YESTERDAY: std.time.Timestamp = std.time.Timestamp { ns: (RT_NOW_SEC - 86400i64) * 1000000000i64 }
+
+priv const RT_CERT_VALIDITY: CertValidity = CertValidity { not_before: RT_YESTERDAY, not_after: RT_YEAR_LATER }
+priv const RT_CLIENT_VALIDITY: CertValidity = CertValidity { not_before: RT_YESTERDAY, not_after: RT_LATER }
+
+priv const RT_SRV_CA_KEY: [u8; 32] = [0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01]
+priv const RT_SRV_LEAF_KEY: [u8; 32] = [0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02]
+priv const RT_OTHER_LEAF_KEY: [u8; 32] = [0x13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03]
+priv const RT_CLI_CA1_KEY: [u8; 32] = [0x21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01]
+priv const RT_CLI_CA2_KEY: [u8; 32] = [0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02]
+priv const RT_CLI_LEAF1_KEY: [u8; 32] = [0x23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03]
+priv const RT_CLI_LEAF2_KEY: [u8; 32] = [0x24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x04]
+
+priv const RT_SER_CA: [u8; 16] = [0x31, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const RT_SER_LEAF: [u8; 16] = [0x32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const RT_SER_OTHER: [u8; 16] = [0x33, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const RT_SER_CLI_CA1: [u8; 16] = [0x41, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const RT_SER_CLI_CA2: [u8; 16] = [0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const RT_SER_CLI_LEAF1: [u8; 16] = [0x43, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const RT_SER_CLI_LEAF2: [u8; 16] = [0x44, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+priv struct RtSrvPki {
+    priv root: Vec<u8>
+    priv leaf: Vec<u8>
+    priv leaf_other: Vec<u8>
+}
+
+priv struct RtMtlsPki {
+    priv root: Vec<u8>
+    priv leaf: Vec<u8>
+    priv ca1: Vec<u8>
+    priv leaf1: Vec<u8>
+    priv ca2: Vec<u8>
+    priv leaf2: Vec<u8>
+}
+
+priv fn rt_hex32(s: str) -> [u8; 32] {
+    let v: Vec<u8> = std.text.from_hex(s) ?? []
+    array32(v.view_of())
+}
+
+priv fn rt_seed(tag: u8) -> [u8; 32] { [tag; 32] }
+
+priv fn rt_tkey(tag: u8) -> TicketKey { TicketKey.from_bytes([tag; 32]) }
+
+priv fn rt_srv_pki() -> RtSrvPki fails { CertWriteError } {
+    let root: Vec<u8> = cert_ca_p256(CertAuthority {
+        common_name: "resumption test root",
+        key: RT_SRV_CA_KEY,
+        serial: RT_SER_CA,
+        validity: RT_CERT_VALIDITY,
+    })?
+    let leaf: Vec<u8> = cert_leaf_p256("example.test", RT_CERT_VALIDITY, root.view_of(), RT_SRV_CA_KEY, RT_SRV_LEAF_KEY, RT_SER_LEAF)?
+    let leaf_other: Vec<u8> = cert_leaf_p256("other.example.com", RT_CERT_VALIDITY, root.view_of(), RT_SRV_CA_KEY, RT_OTHER_LEAF_KEY, RT_SER_OTHER)?
+    RtSrvPki { root, leaf, leaf_other }
+}
+
+priv fn rt_mtls_pki() -> RtMtlsPki fails { CertWriteError } {
+    let root: Vec<u8> = cert_ca_p256(CertAuthority {
+        common_name: "mtls resumption root",
+        key: RT_SRV_CA_KEY,
+        serial: RT_SER_CA,
+        validity: RT_CERT_VALIDITY,
+    })?
+    let leaf: Vec<u8> = cert_leaf_p256("example.test", RT_CERT_VALIDITY, root.view_of(), RT_SRV_CA_KEY, RT_SRV_LEAF_KEY, RT_SER_LEAF)?
+    let ca1: Vec<u8> = cert_ca_p256(CertAuthority {
+        common_name: "mtls client root 1",
+        key: RT_CLI_CA1_KEY,
+        serial: RT_SER_CLI_CA1,
+        validity: RT_CERT_VALIDITY,
+    })?
+    let leaf1: Vec<u8> = cert_client_leaf_p256("rt-client-1", RT_CLIENT_VALIDITY, ca1.view_of(), RT_CLI_CA1_KEY, RT_CLI_LEAF1_KEY, RT_SER_CLI_LEAF1)?
+    let ca2: Vec<u8> = cert_ca_p256(CertAuthority {
+        common_name: "mtls client root 2",
+        key: RT_CLI_CA2_KEY,
+        serial: RT_SER_CLI_CA2,
+        validity: RT_CERT_VALIDITY,
+    })?
+    let leaf2: Vec<u8> = cert_client_leaf_p256("rt-client-2", RT_CLIENT_VALIDITY, ca2.view_of(), RT_CLI_CA2_KEY, RT_CLI_LEAF2_KEY, RT_SER_CLI_LEAF2)?
+    RtMtlsPki { root, leaf, ca1, leaf1, ca2, leaf2 }
+}
+
+priv fn rt_store(ders: [Vec<u8>]) -> TrustStore fails { CertRejected } {
+    let store = TrustStore.new()
+    for d in ders { store.insert_der(d.view_of())? }
+    store
+}
+
+priv fn rt_server_cfg_with_key(
+    leaf: [u8],
+    host: str,
+    key_bytes: [u8; 32],
+    move suites: Vec<CipherSuite>,
+    move groups: Vec<Group>,
+    move keys: Vec<TicketKey>,
+    client_auth: ClientAuth,
+    client_cas: Option<TrustStore>,
+) -> ServerConfig fails { ServerConfigError } {
+    let key: ServerKey = ServerKey.p256(key_bytes)?
+    ServerConfig {
+        identities: [ServerIdentity { chain: [std.slice.to_vec(leaf)], key, names: [host.clone()] }],
+        fallback: Option.Some(0),
+        suites,
+        groups,
+        ticket_keys: keys,
+        client_auth,
+        client_cas: client_cas.clone(),
+    }
+}
+
+priv fn rt_server_cfg(
+    leaf: [u8],
+    host: str,
+    move suites: Vec<CipherSuite>,
+    move groups: Vec<Group>,
+    move keys: Vec<TicketKey>,
+    client_auth: ClientAuth,
+    client_cas: Option<TrustStore>,
+) -> ServerConfig fails { ServerConfigError } {
+    rt_server_cfg_with_key(leaf, host, RT_SRV_LEAF_KEY, move suites, move groups, move keys, client_auth, client_cas)?
+}
+
+priv fn rt_client_cfg(
+    root: [u8],
+    host: str,
+    move suites: Vec<CipherSuite>,
+    move groups: Vec<Group>,
+    allow_resumption: bool,
+) -> ClientConfig fails { CertRejected } {
+    let roots = TrustStore.new()
+    roots.insert_der(root)?
+    let cfg: ClientConfig = ClientConfig {
+        server_name: ServerName.Dns { name: host.clone() },
+        roots,
+        suites,
+        groups,
+    }
+    cfg.allow_resumption = allow_resumption
+    cfg
+}
+
+priv fn rt_client_identity(leaf: [u8], key: [u8; 32]) -> ClientIdentity fails { CertWriteError, ServerConfigError } {
+    let chain_pem: Vec<u8> = cert_pem(leaf)
+    let key_pem: Vec<u8> = p256_pkcs8_pem(key)?
+    defer std.crypto.Wipe.wipe_in_place(mut key_pem)
+    ClientIdentity.from_pem(chain_pem.view_of(), key_pem.view_of())?
+}
+
+priv fn rt_wipe_tickets(move tickets: Vec<SessionTicket>) {
+    for t in move tickets { t.wipe() }
+}
+
+priv fn rt_make_ticket(tag: u8, suite: CipherSuite, received_at_ns: i64, lifetime: u32) -> SessionTicket {
+    let psk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(suite.hash().len())
+    for _ in 0..suite.hash().len() { psk.push_byte(tag) }
+    SessionTicket {
+        ticket: [tag, tag ^ 0xffu8, 0x5a, 0xa5],
+        psk,
+        suite,
+        sni: "example.test",
+        received_at_ns,
+        lifetime_sec: lifetime,
+        age_add: 0u32,
+        peer_certificates: [],
+        verified_chain: [],
+        not_after: 0i64,
+    }
+}
+
+priv fn rt_abort_progress(move p: Progress) {
+    match p {
+        Progress.NeedMore { hs } => { let _ = hs.abort() }
+        Progress.VerifyPeerCertificate { decision, .. } => decision.abort()
+        Progress.VerifyConnection { decision, .. } => decision.abort()
+        Progress.NeedClientCertificate { decision, .. } => decision.abort()
+        Progress.Established { session, .. } => session.abort()
+    }
+}
+
+priv fn rt_abort_server_progress(move p: ServerProgress) {
+    match p {
+        ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+        ServerProgress.NeedHelloDecision { decision, .. } => decision.abort()
+        ServerProgress.Established { session, .. } => session.abort()
+    }
+}
+
+priv fn rt_drive_client(move first: TlsHandshake, server: [u8], chunk: u64, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
+    loop (cur: TlsHandshake = first, at: u64 = 0) {
+        match cur.step(mut rx, mut tx)? {
+            Progress.NeedMore { hs } => {
+                if at >= server.len { break Progress.NeedMore { hs } }
+                let end: u64 = if at + chunk < server.len { at + chunk } else { server.len }
+                rx.push_bytes(server[at..end])
+                continue(hs, end)
+            }
+            other => break other,
+        }
+    }
+}
+
+priv fn rt_drive_server(move first: ServerHandshake, client: [u8], chunk: u64, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> ServerProgress fails { Error } {
+    loop (cur: ServerHandshake = first, at: u64 = 0) {
+        match cur.step(mut rx, mut tx)? {
+            ServerProgress.NeedMore { hs } => {
+                if at >= client.len { break ServerProgress.NeedMore { hs } }
+                let end: u64 = if at + chunk < client.len { at + chunk } else { client.len }
+                rx.push_bytes(client[at..end])
+                continue(hs, end)
+            }
+            other => break other,
+        }
+    }
+}
+
+priv linear enum RtClientOut {
+    Wait { hs: TlsHandshake }
+    Done { session: Session, peer: PeerInfo }
+}
+
+priv linear enum RtServerOut {
+    Wait { hs: ServerHandshake }
+    Done { session: Session, peer: ServerPeer }
+}
+
+priv fn rt_client_start(cfg: ClientConfig, move secrets: ClientSecrets, seed: [u8; 32], now: std.time.Timestamp, mut tx: std.bytes.Bytes) -> TlsHandshake fails { Error } {
+    let rx = std.bytes.Bytes.new()
+    match TlsHandshake.client_with_secrets(cfg.clone(), move secrets, seed, now).step(mut rx, mut tx)? {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            fail Error.Truncated { at: Phase.ServerHello }
+        }
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+    }
+}
+
+priv fn rt_extract_client_established(move p: Progress) -> (Session, PeerInfo) fails { Error } {
+    match p {
+        Progress.Established { session, peer } => (session, peer)
+        Progress.NeedMore { hs } => {
+            let at: Phase = hs.abort()
+            fail Error.Truncated { at }
+        }
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+    }
+}
+
+priv fn rt_client_turn(move first: TlsHandshake, server: [u8], chunk: u64, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> RtClientOut fails { Error } {
+    let p: Progress = rt_drive_client(move first, server, chunk, mut rx, mut tx)?
+    match p {
+        Progress.NeedMore { hs } => RtClientOut.Wait { hs }
+        Progress.Established { session, peer } => RtClientOut.Done { session, peer }
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+    }
+}
+
+priv fn rt_server_turn(move first: ServerHandshake, client: [u8], chunk: u64, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> RtServerOut fails { Error } {
+    let p: ServerProgress = rt_drive_server(move first, client, chunk, mut rx, mut tx)?
+    match p {
+        ServerProgress.NeedMore { hs } => RtServerOut.Wait { hs }
+        ServerProgress.Established { session, peer } => RtServerOut.Done { session, peer }
+        ServerProgress.NeedHelloDecision { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+        }
+    }
+}
+
+priv fn rt_finish_server(
+    move server_hs: ServerHandshake,
+    move client_session: Session,
+    move client_peer: PeerInfo,
+    tx_c: std.bytes.Bytes,
+    mut rx_s: std.bytes.Bytes,
+    mut tx_s: std.bytes.Bytes,
+    mut client_wire: std.bytes.Bytes,
+    chunk: u64,
+) -> (Session, PeerInfo, Session, ServerPeer, Vec<u8>, Vec<u8>) fails { Error } {
+    let sp: ServerProgress = try {
+        rt_drive_server(move server_hs, tx_c.view_of(), chunk, mut rx_s, mut tx_s)?
+    } catch {
+        err => {
+            client_session.abort()
+            fail err
+        }
+    }
+    match move sp {
+        ServerProgress.Established { session, peer } => {
+            (client_session, client_peer, session, peer, std.slice.to_vec(tx_s.view_of()), std.slice.to_vec(client_wire.view_of()))
+        }
+        ServerProgress.NeedMore { hs } => {
+            let at: Phase = hs.abort()
+            client_session.abort()
+            fail Error.Truncated { at }
+        }
+        ServerProgress.NeedHelloDecision { decision, .. } => {
+            decision.abort()
+            client_session.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+        }
+    }
+}
+
+priv fn rt_finish(
+    move co: RtClientOut,
+    move server_hs: ServerHandshake,
+    mut tx_c: std.bytes.Bytes,
+    mut tx_s: std.bytes.Bytes,
+    mut rx_s: std.bytes.Bytes,
+    mut rx_c: std.bytes.Bytes,
+    mut client_wire: std.bytes.Bytes,
+    chunk: u64,
+) -> (Session, PeerInfo, Session, ServerPeer, Vec<u8>, Vec<u8>) fails { Error } {
+    match move co {
+        RtClientOut.Done { session, peer } => {
+            rt_finish_server(move server_hs, move session, move peer, tx_c, mut rx_s, mut tx_s, mut client_wire, chunk)?
+        }
+        RtClientOut.Wait { hs } => {
+            let sp2: ServerProgress = try {
+                rt_drive_server(move server_hs, tx_c.view_of(), chunk, mut rx_s, mut tx_s)?
+            } catch {
+                err => {
+                    let _ = hs.abort()
+                    fail err
+                }
+            }
+            tx_c.clear()
+            let server_hs2: ServerHandshake = try {
+                match move sp2 {
+                    ServerProgress.NeedMore { hs: s } => s
+                    ServerProgress.Established { session, .. } => {
+                        session.abort()
+                        fail Error.Truncated { at: Phase.Connected }
+                    }
+                    ServerProgress.NeedHelloDecision { decision, .. } => {
+                        decision.abort()
+                        fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+                    }
+                }
+            } catch {
+                err => {
+                    let _ = hs.abort()
+                    fail err
+                }
+            }
+            let server_flight: Vec<u8> = std.slice.to_vec(tx_s.view_of())
+            tx_s.clear()
+            let cp2: Progress = try {
+                rt_drive_client(move hs, server_flight.view_of(), chunk, mut rx_c, mut tx_c)?
+            } catch {
+                err => {
+                    let _ = server_hs2.abort()
+                    fail err
+                }
+            }
+            client_wire.push_bytes(tx_c.view_of())
+            let (client_session, client_peer): (Session, PeerInfo) = match move cp2 {
+                Progress.Established { session, peer } => (session, peer)
+                Progress.NeedMore { hs } => {
+                    let at: Phase = hs.abort()
+                    let _ = server_hs2.abort()
+                    fail Error.Truncated { at }
+                }
+                Progress.VerifyPeerCertificate { decision, .. } => {
+                    decision.abort()
+                    let _ = server_hs2.abort()
+                    fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+                }
+                Progress.VerifyConnection { decision, .. } => {
+                    decision.abort()
+                    let _ = server_hs2.abort()
+                    fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+                }
+                Progress.NeedClientCertificate { decision, .. } => {
+                    decision.abort()
+                    let _ = server_hs2.abort()
+                    fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+                }
+            }
+            rt_finish_server(move server_hs2, move client_session, move client_peer, tx_c, mut rx_s, mut tx_s, mut client_wire, chunk)?
+        }
+    }
+}
+
+priv fn rt_exchange(
+    move server_first: ServerHandshake,
+    client_cfg: ClientConfig,
+    move secrets: ClientSecrets,
+    client_seed: [u8; 32],
+    client_now: std.time.Timestamp,
+    chunk: u64,
+) -> (Session, PeerInfo, Session, ServerPeer, Vec<u8>, Vec<u8>) fails { Error } {
+    let rx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let client_wire = std.bytes.Bytes.new()
+    let client_hs: TlsHandshake = try {
+        rt_client_start(client_cfg, move secrets, client_seed, client_now, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_first.abort()
+            fail err
+        }
+    }
+    client_wire.push_bytes(tx_c.view_of())
+    let so1: RtServerOut = try {
+        rt_server_turn(move server_first, tx_c.view_of(), chunk, mut rx_s, mut tx_s)?
+    } catch {
+        err => {
+            let _ = client_hs.abort()
+            fail err
+        }
+    }
+    tx_c.clear()
+    let server_hs: ServerHandshake = try {
+        match move so1 {
+            RtServerOut.Wait { hs } => hs
+            RtServerOut.Done { session, .. } => {
+                session.abort()
+                fail Error.Truncated { at: Phase.Connected }
+            }
+        }
+    } catch {
+        err => {
+            let _ = client_hs.abort()
+            fail err
+        }
+    }
+    let server_flight: Vec<u8> = std.slice.to_vec(tx_s.view_of())
+    tx_s.clear()
+    let co1: RtClientOut = try {
+        rt_client_turn(move client_hs, server_flight.view_of(), chunk, mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_hs.abort()
+            fail err
+        }
+    }
+    client_wire.push_bytes(tx_c.view_of())
+    rt_finish(move co1, move server_hs, mut tx_c, mut tx_s, mut rx_s, mut rx_c, mut client_wire, chunk)?
+}
+
+priv fn rt_collect_tickets(mut client: Session, server_tail: [u8]) -> Vec<SessionTicket> fails { Error } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(server_tail)
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    while rx.len() > 0u64 {
+        match client.open(mut rx, mut plain, mut tx)? {
+            Opened.NeedMore => break
+            _ => ()
+        }
+    }
+    client.take_tickets()
+}
+
+priv fn rt_exchange_full(
+    move server_first: ServerHandshake,
+    client_cfg: ClientConfig,
+    move secrets: ClientSecrets,
+    client_seed: [u8; 32],
+    client_now: std.time.Timestamp,
+    chunk: u64,
+) -> (Session, PeerInfo, Session, ServerPeer, Vec<SessionTicket>, Vec<u8>) fails { Error } {
+    let (client, client_peer, server, server_peer, tail, wire) = rt_exchange(
+        move server_first,
+        client_cfg,
+        move secrets,
+        client_seed,
+        client_now,
+        chunk,
+    )?
+    let tickets_res: Result<Vec<SessionTicket>, Error> = try {
+        Result.Ok(rt_collect_tickets(mut client, tail)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match tickets_res {
+        Result.Ok(tickets) => (client, client_peer, server, server_peer, tickets, wire)
+        Result.Err(err) => {
+            client.abort()
+            server.abort()
+            fail err
+        }
+    }
+}
+
+priv fn rt_ekm_agree(client: Session, server: Session, label: str) -> bool fails { Error } {
+    let a: Vec<u8> = client.export_keying_material(label, b"resumption-ctx", 32)?
+    let b: Vec<u8> = server.export_keying_material(label, b"resumption-ctx", 32)?
+    a.len() == 32 && a.view_of().eq(b.view_of())
+}
+
+priv fn rt_issue_ticket(
+    root: [u8],
+    leaf: [u8],
+    suite: CipherSuite,
+    group: Group,
+    move keys: Vec<TicketKey>,
+    client_auth: ClientAuth,
+    client_cas: Option<TrustStore>,
+    move secrets: ClientSecrets,
+    client_now: std.time.Timestamp,
+    server_now: std.time.Timestamp,
+    client_seed: [u8; 32],
+    server_seed: [u8; 32],
+    chunk: u64,
+) -> SessionTicket fails { Error, CertRejected, ServerConfigError } {
+    let client_cfg: ClientConfig = try {
+        rt_client_cfg(root, "example.test", [suite], [group], true)?
+    } catch {
+        err => {
+            secrets.wipe()
+            fail err
+        }
+    }
+    let server_cfg = try {
+        rt_server_cfg(leaf, "example.test", [suite], [group], move keys, client_auth, client_cas)?
+    } catch {
+        err => {
+            secrets.wipe()
+            fail err
+        }
+    }
+    let listener: TlsServer = try {
+        TlsServer.from_config(move server_cfg)?
+    } catch {
+        err => {
+            secrets.wipe()
+            fail err
+        }
+    }
+    let server_first: ServerHandshake = listener.handshake(server_seed, server_now)
+    listener.close()
+    let (client, _cp, server, _sp, tickets, _wire) = rt_exchange_full(
+        move server_first, client_cfg, move secrets, client_seed, client_now, chunk,
+    )?
+    if tickets.len() != 1u64 {
+        client.abort()
+        server.abort()
+        rt_wipe_tickets(move tickets)
+        fail Error.Protocol { rule: Rule.InternalError, at: Phase.Connected }
+    }
+    let t_opt: Option<SessionTicket> = tickets.try_remove(0u64)
+    let ticket: SessionTicket = match move t_opt {
+        .Some(t) => t,
+        .None => {
+            client.abort()
+            server.abort()
+            rt_wipe_tickets(move tickets)
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Connected }
+        }
+    }
+    rt_wipe_tickets(move tickets)
+    client.abort()
+    server.abort()
+    ticket
+}
+
+priv fn rt_check_resumed_and_close(
+    move client: Session,
+    move server: Session,
+    client_peer: PeerInfo,
+    server_peer: ServerPeer,
+    suite: CipherSuite,
+    group: Group,
+    expect_resume: bool,
+) -> bool fails { Error } {
+    let peers_ok: bool = client_peer.did_resume == expect_resume
+        && server_peer.did_resume == expect_resume
+        && (client_peer.scheme is .None) == expect_resume
+        && (server_peer.local_certificate.len() == 0u64) == expect_resume
+        && client_peer.suite == suite
+        && server_peer.suite == suite
+        && client_peer.group == group
+        && server_peer.group == group
+    let ekm: bool = try {
+        rt_ekm_agree(client, server, "EXPORTER-resumption")?
+    } catch {
+        err => {
+            client.abort()
+            server.abort()
+            fail err
+        }
+    }
+    let data: bool = try {
+        rt_data_exchange(mut client, mut server, b"resumed-ping")?
+    } catch {
+        err => {
+            client.abort()
+            server.abort()
+            fail err
+        }
+    }
+    client.abort()
+    server.abort()
+    peers_ok && ekm && data
+}
+
+priv fn rt_run_and_close(
+    move server_first: ServerHandshake,
+    client_cfg: ClientConfig,
+    move secrets: ClientSecrets,
+    client_seed: [u8; 32],
+    client_now: std.time.Timestamp,
+    chunk: u64,
+    suite: CipherSuite,
+    group: Group,
+    expect_resume: bool,
+    expect_hrr: bool,
+) -> (Vec<SessionTicket>, PeerInfo, ServerPeer, Vec<u8>) fails { Error } {
+    let (client, client_peer, server, server_peer, tickets, wire) = rt_exchange_full(
+        move server_first,
+        client_cfg,
+        move secrets,
+        client_seed,
+        client_now,
+        chunk,
+    )?
+    let peers_ok: bool = client_peer.did_resume == expect_resume
+        && server_peer.did_resume == expect_resume
+        && client_peer.did_hrr == expect_hrr
+        && server_peer.did_hrr == expect_hrr
+        && (client_peer.scheme is .None) == expect_resume
+        && (server_peer.local_certificate.len() == 0u64) == expect_resume
+        && client_peer.suite == suite
+        && server_peer.suite == suite
+        && client_peer.group == group
+        && server_peer.group == group
+    let ekm: bool = try {
+        rt_ekm_agree(client, server, "EXPORTER-resumption")?
+    } catch {
+        err => {
+            client.abort()
+            server.abort()
+            rt_wipe_tickets(move tickets)
+            fail err
+        }
+    }
+    let data: bool = try {
+        rt_data_exchange(mut client, mut server, b"resumed-ping")?
+    } catch {
+        err => {
+            client.abort()
+            server.abort()
+            rt_wipe_tickets(move tickets)
+            fail err
+        }
+    }
+    client.abort()
+    server.abort()
+    if !peers_ok || !ekm || !data {
+        rt_wipe_tickets(move tickets)
+        fail Error.Protocol { rule: Rule.InternalError, at: Phase.Connected }
+    }
+    (tickets, client_peer, server_peer, wire)
+}
+
+priv fn rt_data_exchange(mut client: Session, mut server: Session, label: [u8]) -> bool fails { Error } {
+    let tx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let rx_c = std.bytes.Bytes.new()
+    let plain_s = std.bytes.Bytes.new()
+    let plain_c = std.bytes.Bytes.new()
+    tx_c.reserve(sealed_len(label.len))
+    match client.seal(label, mut tx_c) {
+        Result.Ok(()) => ()
+        Result.Err(_) => return false
+    }
+    rx_s.push_bytes(tx_c.view_of())
+    let got_s: Opened = server.open(mut rx_s, mut plain_s, mut tx_s)?
+    if got_s != Opened.Data || !plain_s.view_of().eq(label) { return false }
+    plain_s.clear()
+    let reply: [u8] = b"server-reply"
+    tx_s.reserve(sealed_len(reply.len))
+    match server.seal(reply, mut tx_s) {
+        Result.Ok(()) => ()
+        Result.Err(_) => return false
+    }
+    rx_c.push_bytes(tx_s.view_of())
+    let got_c: Opened = client.open(mut rx_c, mut plain_c, mut tx_c)?
+    got_c == Opened.Data && plain_c.view_of().eq(reply)
+}
+
+@derive(Copy)
+priv struct RtExt { priv ty: u16, priv at: u64, priv end: u64 }
+
+@derive(Copy)
+priv struct RtBinder {
+    priv binders_offset: u64
+    priv binder_pos: u64
+    priv binder_len: u64
+    priv age: u32
+}
+
+priv fn rt_exts_of(hello: [u8]) -> Vec<RtExt> {
+    let out: Vec<RtExt> = []
+    if hello.len < 4u64 { return out }
+    let end: u64 = hello.len
+    let at: u64 = 4u64 + 2u64 + 32u64
+    if at + 1u64 > end { return out }
+    let id_len: u64 = hello[at].to_u64()
+    at += 1u64 + id_len
+    if at + 2u64 > end { return out }
+    let suites_len: u64 = (hello[at].to_u64() << 8) | hello[at + 1u64].to_u64()
+    at += 2u64 + suites_len
+    if at + 1u64 > end { return out }
+    let comp_len: u64 = hello[at].to_u64()
+    at += 1u64 + comp_len
+    if at + 2u64 > end { return out }
+    let ext_len: u64 = (hello[at].to_u64() << 8) | hello[at + 1u64].to_u64()
+    at += 2u64
+    if at + ext_len > end { return out }
+    let exts_end: u64 = at + ext_len
+    while at + 4u64 <= exts_end {
+        let ty: u16 = ((hello[at].to_u64() << 8) | hello[at + 1u64].to_u64()).to_u16()
+        let len: u64 = (hello[at + 2u64].to_u64() << 8) | hello[at + 3u64].to_u64()
+        at += 4u64
+        if at + len > exts_end { break }
+        out.push(RtExt { ty, at, end: at + len })
+        at += len
+    }
+    out
+}
+
+priv fn rt_hello_ext_types(hello: [u8]) -> Vec<u16> {
+    let types: Vec<u16> = []
+    for e in rt_exts_of(hello) { types.push(e.ty) }
+    types
+}
+
+priv fn rt_hello_ext_body(hello: [u8], ty: u16) -> Option<RtExt> {
+    for e in rt_exts_of(hello) { if e.ty == ty { return Option.Some(e) } }
+    Option.None
+}
+
+priv fn rt_client_hellos(wire: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at + 5u64 <= wire.len {
+        let kind: u8 = wire[at]
+        let len: u64 = (wire[at + 3u64].to_u64() << 8) | wire[at + 4u64].to_u64()
+        let total: u64 = 5u64 + len
+        if at + total > wire.len { break }
+        let body: [u8] = wire[at + 5u64..at + total]
+        if kind == RecordKind.Handshake.code() && len >= 4u64 && body[0] == HS_CLIENT_HELLO {
+            let pos: u64 = 0
+            while pos + 4u64 <= len {
+                if body[pos] != HS_CLIENT_HELLO { break }
+                let mlen: u64 = (body[pos + 1u64].to_u64() << 16) | (body[pos + 2u64].to_u64() << 8) | body[pos + 3u64].to_u64()
+                if pos + 4u64 + mlen > len { break }
+                out.push(std.slice.to_vec(body[pos..pos + 4u64 + mlen]))
+                pos += 4u64 + mlen
+            }
+        }
+        at += total
+    }
+    out
+}
+
+priv fn rt_binder_info(hello: [u8]) -> Option<RtBinder> {
+    let psk: RtExt = rt_hello_ext_body(hello, 41u16) ?? return Option.None
+    let at: u64 = psk.at
+    if at + 2u64 > psk.end { return Option.None }
+    let ids_len: u64 = (hello[at].to_u64() << 8) | hello[at + 1u64].to_u64()
+    let ids_start: u64 = at + 2u64
+    if ids_start + ids_len > psk.end { return Option.None }
+    let id_at: u64 = ids_start
+    if id_at + 2u64 > ids_start + ids_len { return Option.None }
+    let id_len: u64 = (hello[id_at].to_u64() << 8) | hello[id_at + 1u64].to_u64()
+    let age_at: u64 = id_at + 2u64 + id_len
+    if age_at + 4u64 > ids_start + ids_len { return Option.None }
+    let age: u32 = ((hello[age_at].to_u64() << 24) | (hello[age_at + 1u64].to_u64() << 16) | (hello[age_at + 2u64].to_u64() << 8) | hello[age_at + 3u64].to_u64()).to_u32()
+    let binders_offset: u64 = ids_start + ids_len
+    if binders_offset + 2u64 > psk.end { return Option.None }
+    let binders_len: u64 = (hello[binders_offset].to_u64() << 8) | hello[binders_offset + 1u64].to_u64()
+    if binders_offset + 2u64 + binders_len > psk.end { return Option.None }
+    if binders_offset + 2u64 >= psk.end { return Option.None }
+    let b_len: u64 = hello[binders_offset + 2u64].to_u64()
+    let binder_pos: u64 = binders_offset + 3u64
+    if binder_pos + b_len > psk.end { return Option.None }
+    Option.Some(RtBinder { binders_offset, binder_pos, binder_len: b_len, age })
+}
+
+priv fn rt_push_u16(mut v: Vec<u8>, x: u64) {
+    v.push((x >> 8).to_u8())
+    v.push((x & 0xffu64).to_u8())
+}
+
+priv fn rt_push_u24(mut v: Vec<u8>, x: u64) {
+    v.push((x >> 16).to_u8())
+    v.push(((x >> 8) & 0xffu64).to_u8())
+    v.push((x & 0xffu64).to_u8())
+}
+
+priv fn rt_push_u32(mut v: Vec<u8>, x: u64) {
+    v.push((x >> 24).to_u8())
+    v.push(((x >> 16) & 0xffu64).to_u8())
+    v.push(((x >> 8) & 0xffu64).to_u8())
+    v.push((x & 0xffu64).to_u8())
+}
+
+priv fn rt_build_nst(lifetime: u32, age_add: u32, nonce: [u8], ticket: [u8], extensions: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    rt_push_u32(mut body, lifetime.to_u64())
+    rt_push_u32(mut body, age_add.to_u64())
+    body.push(nonce.len.to_u8())
+    for b in nonce { body.push(b) }
+    rt_push_u16(mut body, ticket.len())
+    for b in ticket { body.push(b) }
+    rt_push_u16(mut body, extensions.len())
+    for b in extensions { body.push(b) }
+    let out: Vec<u8> = [HS_NEW_SESSION_TICKET]
+    rt_push_u24(mut out, body.len())
+    for b in body { out.push(b) }
+    out
+}
+
+priv fn rt_build_hrr_cookie(session_id: [u8], suite: CipherSuite, cookie: [u8]) -> Vec<u8> {
+    let msg: Vec<u8> = []
+    msg.push(HS_SERVER_HELLO)
+    rt_push_u24(mut msg, 0u64) // placeholder length at index 1..4
+    rt_push_u16(mut msg, HS_LEGACY_VERSION.to_u64())
+    for b in HS_RETRY_RANDOM { msg.push(b) }
+    msg.push(session_id.len.to_u8())
+    for b in session_id { msg.push(b) }
+    rt_push_u16(mut msg, suite.code().to_u64())
+    msg.push(0u8)
+    let exts: Vec<u8> = []
+    rt_push_u16(mut exts, 43u64)
+    rt_push_u16(mut exts, 2u64)
+    rt_push_u16(mut exts, HS_TLS13.to_u64())
+    rt_push_u16(mut exts, 44u64)
+    rt_push_u16(mut exts, cookie.len + 2u64)
+    rt_push_u16(mut exts, cookie.len)
+    for b in cookie { exts.push(b) }
+    rt_push_u16(mut msg, exts.len())
+    for b in exts { msg.push(b) }
+    let body_len: u64 = msg.len() - 4u64
+    msg[1] = (body_len >> 16).to_u8()
+    msg[2] = ((body_len >> 8) & 0xffu64).to_u8()
+    msg[3] = (body_len & 0xffu64).to_u8()
+    msg
+}
+
+priv fn rt_plain_record(kind: RecordKind, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(kind.code())
+    rt_push_u16(mut out, HS_LEGACY_VERSION.to_u64())
+    rt_push_u16(mut out, body.len())
+    for b in body { out.push(b) }
+    out
+}
+
+priv fn rt_server_error(move first: ServerHandshake, client: [u8], chunk: u64, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Error {
+    try {
+        match rt_drive_server(move first, client, chunk, mut rx, mut tx)? {
+            ServerProgress.Established { session, .. } => {
+                session.abort()
+                Error.Truncated { at: Phase.Connected }
+            }
+            ServerProgress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            ServerProgress.NeedHelloDecision { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+            }
+        }
+    } catch {
+        err => err
+    }
+}
+
+priv fn rt_seal_raw(mut s: Session, kind: RecordKind, content: [u8], mut tx: std.bytes.Bytes) {
+    s.state.write.seal(kind, content, mut tx)
+}
+
+priv fn rt_open_record(mut client: Session, wire: [u8], mut plain: std.bytes.Bytes) -> Opened fails { Error } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(wire)
+    let tx = std.bytes.Bytes.new()
+    client.open(mut rx, mut plain, mut tx)?
+}
+
+test "smoke: full handshake with ticket keys issues a ticket and resumption establishes" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let client_cfg: ClientConfig = rt_client_cfg(
+        pki.root.view_of(),
+        "example.test",
+        [CipherSuite.Aes128GcmSha256],
+        [Group.X25519],
+        true,
+    )?
+    let server_cfg = rt_server_cfg(
+        pki.leaf.view_of(),
+        "example.test",
+        [CipherSuite.Aes128GcmSha256],
+        [Group.X25519],
+        [rt_tkey(1u8)],
+        ClientAuth.NoClientCert,
+        Option.None,
+    )?
+    let listener: TlsServer = TlsServer.from_config(move server_cfg)?
+    let server_first: ServerHandshake = listener.handshake(rt_seed(9u8), RT_NOW)
+    listener.close()
+    let (client, client_peer, server, server_peer, tickets, _wire) = rt_exchange_full(
+        move server_first,
+        client_cfg,
+        ClientSecrets.empty(),
+        rt_seed(7u8),
+        RT_NOW,
+        100000u64,
+    )?
+    assert !client_peer.did_resume && !server_peer.did_resume
+    assert tickets.len() == 1u64
+    let ticket_opt: Option<SessionTicket> = tickets.try_remove(0u64)
+    let ticket: SessionTicket = match move ticket_opt {
+        .Some(t) => t,
+        .None => { client.abort(); server.abort(); assert false; return }
+    }
+    client.abort()
+    server.abort()
+
+    let client_cfg2: ClientConfig = rt_client_cfg(
+        pki.root.view_of(),
+        "example.test",
+        [CipherSuite.Aes128GcmSha256],
+        [Group.X25519],
+        true,
+    )?
+    let server_cfg2 = rt_server_cfg(
+        pki.leaf.view_of(),
+        "example.test",
+        [CipherSuite.Aes128GcmSha256],
+        [Group.X25519],
+        [rt_tkey(1u8)],
+        ClientAuth.NoClientCert,
+        Option.None,
+    )?
+    let listener2: TlsServer = TlsServer.from_config(move server_cfg2)?
+    let server_first2: ServerHandshake = listener2.handshake(rt_seed(10u8), RT_NOW)
+    listener2.close()
+    let secrets: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+    let (client2, client_peer2, server2, server_peer2, tickets2, _wire2) = rt_exchange_full(
+        move server_first2,
+        client_cfg2,
+        move secrets,
+        rt_seed(8u8),
+        RT_NOW,
+        100000u64,
+    )?
+    assert client_peer2.did_resume && server_peer2.did_resume
+    assert client_peer2.scheme is .None
+    assert server_peer2.local_certificate.len() == 0u64
+    rt_wipe_tickets(move tickets2)
+    let ekm: bool = try {
+        rt_ekm_agree(client2, server2, "EXPORTER-resumption")?
+    } catch {
+        err => {
+            client2.abort()
+            server2.abort()
+            ticket.wipe()
+            fail err
+        }
+    }
+    let data: bool = try {
+        rt_data_exchange(mut client2, mut server2, b"resumed-ping")?
+    } catch {
+        err => {
+            client2.abort()
+            server2.abort()
+            ticket.wipe()
+            fail err
+        }
+    }
+    client2.abort()
+    server2.abort()
+    ticket.wipe()
+    assert ekm && data
+}
+
+test "full handshake -> NST -> resumed across SHA-256, SHA-384, classical and PQ groups" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let suites: [CipherSuite; 3] = [
+        CipherSuite.Aes128GcmSha256,
+        CipherSuite.ChaCha20Poly1305Sha256,
+        CipherSuite.Aes256GcmSha384,
+    ]
+    let groups: [Group; 3] = [Group.X25519, Group.Secp256r1, Group.X25519MLKEM768]
+    for suite in suites {
+        for group in groups {
+            let client_cfg: ClientConfig = rt_client_cfg(
+                pki.root.view_of(),
+                "example.test",
+                [suite],
+                [group],
+                true,
+            )?
+            let server_cfg = rt_server_cfg(
+                pki.leaf.view_of(),
+                "example.test",
+                [suite],
+                [group],
+                [rt_tkey(1u8)],
+                ClientAuth.NoClientCert,
+                Option.None,
+            )?
+            let listener: TlsServer = TlsServer.from_config(move server_cfg)?
+            let server_first: ServerHandshake = listener.handshake(rt_seed(1u8), RT_NOW)
+            listener.close()
+            let (client, client_peer, server, server_peer, tickets, _wire) = rt_exchange_full(
+                move server_first,
+                client_cfg,
+                ClientSecrets.empty(),
+                rt_seed(2u8),
+                RT_NOW,
+                100000u64,
+            )?
+            assert !client_peer.did_resume && !server_peer.did_resume
+            assert client_peer.suite == suite && server_peer.suite == suite
+            assert client_peer.group == group && server_peer.group == group
+            assert client_peer.scheme is .Some(_)
+            assert server_peer.local_certificate.len() == 1u64
+            assert tickets.len() == 1u64
+            let ticket_opt: Option<SessionTicket> = tickets.try_remove(0u64)
+            let ticket: SessionTicket = match move ticket_opt {
+                .Some(t) => t,
+                .None => { client.abort(); server.abort(); assert false; return }
+            }
+            assert ticket.suite == suite
+            assert ticket.sni == "example.test"
+            assert ticket.lifetime_sec > 0u32 && ticket.lifetime_sec <= TICKET_MAX_LIFETIME_SEC
+            assert ticket.psk.len() == suite.hash().len()
+            assert ticket.peer_certificates.len() == 1u64
+            assert ticket.peer_certificates[0].view_of().eq(pki.leaf.view_of())
+            assert ticket.verified_chain.len() == 2u64
+            assert ticket.verified_chain[0].view_of().eq(pki.leaf.view_of())
+            assert ticket.verified_chain[1].view_of().eq(pki.root.view_of())
+            assert ticket.not_after == (RT_YEAR_LATER.ns / 1000000000i64)
+            client.abort()
+            server.abort()
+            rt_wipe_tickets(move tickets)
+
+            let client_cfg2: ClientConfig = rt_client_cfg(
+                pki.root.view_of(),
+                "example.test",
+                [suite],
+                [group],
+                true,
+            )?
+            let server_cfg2 = rt_server_cfg(
+                pki.leaf.view_of(),
+                "example.test",
+                [suite],
+                [group],
+                [rt_tkey(1u8)],
+                ClientAuth.NoClientCert,
+                Option.None,
+            )?
+            let listener2: TlsServer = TlsServer.from_config(move server_cfg2)?
+            let server_first2: ServerHandshake = listener2.handshake(rt_seed(3u8), RT_NOW)
+            listener2.close()
+            let secrets: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+            let (client2, client_peer2, server2, server_peer2, tickets2, _wire2) = rt_exchange_full(
+                move server_first2,
+                client_cfg2,
+                move secrets,
+                rt_seed(4u8),
+                RT_NOW,
+                100000u64,
+            )?
+            assert tickets2.len() == 1u64
+            rt_wipe_tickets(move tickets2)
+            assert rt_check_resumed_and_close(move client2, move server2, client_peer2, server_peer2, suite, group, true)?
+            ticket.wipe()
+        }
+    }
+}
+
+test "chained multi-hop resumption: full -> NST1 -> resumed -> NST2 -> resumed" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+
+    let client_cfg1: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let server_cfg1 = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+    let listener1: TlsServer = TlsServer.from_config(move server_cfg1)?
+    let server_first1: ServerHandshake = listener1.handshake(rt_seed(11u8), RT_NOW)
+    listener1.close()
+    let (tickets1, client_peer1, server_peer1, _wire1) = rt_run_and_close(
+        move server_first1,
+        client_cfg1,
+        ClientSecrets.empty(),
+        rt_seed(12u8),
+        RT_NOW,
+        100000u64,
+        suite,
+        group,
+        false,
+        false,
+    )?
+    assert !client_peer1.did_resume && !server_peer1.did_resume
+    assert tickets1.len() == 1u64
+    let t1_opt: Option<SessionTicket> = tickets1.try_remove(0u64)
+    let t1: SessionTicket = match move t1_opt {
+        .Some(t) => t,
+        .None => { rt_wipe_tickets(move tickets1); assert false; return }
+    }
+    rt_wipe_tickets(move tickets1)
+
+    let client_cfg2: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let server_cfg2 = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+    let listener2: TlsServer = TlsServer.from_config(move server_cfg2)?
+    let server_first2: ServerHandshake = listener2.handshake(rt_seed(13u8), RT_NOW)
+    listener2.close()
+    let secrets1: ClientSecrets = ClientSecrets.with_resume_ticket(t1.duplicate())
+    let (tickets2, client_peer2, server_peer2, _wire2) = rt_run_and_close(
+        move server_first2,
+        client_cfg2,
+        move secrets1,
+        rt_seed(14u8),
+        RT_NOW,
+        100000u64,
+        suite,
+        group,
+        true,
+        false,
+    )?
+    assert client_peer2.did_resume && server_peer2.did_resume
+    assert tickets2.len() == 1u64
+    let t2_opt: Option<SessionTicket> = tickets2.try_remove(0u64)
+    let t2: SessionTicket = match move t2_opt {
+        .Some(t) => t,
+        .None => { rt_wipe_tickets(move tickets2); t1.wipe(); assert false; return }
+    }
+    rt_wipe_tickets(move tickets2)
+    assert !t1.ticket.view_of().eq(t2.ticket.view_of())
+    assert !t1.psk.view_of().eq(t2.psk.view_of())
+
+    let client_cfg3: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let server_cfg3 = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+    let listener3: TlsServer = TlsServer.from_config(move server_cfg3)?
+    let server_first3: ServerHandshake = listener3.handshake(rt_seed(15u8), RT_NOW)
+    listener3.close()
+    let secrets2: ClientSecrets = ClientSecrets.with_resume_ticket(t2.duplicate())
+    let (tickets3, client_peer3, server_peer3, _wire3) = rt_run_and_close(
+        move server_first3,
+        client_cfg3,
+        move secrets2,
+        rt_seed(16u8),
+        RT_NOW,
+        100000u64,
+        suite,
+        group,
+        true,
+        false,
+    )?
+    assert client_peer3.did_resume && server_peer3.did_resume
+    assert tickets3.len() == 1u64
+    let t3_opt: Option<SessionTicket> = tickets3.try_remove(0u64)
+    match move t3_opt {
+        .Some(t3) => {
+            assert !t2.ticket.view_of().eq(t3.ticket.view_of())
+            t3.wipe()
+        }
+        .None => ()
+    }
+    rt_wipe_tickets(move tickets3)
+    t1.wipe()
+    t2.wipe()
+}
+
+test "live ticket key rotation honors old keys, new primary, drop, and empty disable" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+    let server_cfg = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+    let listener: TlsServer = TlsServer.from_config(move server_cfg)?
+    let ok: bool = try {
+        let client_cfg1: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+        let server_first1: ServerHandshake = listener.handshake(rt_seed(21u8), RT_NOW)
+        let (tickets1, _cp1, _sp1, _w1) = rt_run_and_close(
+            move server_first1, client_cfg1, ClientSecrets.empty(), rt_seed(22u8), RT_NOW, 100000u64,
+            suite, group, false, false,
+        )?
+        if tickets1.len() != 1u64 {
+            rt_wipe_tickets(move tickets1)
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Connected }
+        }
+        let t1_opt: Option<SessionTicket> = tickets1.try_remove(0u64)
+        let t1: SessionTicket = match move t1_opt {
+            .Some(t) => t,
+            .None => { rt_wipe_tickets(move tickets1); fail Error.Protocol { rule: Rule.InternalError, at: Phase.Connected } }
+        }
+        rt_wipe_tickets(move tickets1)
+
+        listener.set_ticket_keys([rt_tkey(2u8), rt_tkey(1u8)])
+        let client_cfg2: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+        let server_first2: ServerHandshake = listener.handshake(rt_seed(23u8), RT_NOW)
+        let secrets2: ClientSecrets = ClientSecrets.with_resume_ticket(t1.duplicate())
+        let (tickets2, cp2, sp2, _w2) = rt_run_and_close(
+            move server_first2, client_cfg2, move secrets2, rt_seed(24u8), RT_NOW, 100000u64,
+            suite, group, true, false,
+        )?
+        if tickets2.len() != 1u64 {
+            t1.wipe()
+            rt_wipe_tickets(move tickets2)
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Connected }
+        }
+        let t2_opt: Option<SessionTicket> = tickets2.try_remove(0u64)
+        let t2: SessionTicket = match move t2_opt {
+            .Some(t) => t,
+            .None => { t1.wipe(); rt_wipe_tickets(move tickets2); fail Error.Protocol { rule: Rule.InternalError, at: Phase.Connected } }
+        }
+        rt_wipe_tickets(move tickets2)
+        let u2: Option<SessionState> = unwrap_session([rt_tkey(2u8)], t2.ticket.view_of())
+        let u1: Option<SessionState> = unwrap_session([rt_tkey(1u8)], t2.ticket.view_of())
+        let t2_under_k2: bool = match move u2 {
+            .Some(st) => { st.wipe(); true }
+            .None => false
+        }
+        let t2_under_k1: bool = match move u1 {
+            .Some(st) => { st.wipe(); true }
+            .None => false
+        }
+        if !t2_under_k2 || t2_under_k1 {
+            t1.wipe()
+            t2.wipe()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Connected }
+        }
+
+        listener.set_ticket_keys([rt_tkey(2u8)])
+        let client_cfg3: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+        let server_first3: ServerHandshake = listener.handshake(rt_seed(25u8), RT_NOW)
+        let secrets3: ClientSecrets = ClientSecrets.with_resume_ticket(t1.duplicate())
+        let (tickets3, _cp3, _sp3, _w3) = rt_run_and_close(
+            move server_first3, client_cfg3, move secrets3, rt_seed(26u8), RT_NOW, 100000u64,
+            suite, group, false, false,
+        )?
+        rt_wipe_tickets(move tickets3)
+
+        let client_cfg4: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+        let server_first4: ServerHandshake = listener.handshake(rt_seed(27u8), RT_NOW)
+        let secrets4: ClientSecrets = ClientSecrets.with_resume_ticket(t2.duplicate())
+        let (tickets4, _cp4, _sp4, _w4) = rt_run_and_close(
+            move server_first4, client_cfg4, move secrets4, rt_seed(28u8), RT_NOW, 100000u64,
+            suite, group, true, false,
+        )?
+        rt_wipe_tickets(move tickets4)
+
+        listener.set_ticket_keys([])
+        let client_cfg5: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+        let server_first5: ServerHandshake = listener.handshake(rt_seed(29u8), RT_NOW)
+        let secrets5: ClientSecrets = ClientSecrets.with_resume_ticket(t2.duplicate())
+        let (tickets5, _cp5, _sp5, _w5) = rt_run_and_close(
+            move server_first5, client_cfg5, move secrets5, rt_seed(30u8), RT_NOW, 100000u64,
+            suite, group, false, false,
+        )?
+        let no_ticket: bool = tickets5.len() == 0u64
+        rt_wipe_tickets(move tickets5)
+        t1.wipe()
+        t2.wipe()
+        no_ticket
+    } catch {
+        err => {
+            listener.close()
+            fail err
+        }
+    }
+    listener.close()
+    assert ok
+}
+
+test "HRR + resumption: cookie before pre_shared_key, synthetic binder transcript, and end-to-end HRR resume" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+
+    let client_cfg1: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let server_cfg1 = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+    let listener1: TlsServer = TlsServer.from_config(move server_cfg1)?
+    let server_first1: ServerHandshake = listener1.handshake(rt_seed(31u8), RT_NOW)
+    listener1.close()
+    let (tickets1, _cp1, _sp1, _w1) = rt_run_and_close(
+        move server_first1, client_cfg1, ClientSecrets.empty(), rt_seed(32u8), RT_NOW, 100000u64,
+        suite, group, false, false,
+    )?
+    let t_opt: Option<SessionTicket> = tickets1.try_remove(0u64)
+    let ticket: SessionTicket = match move t_opt {
+        .Some(t) => t,
+        .None => { rt_wipe_tickets(move tickets1); assert false; return }
+    }
+    rt_wipe_tickets(move tickets1)
+
+    // Client CH1 with the ticket.
+    let client_cfg_syn: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let secrets_syn: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+    let rx_syn = std.bytes.Bytes.new()
+    let tx_syn = std.bytes.Bytes.new()
+    let client_hs1: TlsHandshake = rt_client_start(client_cfg_syn, move secrets_syn, rt_seed(33u8), RT_NOW, mut tx_syn)?
+    let wire1: Vec<u8> = std.slice.to_vec(tx_syn.view_of())
+    let hellos1: Vec<Vec<u8>> = rt_client_hellos(wire1.view_of())
+    assert hellos1.len() == 1u64
+    let ch1: Vec<u8> = hellos1[0].clone()
+    assert rt_hello_ext_body(ch1.view_of(), 41u16) is .Some(_)
+    tx_syn.clear()
+    let hrr_msg: Vec<u8> = rt_build_hrr_cookie(ch1.view_of()[39..71], suite, b"rt-cookie")
+    let hrr_wire: Vec<u8> = rt_plain_record(RecordKind.Handshake, hrr_msg.view_of())
+    let syn_progress: Progress = rt_drive_client(move client_hs1, hrr_wire.view_of(), 100000u64, mut rx_syn, mut tx_syn)?
+    let client_hs2: TlsHandshake = match syn_progress {
+        Progress.NeedMore { hs } => hs
+        other => { rt_abort_progress(move other); assert false; return }
+    }
+    let wire2: Vec<u8> = std.slice.to_vec(tx_syn.view_of())
+    let _ = client_hs2.abort()
+    let hellos2: Vec<Vec<u8>> = rt_client_hellos(wire2.view_of())
+    assert hellos2.len() == 1u64
+    let ch2: Vec<u8> = hellos2[0].clone()
+    let types: Vec<u16> = rt_hello_ext_types(ch2.view_of())
+    let cookie_idx: Option<u64> = for i in 0..types.len() { if types[i] == 44u16 { break Option.Some(i) } } else { Option.None }
+    let psk_idx: Option<u64> = for i in 0..types.len() { if types[i] == 41u16 { break Option.Some(i) } } else { Option.None }
+    let modes_idx: Option<u64> = for i in 0..types.len() { if types[i] == 45u16 { break Option.Some(i) } } else { Option.None }
+    assert cookie_idx is .Some(_) && psk_idx is .Some(_) && modes_idx is .Some(_)
+    let ci: u64 = cookie_idx ?? 0u64
+    let pi: u64 = psk_idx ?? 0u64
+    assert ci < pi
+    assert pi == types.len() - 1u64
+    let binfo_opt: Option<RtBinder> = rt_binder_info(ch2.view_of())
+    let binfo: RtBinder = match binfo_opt {
+        .Some(b) => b,
+        .None => { ticket.wipe(); assert false; return }
+    }
+    let hash: HashAlg = suite.hash()
+    let n: u64 = hash.len()
+    assert binfo.binder_len == n
+    let digest: [u8; 64] = [0; 64]
+    hash_into(hash, ch1.view_of(), mut digest[0..n])
+    let prefix = std.bytes.Bytes.new()
+    hs_push_retry_frame(digest[0..n], hrr_msg.view_of(), mut prefix)
+    let trunc: Sha2 = Sha2.new(hash)
+    trunc.update(prefix.view_of())
+    trunc.update(ch2.view_of()[0..binfo.binders_offset])
+    let trunc_hash: [u8; 48] = [0; 48]
+    trunc.finish_into_wipe(mut trunc_hash[0..n])
+    tls.internal.disarm_sha2(move trunc)
+    let binder_key: [u8; 48] = [0; 48]
+    hs_binder_key(hash, ticket.psk.view_of(), mut binder_key[0..n])
+    let expected: [u8; 48] = [0; 48]
+    finished_mac(hash, binder_key[0..n], trunc_hash[0..n], mut expected[0..n])
+    let offered: [u8] = ch2.view_of()[binfo.binder_pos..binfo.binder_pos + binfo.binder_len]
+    assert std.crypto.ct_eq(expected[0..n], offered)
+    assert hs_verify_binder_ct(hash, binder_key[0..n], trunc_hash[0..n], offered)
+    zeroize_bytes(mut digest)
+    zeroize_bytes(mut trunc_hash)
+    zeroize_bytes(mut binder_key)
+    zeroize_bytes(mut expected)
+
+    // End-to-end HRR resumption (server forces Secp256r1 by group mismatch).
+    let client_cfg2: ClientConfig = rt_client_cfg(
+        pki.root.view_of(), "example.test", [suite], [Group.X25519, Group.Secp256r1], true,
+    )?
+    let server_cfg2 = rt_server_cfg(
+        pki.leaf.view_of(), "example.test", [suite], [Group.Secp256r1], [rt_tkey(1u8)],
+        ClientAuth.NoClientCert, Option.None,
+    )?
+    let listener2: TlsServer = TlsServer.from_config(move server_cfg2)?
+    let server_first2: ServerHandshake = listener2.handshake(rt_seed(34u8), RT_NOW)
+    listener2.close()
+    let secrets2: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+    let (tickets2, cp2, sp2, wire_hrr) = rt_run_and_close(
+        move server_first2, client_cfg2, move secrets2, rt_seed(35u8), RT_NOW, 100000u64,
+        suite, Group.Secp256r1, true, true,
+    )?
+    assert cp2.did_hrr && cp2.did_resume && sp2.did_hrr && sp2.did_resume
+    assert rt_client_hellos(wire_hrr.view_of()).len() == 2u64
+    let wipes2: bool = tickets2.len() == 1u64
+    rt_wipe_tickets(move tickets2)
+    ticket.wipe()
+    assert wipes2
+}
+
+test "HRR suite-hash mismatch drops PSK on CH2 while retaining psk_key_exchange_modes" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let suite1: CipherSuite = CipherSuite.Aes128GcmSha256
+    let suite2: CipherSuite = CipherSuite.Aes256GcmSha384
+    let group1: Group = Group.X25519
+    let group2: Group = Group.Secp256r1
+
+    let client_cfg1: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite1], [group1], true)?
+    let server_cfg1 = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite1], [group1], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+    let listener1: TlsServer = TlsServer.from_config(move server_cfg1)?
+    let server_first1: ServerHandshake = listener1.handshake(rt_seed(36u8), RT_NOW)
+    listener1.close()
+    let (tickets1, _cp1, _sp1, _w1) = rt_run_and_close(
+        move server_first1, client_cfg1, ClientSecrets.empty(), rt_seed(37u8), RT_NOW, 100000u64,
+        suite1, group1, false, false,
+    )?
+    let t_opt: Option<SessionTicket> = tickets1.try_remove(0u64)
+    let ticket: SessionTicket = match move t_opt {
+        .Some(t) => t,
+        .None => { rt_wipe_tickets(move tickets1); assert false; return }
+    }
+    rt_wipe_tickets(move tickets1)
+
+    let client_cfg2: ClientConfig = rt_client_cfg(
+        pki.root.view_of(), "example.test", [suite1, suite2], [group1, group2], true,
+    )?
+    let server_cfg2 = rt_server_cfg(
+        pki.leaf.view_of(), "example.test", [suite2], [group2], [rt_tkey(1u8)],
+        ClientAuth.NoClientCert, Option.None,
+    )?
+    let listener2: TlsServer = TlsServer.from_config(move server_cfg2)?
+    let server_first2: ServerHandshake = listener2.handshake(rt_seed(38u8), RT_NOW)
+    listener2.close()
+    let secrets2: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+    let (tickets2, cp2, sp2, wire2) = rt_run_and_close(
+        move server_first2, client_cfg2, move secrets2, rt_seed(39u8), RT_NOW, 100000u64,
+        suite2, group2, false, true,
+    )?
+    assert cp2.did_hrr && !cp2.did_resume && sp2.did_hrr && !sp2.did_resume
+    assert cp2.scheme is .Some(_) && sp2.local_certificate.len() > 0u64
+    let hellos: Vec<Vec<u8>> = rt_client_hellos(wire2.view_of())
+    assert hellos.len() == 2u64
+    let ch1: Vec<u8> = hellos[0].clone()
+    let ch2: Vec<u8> = hellos[1].clone()
+    assert rt_hello_ext_body(ch1.view_of(), 41u16) is .Some(_)
+    assert rt_hello_ext_body(ch2.view_of(), 41u16) is .None
+    let modes_opt: Option<RtExt> = rt_hello_ext_body(ch2.view_of(), 45u16)
+    let modes_ok: bool = match modes_opt {
+        .Some(e) => e.end - e.at == 2u64 && ch2[e.at] == 1u8 && ch2[e.at + 1u64] == 1u8
+        .None => false
+    }
+    assert modes_ok
+    rt_wipe_tickets(move tickets2)
+    ticket.wipe()
+}
+
+test "session_tickets_disabled emits no NST and silently ignores a valid ticket" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+
+    // Full handshake against a disabled server: no ticket is emitted or queued.
+    let client_cfg: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let server_cfg = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+    server_cfg.session_tickets_disabled = true
+    let listener: TlsServer = TlsServer.from_config(move server_cfg)?
+    let server_first: ServerHandshake = listener.handshake(rt_seed(41u8), RT_NOW)
+    listener.close()
+    let (tickets1, cp1, sp1, _w1) = rt_run_and_close(
+        move server_first, client_cfg, ClientSecrets.empty(), rt_seed(42u8), RT_NOW, 100000u64,
+        suite, group, false, false,
+    )?
+    assert !cp1.did_resume && !sp1.did_resume
+    assert tickets1.len() == 0u64
+    rt_wipe_tickets(move tickets1)
+
+    // A ticket issued by another run with the same ticket key is not resumed.
+    let ticket: SessionTicket = rt_issue_ticket(
+        pki.root.view_of(), pki.leaf.view_of(), suite, group, [rt_tkey(1u8)],
+        ClientAuth.NoClientCert, Option.None, ClientSecrets.empty(), RT_NOW, RT_NOW,
+        rt_seed(43u8), rt_seed(44u8), 100000u64,
+    )?
+    let client_cfg2: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let server_cfg2 = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+    server_cfg2.session_tickets_disabled = true
+    let listener2: TlsServer = TlsServer.from_config(move server_cfg2)?
+    let server_first2: ServerHandshake = listener2.handshake(rt_seed(45u8), RT_NOW)
+    listener2.close()
+    let secrets2: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+    let (tickets2, cp2, sp2, wire2) = rt_run_and_close(
+        move server_first2, client_cfg2, move secrets2, rt_seed(46u8), RT_NOW, 100000u64,
+        suite, group, false, false,
+    )?
+    assert !cp2.did_resume && !sp2.did_resume
+    assert tickets2.len() == 0u64
+    rt_wipe_tickets(move tickets2)
+    let hellos: Vec<Vec<u8>> = rt_client_hellos(wire2.view_of())
+    assert hellos.len() == 1u64
+    assert rt_hello_ext_body(hellos[0].view_of(), 41u16) is .Some(_)
+    ticket.wipe()
+}
+
+test "tampered ticket ciphertext, version byte and salt byte silently fall back" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+    let ticket: SessionTicket = rt_issue_ticket(
+        pki.root.view_of(), pki.leaf.view_of(), suite, group, [rt_tkey(1u8)],
+        ClientAuth.NoClientCert, Option.None, ClientSecrets.empty(), RT_NOW, RT_NOW,
+        rt_seed(47u8), rt_seed(48u8), 100000u64,
+    )?
+    for kind in 0..3u64 {
+        let bad: SessionTicket = ticket.duplicate()
+        if kind == 0u64 {
+            let last: u64 = bad.ticket.len() - 1u64
+            bad.ticket[last] = bad.ticket[last] ^ 0x01u8
+        } else if kind == 1u64 {
+            bad.ticket[0] = 0u8
+        } else {
+            bad.ticket[1] = bad.ticket[1] ^ 0x80u8
+        }
+        let client_cfg: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+        let server_cfg = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+        let listener: TlsServer = TlsServer.from_config(move server_cfg)?
+        let server_first: ServerHandshake = listener.handshake(rt_seed(49u8 + kind.to_u8()), RT_NOW)
+        listener.close()
+        let secrets: ClientSecrets = ClientSecrets.with_resume_ticket(bad.duplicate())
+        let (tickets, cp, sp, wire) = rt_run_and_close(
+            move server_first, client_cfg, move secrets, rt_seed(53u8 + kind.to_u8()), RT_NOW, 100000u64,
+            suite, group, false, false,
+        )?
+        assert !cp.did_resume && !sp.did_resume
+        let hellos: Vec<Vec<u8>> = rt_client_hellos(wire.view_of())
+        assert hellos.len() == 1u64
+        assert rt_hello_ext_body(hellos[0].view_of(), 41u16) is .Some(_)
+        rt_wipe_tickets(move tickets)
+        bad.wipe()
+    }
+    ticket.wipe()
+}
+
+test "expired ticket silently falls back on client-side and server-side expiry" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+    let ticket: SessionTicket = rt_issue_ticket(
+        pki.root.view_of(), pki.leaf.view_of(), suite, group, [rt_tkey(1u8)],
+        ClientAuth.NoClientCert, Option.None, ClientSecrets.empty(), RT_NOW, RT_NOW,
+        rt_seed(57u8), rt_seed(58u8), 100000u64,
+    )?
+    let future_ns: i64 = RT_NOW.ns + (TICKET_MAX_LIFETIME_SEC.to_i64() + 1i64) * 1000000000i64
+    let future: std.time.Timestamp = std.time.Timestamp { ns: future_ns }
+
+    // Client-side expiry: the ticket is dropped before CH1 offers pre_shared_key.
+    let client_cfg1: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let server_cfg1 = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+    let listener1: TlsServer = TlsServer.from_config(move server_cfg1)?
+    let server_first1: ServerHandshake = listener1.handshake(rt_seed(59u8), RT_NOW)
+    listener1.close()
+    let secrets1: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+    let (tickets1, cp1, sp1, wire1) = rt_run_and_close(
+        move server_first1, client_cfg1, move secrets1, rt_seed(60u8), future, 100000u64,
+        suite, group, false, false,
+    )?
+    assert !cp1.did_resume && !sp1.did_resume
+    let hellos1: Vec<Vec<u8>> = rt_client_hellos(wire1.view_of())
+    assert hellos1.len() == 1u64
+    assert rt_hello_ext_body(hellos1[0].view_of(), 41u16) is .None
+    assert rt_hello_ext_body(hellos1[0].view_of(), 45u16) is .Some(_)
+    rt_wipe_tickets(move tickets1)
+
+    // Server-side expiry: the client offers the ticket, server sees now > created_at + lifetime.
+    let client_cfg2: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let server_cfg2 = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+    let listener2: TlsServer = TlsServer.from_config(move server_cfg2)?
+    let server_first2: ServerHandshake = listener2.handshake(rt_seed(61u8), future)
+    listener2.close()
+    let secrets2: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+    let (tickets2, cp2, sp2, wire2) = rt_run_and_close(
+        move server_first2, client_cfg2, move secrets2, rt_seed(62u8), RT_NOW, 100000u64,
+        suite, group, false, false,
+    )?
+    assert !cp2.did_resume && !sp2.did_resume
+    let hellos2: Vec<Vec<u8>> = rt_client_hellos(wire2.view_of())
+    assert hellos2.len() == 1u64
+    assert rt_hello_ext_body(hellos2[0].view_of(), 41u16) is .Some(_)
+    rt_wipe_tickets(move tickets2)
+    ticket.wipe()
+}
+
+test "wrong SNI silently falls back on both client-side and server-side mismatch" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+    let ticket: SessionTicket = rt_issue_ticket(
+        pki.root.view_of(), pki.leaf.view_of(), suite, group, [rt_tkey(1u8)],
+        ClientAuth.NoClientCert, Option.None, ClientSecrets.empty(), RT_NOW, RT_NOW,
+        rt_seed(63u8), rt_seed(64u8), 100000u64,
+    )?
+
+    // Client-side: ticket sni (example.test) differs from client server_name (other.example.com).
+    let client_cfg1: ClientConfig = rt_client_cfg(pki.root.view_of(), "other.example.com", [suite], [group], true)?
+    let server_cfg1 = rt_server_cfg_with_key(pki.leaf_other.view_of(), "other.example.com", RT_OTHER_LEAF_KEY, [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+    let listener1: TlsServer = TlsServer.from_config(move server_cfg1)?
+    let server_first1: ServerHandshake = listener1.handshake(rt_seed(65u8), RT_NOW)
+    listener1.close()
+    let secrets1: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+    let (tickets1, _cp1, sp1, wire1) = rt_run_and_close(
+        move server_first1, client_cfg1, move secrets1, rt_seed(66u8), RT_NOW, 100000u64,
+        suite, group, false, false,
+    )?
+    assert sp1.sni == Option.Some { value: "other.example.com" }
+    let hellos1: Vec<Vec<u8>> = rt_client_hellos(wire1.view_of())
+    assert hellos1.len() == 1u64
+    assert rt_hello_ext_body(hellos1[0].view_of(), 41u16) is .None
+    rt_wipe_tickets(move tickets1)
+
+    // Server-side: mutate the client-side ticket sni so CH1 offers it; the server rejects
+    // because the encrypted state says example.test while CH1 SNI says other.example.com.
+    let bad: SessionTicket = ticket.duplicate()
+    bad.sni = "other.example.com"
+    let client_cfg2: ClientConfig = rt_client_cfg(pki.root.view_of(), "other.example.com", [suite], [group], true)?
+    let server_cfg2 = rt_server_cfg_with_key(pki.leaf_other.view_of(), "other.example.com", RT_OTHER_LEAF_KEY, [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+    let listener2: TlsServer = TlsServer.from_config(move server_cfg2)?
+    let server_first2: ServerHandshake = listener2.handshake(rt_seed(67u8), RT_NOW)
+    listener2.close()
+    let secrets2: ClientSecrets = ClientSecrets.with_resume_ticket(bad.duplicate())
+    let (tickets2, _cp2, sp2, wire2) = rt_run_and_close(
+        move server_first2, client_cfg2, move secrets2, rt_seed(68u8), RT_NOW, 100000u64,
+        suite, group, false, false,
+    )?
+    assert sp2.sni == Option.Some { value: "other.example.com" }
+    let hellos2: Vec<Vec<u8>> = rt_client_hellos(wire2.view_of())
+    assert hellos2.len() == 1u64
+    assert rt_hello_ext_body(hellos2[0].view_of(), 41u16) is .Some(_)
+    rt_wipe_tickets(move tickets2)
+    bad.wipe()
+    ticket.wipe()
+}
+
+test "suite hash mismatch silently falls back to a full handshake" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let suite1: CipherSuite = CipherSuite.Aes128GcmSha256
+    let suite2: CipherSuite = CipherSuite.Aes256GcmSha384
+    let group: Group = Group.X25519
+    let ticket: SessionTicket = rt_issue_ticket(
+        pki.root.view_of(), pki.leaf.view_of(), suite1, group, [rt_tkey(1u8)],
+        ClientAuth.NoClientCert, Option.None, ClientSecrets.empty(), RT_NOW, RT_NOW,
+        rt_seed(69u8), rt_seed(70u8), 100000u64,
+    )?
+    let client_cfg: ClientConfig = rt_client_cfg(
+        pki.root.view_of(), "example.test", [suite1, suite2], [group], true,
+    )?
+    let server_cfg = rt_server_cfg(
+        pki.leaf.view_of(), "example.test", [suite2], [group], [rt_tkey(1u8)],
+        ClientAuth.NoClientCert, Option.None,
+    )?
+    let listener: TlsServer = TlsServer.from_config(move server_cfg)?
+    let server_first: ServerHandshake = listener.handshake(rt_seed(71u8), RT_NOW)
+    listener.close()
+    let secrets: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+    let (tickets, cp, sp, wire) = rt_run_and_close(
+        move server_first, client_cfg, move secrets, rt_seed(72u8), RT_NOW, 100000u64,
+        suite2, group, false, false,
+    )?
+    assert !cp.did_resume && !sp.did_resume
+    let hellos: Vec<Vec<u8>> = rt_client_hellos(wire.view_of())
+    assert hellos.len() == 1u64
+    assert rt_hello_ext_body(hellos[0].view_of(), 41u16) is .Some(_)
+    rt_wipe_tickets(move tickets)
+    ticket.wipe()
+}
+
+test "tampered PSK binder aborts with fatal DecryptError(51), never full fallback" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let group: Group = Group.X25519
+    let suites: [CipherSuite; 3] = [
+        CipherSuite.Aes128GcmSha256,
+        CipherSuite.ChaCha20Poly1305Sha256,
+        CipherSuite.Aes256GcmSha384,
+    ]
+    for suite in suites {
+        let ticket: SessionTicket = rt_issue_ticket(
+            pki.root.view_of(), pki.leaf.view_of(), suite, group, [rt_tkey(1u8)],
+            ClientAuth.NoClientCert, Option.None, ClientSecrets.empty(), RT_NOW, RT_NOW,
+            rt_seed(73u8), rt_seed(74u8), 100000u64,
+        )?
+        let client_cfg: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+        let server_cfg = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+        let listener: TlsServer = TlsServer.from_config(move server_cfg)?
+        let server_first: ServerHandshake = listener.handshake(rt_seed(75u8), RT_NOW)
+        listener.close()
+        let secrets: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+        let tx_c = std.bytes.Bytes.new()
+        let client_hs: TlsHandshake = try {
+            rt_client_start(client_cfg, move secrets, rt_seed(76u8), RT_NOW, mut tx_c)?
+        } catch {
+            err => {
+                let _ = server_first.abort()
+                ticket.wipe()
+                fail err
+            }
+        }
+        let wire1: Vec<u8> = std.slice.to_vec(tx_c.view_of())
+        let hellos: Vec<Vec<u8>> = rt_client_hellos(wire1.view_of())
+        assert hellos.len() == 1u64
+        let ch1: Vec<u8> = hellos[0].clone()
+        let binfo_opt: Option<RtBinder> = rt_binder_info(ch1.view_of())
+        let binfo: RtBinder = match binfo_opt {
+            .Some(b) => b,
+            .None => {
+                let _ = client_hs.abort()
+                let _ = server_first.abort()
+                ticket.wipe()
+                assert false
+                return
+            }
+        }
+        assert binfo.binder_len == suite.hash().len()
+        assert binfo.age == ticket.age_add
+        let tampered: Vec<u8> = std.slice.to_vec(tx_c.view_of())
+        let off: u64 = 5u64 + binfo.binder_pos
+        assert off < tampered.len()
+        tampered[off] = tampered[off] ^ 0x01u8
+        let _ = client_hs.abort()
+        let rx_s = std.bytes.Bytes.new()
+        let tx_s = std.bytes.Bytes.new()
+        let got: Error = rt_server_error(move server_first, tampered.view_of(), 100000u64, mut rx_s, mut tx_s)
+        assert got == Error.Protocol { rule: Rule.BadPskBinder, at: Phase.ClientHello }
+        assert got.alert() == Option.Some(Alert.DecryptError)
+        assert Alert.DecryptError.code() == 51u8
+        assert tx_s.len() == 7u64
+        let want: [u8; 7] = [
+            RecordKind.Alert.code(), 0x03, 0x03, 0x00, 0x02, HS_ALERT_FATAL, Alert.DecryptError.code(),
+        ]
+        assert tx_s.view_of().eq(want)
+        ticket.wipe()
+    }
+}
+
+test "mTLS RequireAndVerifyClientCert resumes with re-verified peer certificates and chain" {
+    let pki: RtMtlsPki = rt_mtls_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+    let cli_cas: TrustStore = rt_store([pki.ca1.clone()])?
+    let client_cfg1: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let cli_id: ClientIdentity = rt_client_identity(pki.leaf1.view_of(), RT_CLI_LEAF1_KEY)?
+    let server_first1: ServerHandshake = try {
+        let server_cfg1 = rt_server_cfg(
+            pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)],
+            ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas.clone()),
+        )?
+        let listener1: TlsServer = TlsServer.from_config(move server_cfg1)?
+        let sf = listener1.handshake(rt_seed(81u8), RT_NOW)
+        listener1.close()
+        sf
+    } catch {
+        err => {
+            cli_id.wipe()
+            fail err
+        }
+    }
+    let shared_id = SharedClientIdentity.from_identity(move cli_id)
+    let secrets1: ClientSecrets = ClientSecrets.with_client_identity(move shared_id)
+    let (tickets1, cp1, sp1, _w1) = rt_run_and_close(
+        move server_first1, client_cfg1, move secrets1, rt_seed(82u8), RT_NOW, 100000u64,
+        suite, group, false, false,
+    )?
+    assert !cp1.did_resume && !sp1.did_resume
+    assert sp1.peer_certificates.len() == 1u64
+    assert sp1.peer_certificates[0].view_of().eq(pki.leaf1.view_of())
+    assert sp1.verified_chain.len() == 2u64
+    assert sp1.verified_chain[0].view_of().eq(pki.leaf1.view_of())
+    assert sp1.verified_chain[1].view_of().eq(pki.ca1.view_of())
+    assert tickets1.len() == 1u64
+    let t_opt: Option<SessionTicket> = tickets1.try_remove(0u64)
+    let ticket: SessionTicket = match move t_opt {
+        .Some(t) => t,
+        .None => { rt_wipe_tickets(move tickets1); assert false; return }
+    }
+    rt_wipe_tickets(move tickets1)
+
+    let client_cfg2: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let server_cfg2 = rt_server_cfg(
+        pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)],
+        ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas.clone()),
+    )?
+    let listener2: TlsServer = TlsServer.from_config(move server_cfg2)?
+    let server_first2: ServerHandshake = listener2.handshake(rt_seed(83u8), RT_NOW)
+    listener2.close()
+    let secrets2: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+    let (tickets2, cp2, sp2, _w2) = rt_run_and_close(
+        move server_first2, client_cfg2, move secrets2, rt_seed(84u8), RT_NOW, 100000u64,
+        suite, group, true, false,
+    )?
+    assert cp2.did_resume && sp2.did_resume
+    assert cp2.scheme is .None && sp2.local_certificate.len() == 0u64
+    assert cp2.peer_certificates.len() == 1u64
+    assert cp2.peer_certificates[0].view_of().eq(pki.leaf.view_of())
+    assert sp2.peer_certificates.len() == 1u64
+    assert sp2.peer_certificates[0].view_of().eq(pki.leaf1.view_of())
+    assert sp2.verified_chain.len() == 2u64
+    assert sp2.verified_chain[0].view_of().eq(pki.leaf1.view_of())
+    assert sp2.verified_chain[1].view_of().eq(pki.ca1.view_of())
+    assert tickets2.len() == 1u64
+    rt_wipe_tickets(move tickets2)
+    ticket.wipe()
+}
+
+test "mTLS tightened policy NoClientCert -> RequireAndVerifyClientCert falls back to full" {
+    let pki: RtMtlsPki = rt_mtls_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+    let cli_cas: TrustStore = rt_store([pki.ca1.clone()])?
+
+    // Conn 1: NoClientCert, so the ticket carries an empty peer_certificates list.
+    let client_cfg1: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let server_cfg1 = rt_server_cfg(
+        pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)],
+        ClientAuth.NoClientCert, Option.None,
+    )?
+    let listener1: TlsServer = TlsServer.from_config(move server_cfg1)?
+    let server_first1: ServerHandshake = listener1.handshake(rt_seed(85u8), RT_NOW)
+    listener1.close()
+    let (tickets1, cp1, sp1, _w1) = rt_run_and_close(
+        move server_first1, client_cfg1, ClientSecrets.empty(), rt_seed(86u8), RT_NOW, 100000u64,
+        suite, group, false, false,
+    )?
+    assert sp1.peer_certificates.len() == 0u64 && sp1.verified_chain.len() == 0u64
+    let t_opt: Option<SessionTicket> = tickets1.try_remove(0u64)
+    let ticket: SessionTicket = match move t_opt {
+        .Some(t) => t,
+        .None => { rt_wipe_tickets(move tickets1); assert false; return }
+    }
+    rt_wipe_tickets(move tickets1)
+
+    // Conn 2: RequireAndVerifyClientCert rejects the empty-cert ticket; full handshake sends cert.
+    let client_cfg2: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let cli_id: ClientIdentity = rt_client_identity(pki.leaf1.view_of(), RT_CLI_LEAF1_KEY)?
+    let server_first2: ServerHandshake = try {
+        let server_cfg2 = rt_server_cfg(
+            pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)],
+            ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas.clone()),
+        )?
+        let listener2: TlsServer = TlsServer.from_config(move server_cfg2)?
+        let sf = listener2.handshake(rt_seed(87u8), RT_NOW)
+        listener2.close()
+        sf
+    } catch {
+        err => {
+            cli_id.wipe()
+            ticket.wipe()
+            fail err
+        }
+    }
+    let shared_id = SharedClientIdentity.from_identity(move cli_id)
+    let secrets2: ClientSecrets = ClientSecrets.with_identity_and_ticket(move shared_id, ticket.duplicate())
+    let (tickets2, cp2, sp2, wire2) = rt_run_and_close(
+        move server_first2, client_cfg2, move secrets2, rt_seed(88u8), RT_NOW, 100000u64,
+        suite, group, false, false,
+    )?
+    assert !cp2.did_resume && !sp2.did_resume
+    assert sp2.peer_certificates.len() == 1u64
+    assert sp2.peer_certificates[0].view_of().eq(pki.leaf1.view_of())
+    assert sp2.verified_chain.len() == 2u64
+    assert sp2.verified_chain[0].view_of().eq(pki.leaf1.view_of())
+    assert sp2.verified_chain[1].view_of().eq(pki.ca1.view_of())
+    let hellos: Vec<Vec<u8>> = rt_client_hellos(wire2.view_of())
+    assert hellos.len() == 1u64
+    assert rt_hello_ext_body(hellos[0].view_of(), 41u16) is .Some(_)
+    rt_wipe_tickets(move tickets2)
+    ticket.wipe()
+}
+
+test "mTLS expired client cert on resume falls back to a full cert check" {
+    let pki: RtMtlsPki = rt_mtls_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+    let cli_cas: TrustStore = rt_store([pki.ca1.clone()])?
+    let client_cfg1: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let cli_id: ClientIdentity = rt_client_identity(pki.leaf1.view_of(), RT_CLI_LEAF1_KEY)?
+    let server_first1: ServerHandshake = try {
+        let sc = rt_server_cfg(
+            pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)],
+            ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas.clone()),
+        )?
+        let l: TlsServer = TlsServer.from_config(move sc)?
+        let sf = l.handshake(rt_seed(89u8), RT_NOW)
+        l.close()
+        sf
+    } catch {
+        err => {
+            cli_id.wipe()
+            fail err
+        }
+    }
+    let shared_id = SharedClientIdentity.from_identity(move cli_id)
+    let secrets1: ClientSecrets = ClientSecrets.with_client_identity(move shared_id)
+    let (tickets1, cp1, sp1, _w1) = rt_run_and_close(
+        move server_first1, client_cfg1, move secrets1, rt_seed(90u8), RT_NOW, 100000u64,
+        suite, group, false, false,
+    )?
+    assert !cp1.did_resume && sp1.peer_certificates.len() == 1u64
+    let t_opt: Option<SessionTicket> = tickets1.try_remove(0u64)
+    let ticket: SessionTicket = match move t_opt {
+        .Some(t) => t,
+        .None => { rt_wipe_tickets(move tickets1); assert false; return }
+    }
+    rt_wipe_tickets(move tickets1)
+
+    // Client certificate notAfter is RT_NOW + 3600; the ticket stays valid for 7 days.
+    let future: std.time.Timestamp = std.time.Timestamp { ns: RT_NOW.ns + 3601i64 * 1000000000i64 }
+    let client_cfg2: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let server_cfg2 = rt_server_cfg(
+        pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)],
+        ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas.clone()),
+    )?
+    let listener2: TlsServer = TlsServer.from_config(move server_cfg2)?
+    let server_first2: ServerHandshake = listener2.handshake(rt_seed(91u8), future)
+    listener2.close()
+    let secrets2: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+    let rx_c = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let client_hs: TlsHandshake = try {
+        rt_client_start(client_cfg2, move secrets2, rt_seed(92u8), future, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_first2.abort()
+            ticket.wipe()
+            fail err
+        }
+    }
+    let so: RtServerOut = try {
+        rt_server_turn(move server_first2, tx_c.view_of(), 100000u64, mut rx_s, mut tx_s)?
+    } catch {
+        err => {
+            let _ = client_hs.abort()
+            ticket.wipe()
+            fail err
+        }
+    }
+    tx_c.clear()
+    let server_hs: ServerHandshake = match move so {
+        RtServerOut.Wait { hs } => hs
+        RtServerOut.Done { session, .. } => {
+            session.abort()
+            let _ = client_hs.abort()
+            ticket.wipe()
+            assert false
+            return
+        }
+    }
+    let server_flight: Vec<u8> = std.slice.to_vec(tx_s.view_of())
+    tx_s.clear()
+    let co: RtClientOut = try {
+        rt_client_turn(move client_hs, server_flight.view_of(), 100000u64, mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_hs.abort()
+            ticket.wipe()
+            fail err
+        }
+    }
+    match move co {
+        RtClientOut.Wait { hs } => {
+            let _ = hs.abort()
+            let _ = server_hs.abort()
+            ticket.wipe()
+            assert false
+        }
+        RtClientOut.Done { session: client_sess, peer: client_peer } => {
+            assert !client_peer.did_resume
+            assert client_peer.scheme is .Some(_)
+            assert client_peer.suite == suite
+            let got: Error = rt_server_error(move server_hs, tx_c.view_of(), 100000u64, mut rx_s, mut tx_s)
+            client_sess.abort()
+            assert got == Error.Protocol { rule: Rule.CertificateRequired, at: Phase.Finished }
+            ticket.wipe()
+        }
+    }
+}
+
+test "mTLS rotated client CA via NeedHelloDecision/with_config falls back to full" {
+    let pki: RtMtlsPki = rt_mtls_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+    let cli_cas1: TrustStore = rt_store([pki.ca1.clone()])?
+    let cli_cas2: TrustStore = rt_store([pki.ca2.clone()])?
+
+    // Conn 1 under CA1.
+    let client_cfg1: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let cli_id1: ClientIdentity = rt_client_identity(pki.leaf1.view_of(), RT_CLI_LEAF1_KEY)?
+    let server_first1: ServerHandshake = try {
+        let sc = rt_server_cfg(
+            pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)],
+            ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas1.clone()),
+        )?
+        let l: TlsServer = TlsServer.from_config(move sc)?
+        let sf = l.handshake(rt_seed(93u8), RT_NOW)
+        l.close()
+        sf
+    } catch {
+        err => {
+            cli_id1.wipe()
+            fail err
+        }
+    }
+    let shared1 = SharedClientIdentity.from_identity(move cli_id1)
+    let secrets1: ClientSecrets = ClientSecrets.with_client_identity(move shared1)
+    let (tickets1, cp1, sp1, _w1) = rt_run_and_close(
+        move server_first1, client_cfg1, move secrets1, rt_seed(94u8), RT_NOW, 100000u64,
+        suite, group, false, false,
+    )?
+    assert !cp1.did_resume && sp1.peer_certificates.len() == 1u64
+    let t_opt: Option<SessionTicket> = tickets1.try_remove(0u64)
+    let ticket: SessionTicket = match move t_opt {
+        .Some(t) => t,
+        .None => { rt_wipe_tickets(move tickets1); assert false; return }
+    }
+    rt_wipe_tickets(move tickets1)
+
+    // Conn 2: primary uses dynamic_hello; alt server trusts CA2 only. Client presents both the
+    // CA1 ticket and a CA2 client identity so the full fallback completes.
+    let client_cfg2: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let cli_id2: ClientIdentity = rt_client_identity(pki.leaf2.view_of(), RT_CLI_LEAF2_KEY)?
+    let primary_sf: ServerHandshake = try {
+        let psc = rt_server_cfg(
+            pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)],
+            ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas1.clone()),
+        )?
+        psc.dynamic_hello = true
+        let pl: TlsServer = TlsServer.from_config(move psc)?
+        let sf = pl.handshake(rt_seed(95u8), RT_NOW)
+        pl.close()
+        sf
+    } catch {
+        err => {
+            cli_id2.wipe()
+            ticket.wipe()
+            fail err
+        }
+    }
+    let alt_listener: TlsServer = try {
+        let asc = rt_server_cfg(
+            pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)],
+            ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas2.clone()),
+        )?
+        TlsServer.from_config(move asc)?
+    } catch {
+        err => {
+            let _ = primary_sf.abort()
+            cli_id2.wipe()
+            ticket.wipe()
+            fail err
+        }
+    }
+    let shared2 = SharedClientIdentity.from_identity(move cli_id2)
+    let secrets2: ClientSecrets = ClientSecrets.with_identity_and_ticket(move shared2, ticket.duplicate())
+    let rx_c = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let client_hs: TlsHandshake = try {
+        rt_client_start(client_cfg2, move secrets2, rt_seed(96u8), RT_NOW, mut tx_c)?
+    } catch {
+        err => {
+            let _ = primary_sf.abort()
+            alt_listener.close()
+            ticket.wipe()
+            fail err
+        }
+    }
+    let sp: ServerProgress = try {
+        rt_drive_server(move primary_sf, tx_c.view_of(), 100000u64, mut rx_s, mut tx_s)?
+    } catch {
+        err => {
+            let _ = client_hs.abort()
+            alt_listener.close()
+            ticket.wipe()
+            fail err
+        }
+    }
+    tx_c.clear()
+    let decision: ServerHelloDecision = match move sp {
+        ServerProgress.NeedHelloDecision { decision, .. } => decision
+        ServerProgress.NeedMore { hs } => {
+            let _ = hs.abort()
+            let _ = client_hs.abort()
+            alt_listener.close()
+            ticket.wipe()
+            assert false
+            return
+        }
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            let _ = client_hs.abort()
+            alt_listener.close()
+            ticket.wipe()
+            assert false
+            return
+        }
+    }
+    let resumed_hs: ServerHandshake = decision.with_config(alt_listener)
+    alt_listener.close()
+    let so2: RtServerOut = try {
+        rt_server_turn(move resumed_hs, [], 100000u64, mut rx_s, mut tx_s)?
+    } catch {
+        err => {
+            let _ = client_hs.abort()
+            ticket.wipe()
+            fail err
+        }
+    }
+    let server_hs: ServerHandshake = match move so2 {
+        RtServerOut.Wait { hs } => hs
+        RtServerOut.Done { session, .. } => {
+            session.abort()
+            let _ = client_hs.abort()
+            ticket.wipe()
+            assert false
+            return
+        }
+    }
+    let server_flight: Vec<u8> = std.slice.to_vec(tx_s.view_of())
+    tx_s.clear()
+    let co: RtClientOut = try {
+        rt_client_turn(move client_hs, server_flight.view_of(), 100000u64, mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_hs.abort()
+            ticket.wipe()
+            fail err
+        }
+    }
+    match move co {
+        RtClientOut.Wait { hs } => {
+            let _ = hs.abort()
+            let _ = server_hs.abort()
+            ticket.wipe()
+            assert false
+        }
+        RtClientOut.Done { session: client_sess, peer: client_peer } => {
+            let client_wire = std.bytes.Bytes.new()
+            let (client, client_peer, server, server_peer, tail, _wire) = try {
+                rt_finish_server(move server_hs, move client_sess, move client_peer, tx_c, mut rx_s, mut tx_s, mut client_wire, 100000u64)?
+            } catch {
+                err => {
+                    ticket.wipe()
+                    fail err
+                }
+            }
+            let tk_res: Result<Vec<SessionTicket>, Error> = try {
+                Result.Ok(rt_collect_tickets(mut client, tail)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            match move tk_res {
+                Result.Err(err) => {
+                    client.abort()
+                    server.abort()
+                    ticket.wipe()
+                    fail err
+                }
+                Result.Ok(tickets2) => {
+                    assert !client_peer.did_resume && !server_peer.did_resume
+                    let mtls_ok: bool = server_peer.peer_certificates.len() == 1u64
+                        && server_peer.peer_certificates[0].view_of().eq(pki.leaf2.view_of())
+                        && server_peer.verified_chain.len() == 2u64
+                        && server_peer.verified_chain[0].view_of().eq(pki.leaf2.view_of())
+                        && server_peer.verified_chain[1].view_of().eq(pki.ca2.view_of())
+                    let checked: bool = rt_check_resumed_and_close(
+                        move client, move server, client_peer, server_peer, suite, group, false,
+                    )?
+                    rt_wipe_tickets(move tickets2)
+                    ticket.wipe()
+                    assert mtls_ok && checked
+                }
+            }
+        }
+    }
+}
+
+test "resumed mTLS skips VerifyPeerCertificate and NeedClientCertificate but fires VerifyConnection" {
+    let pki: RtMtlsPki = rt_mtls_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+    let cli_cas: TrustStore = rt_store([pki.ca1.clone()])?
+
+    let client_cfg1: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    client_cfg1.custom_verify = true
+    client_cfg1.dynamic_client_cert = true
+    let server_cfg1 = rt_server_cfg(
+        pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)],
+        ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas.clone()),
+    )?
+    let listener1: TlsServer = TlsServer.from_config(move server_cfg1)?
+    let server_first1: ServerHandshake = listener1.handshake(rt_seed(101u8), RT_NOW)
+    listener1.close()
+    let rx_c = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let client_hs: TlsHandshake = try {
+        rt_client_start(client_cfg1, ClientSecrets.empty(), rt_seed(102u8), RT_NOW, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_first1.abort()
+            fail err
+        }
+    }
+    let so1: RtServerOut = try {
+        rt_server_turn(move server_first1, tx_c.view_of(), 100000u64, mut rx_s, mut tx_s)?
+    } catch {
+        err => {
+            let _ = client_hs.abort()
+            fail err
+        }
+    }
+    tx_c.clear()
+    let server_hs: ServerHandshake = match move so1 {
+        RtServerOut.Wait { hs } => hs
+        RtServerOut.Done { session, .. } => {
+            session.abort()
+            let _ = client_hs.abort()
+            assert false
+            return
+        }
+    }
+    let server_flight: Vec<u8> = std.slice.to_vec(tx_s.view_of())
+    tx_s.clear()
+    rx_c.push_bytes(server_flight.view_of())
+    let events: Vec<u8> = []
+    let p1: Progress = try {
+        client_hs.step(mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_hs.abort()
+            fail err
+        }
+    }
+    let c2: TlsHandshake = match p1 {
+        Progress.VerifyPeerCertificate { decision, raw_certs, verified_chain } => {
+            events.push(1u8)
+            assert raw_certs.len() == 1u64 && verified_chain.len() == 2u64
+            decision.accept()
+        }
+        other => {
+            rt_abort_progress(move other)
+            let _ = server_hs.abort()
+            assert false
+            return
+        }
+    }
+    let p2: Progress = try {
+        c2.step(mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_hs.abort()
+            fail err
+        }
+    }
+    let c3: TlsHandshake = match p2 {
+        Progress.VerifyConnection { decision, peer } => {
+            events.push(2u8)
+            assert !peer.did_resume && peer.scheme is .Some(_)
+            decision.accept()
+        }
+        other => {
+            rt_abort_progress(move other)
+            let _ = server_hs.abort()
+            assert false
+            return
+        }
+    }
+    let p3: Progress = try {
+        c3.step(mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_hs.abort()
+            fail err
+        }
+    }
+    let c4: TlsHandshake = match p3 {
+        Progress.NeedClientCertificate { decision, .. } => {
+            events.push(3u8)
+            let cli_id: ClientIdentity = try {
+                rt_client_identity(pki.leaf1.view_of(), RT_CLI_LEAF1_KEY)?
+            } catch {
+                err => {
+                    decision.abort()
+                    let _ = server_hs.abort()
+                    fail err
+                }
+            }
+            ClientCertDecision.send_identity(move decision, move cli_id)
+        }
+        other => {
+            rt_abort_progress(move other)
+            let _ = server_hs.abort()
+            assert false
+            return
+        }
+    }
+    let p4: Progress = try {
+        c4.step(mut rx_c, mut tx_c)?
+    } catch {
+        err => {
+            let _ = server_hs.abort()
+            fail err
+        }
+    }
+    let (client1, peer1): (Session, PeerInfo) = try {
+        let (sess, peer) = rt_extract_client_established(move p4)?
+        assert !peer.did_resume && peer.scheme is .Some(_)
+        (sess, peer)
+    } catch {
+        err => {
+            let _ = server_hs.abort()
+            fail err
+        }
+    }
+    assert events.len() == 3u64 && events[0] == 1u8 && events[1] == 2u8 && events[2] == 3u8
+    let client_wire = std.bytes.Bytes.new()
+    let (client1, _peer1, server1, server_peer1, tail1, _w1) = try {
+        rt_finish_server(move server_hs, move client1, move peer1, tx_c, mut rx_s, mut tx_s, mut client_wire, 100000u64)?
+    } catch {
+        err => {
+            fail err
+        }
+    }
+    assert server_peer1.peer_certificates.len() == 1u64
+    let tk1_res: Result<Vec<SessionTicket>, Error> = try {
+        Result.Ok(rt_collect_tickets(mut client1, tail1)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let tickets1: Vec<SessionTicket> = match move tk1_res {
+        Result.Ok(v) => {
+            client1.abort()
+            server1.abort()
+            v
+        }
+        Result.Err(err) => {
+            client1.abort()
+            server1.abort()
+            fail err
+        }
+    }
+    assert tickets1.len() == 1u64
+    let t_opt: Option<SessionTicket> = tickets1.try_remove(0u64)
+    let ticket: SessionTicket = match move t_opt {
+        .Some(t) => t,
+        .None => { rt_wipe_tickets(move tickets1); assert false; return }
+    }
+    rt_wipe_tickets(move tickets1)
+
+    // Conn 2: resumed handshake with the same hooks. Only VerifyConnection fires.
+    let client_cfg2: ClientConfig = client_cfg1.clone()
+    let server_cfg2 = rt_server_cfg(
+        pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)],
+        ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas.clone()),
+    )?
+    let listener2: TlsServer = TlsServer.from_config(move server_cfg2)?
+    let server_first2: ServerHandshake = listener2.handshake(rt_seed(103u8), RT_NOW)
+    listener2.close()
+    let secrets2: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+    let rx_c2 = std.bytes.Bytes.new()
+    let tx_c2 = std.bytes.Bytes.new()
+    let rx_s2 = std.bytes.Bytes.new()
+    let tx_s2 = std.bytes.Bytes.new()
+    let client_hs2: TlsHandshake = try {
+        rt_client_start(client_cfg2, move secrets2, rt_seed(104u8), RT_NOW, mut tx_c2)?
+    } catch {
+        err => {
+            let _ = server_first2.abort()
+            ticket.wipe()
+            fail err
+        }
+    }
+    let so2: RtServerOut = try {
+        rt_server_turn(move server_first2, tx_c2.view_of(), 100000u64, mut rx_s2, mut tx_s2)?
+    } catch {
+        err => {
+            let _ = client_hs2.abort()
+            ticket.wipe()
+            fail err
+        }
+    }
+    tx_c2.clear()
+    let server_hs2: ServerHandshake = match move so2 {
+        RtServerOut.Wait { hs } => hs
+        RtServerOut.Done { session, .. } => {
+            session.abort()
+            let _ = client_hs2.abort()
+            ticket.wipe()
+            assert false
+            return
+        }
+    }
+    let server_flight2: Vec<u8> = std.slice.to_vec(tx_s2.view_of())
+    tx_s2.clear()
+    rx_c2.push_bytes(server_flight2.view_of())
+    let events2: Vec<u8> = []
+    let q1: Progress = try {
+        client_hs2.step(mut rx_c2, mut tx_c2)?
+    } catch {
+        err => {
+            let _ = server_hs2.abort()
+            ticket.wipe()
+            fail err
+        }
+    }
+    let r1: TlsHandshake = match q1 {
+        Progress.VerifyConnection { decision, peer } => {
+            events2.push(2u8)
+            assert peer.did_resume && peer.scheme is .None
+            assert peer.peer_certificates.len() == 1u64
+            decision.accept()
+        }
+        other => {
+            rt_abort_progress(move other)
+            let _ = server_hs2.abort()
+            ticket.wipe()
+            assert false
+            return
+        }
+    }
+    let q2: Progress = try {
+        r1.step(mut rx_c2, mut tx_c2)?
+    } catch {
+        err => {
+            let _ = server_hs2.abort()
+            ticket.wipe()
+            fail err
+        }
+    }
+    let (client_sess2, peer2): (Session, PeerInfo) = try {
+        let (sess, peer) = rt_extract_client_established(move q2)?
+        assert peer.did_resume && peer.scheme is .None
+        (sess, peer)
+    } catch {
+        err => {
+            let _ = server_hs2.abort()
+            ticket.wipe()
+            fail err
+        }
+    }
+    assert events2.len() == 1u64 && events2[0] == 2u8
+    let client_wire2 = std.bytes.Bytes.new()
+    let (client2, client_peer2, server2, server_peer2, tail2, _w2) = try {
+        rt_finish_server(move server_hs2, move client_sess2, move peer2, tx_c2, mut rx_s2, mut tx_s2, mut client_wire2, 100000u64)?
+    } catch {
+        err => {
+            ticket.wipe()
+            fail err
+        }
+    }
+    let tk2_res: Result<Vec<SessionTicket>, Error> = try {
+        Result.Ok(rt_collect_tickets(mut client2, tail2)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match move tk2_res {
+        Result.Err(err) => {
+            client2.abort()
+            server2.abort()
+            ticket.wipe()
+            fail err
+        }
+        Result.Ok(tickets2) => {
+            assert server_peer2.did_resume && server_peer2.peer_certificates.len() == 1u64
+            assert server_peer2.verified_chain.len() == 2u64
+            let checked: bool = rt_check_resumed_and_close(
+                move client2, move server2, client_peer2, server_peer2, suite, group, true,
+            )?
+            rt_wipe_tickets(move tickets2)
+            ticket.wipe()
+            assert checked
+        }
+    }
+}
+
+test "allow_resumption false sends no psk_key_exchange_modes and queues no tickets" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+    let client_cfg: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], false)?
+    assert !client_cfg.allow_resumption
+    let server_cfg = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+    let listener: TlsServer = TlsServer.from_config(move server_cfg)?
+    let server_first: ServerHandshake = listener.handshake(rt_seed(111u8), RT_NOW)
+    listener.close()
+    let (client, cp, server, sp, tickets0, wire) = rt_exchange_full(
+        move server_first, client_cfg, ClientSecrets.empty(), rt_seed(112u8), RT_NOW, 100000u64,
+    )?
+    assert !cp.did_resume && !sp.did_resume
+    assert tickets0.len() == 0u64
+    let hellos: Vec<Vec<u8>> = rt_client_hellos(wire.view_of())
+    assert hellos.len() == 1u64
+    assert rt_hello_ext_body(hellos[0].view_of(), 45u16) is .None
+    assert rt_hello_ext_body(hellos[0].view_of(), 41u16) is .None
+
+    // Even a valid NST manually sealed to a non-resumption client is dropped, never queued.
+    let nst: Vec<u8> = rt_build_nst(3600u32, 0u32, [1, 2, 3, 4], [0xaa, 0xbb, 0xcc], [])
+    let sealed = std.bytes.Bytes.new()
+    rt_seal_raw(mut server, RecordKind.Handshake, nst.view_of(), mut sealed)
+    let plain = std.bytes.Bytes.new()
+    let opened: Opened = try {
+        rt_open_record(mut client, sealed.view_of(), mut plain)?
+    } catch {
+        err => {
+            client.abort()
+            server.abort()
+            rt_wipe_tickets(move tickets0)
+            fail err
+        }
+    }
+    assert opened == Opened.Handled
+    let queued: Vec<SessionTicket> = client.take_tickets()
+    assert queued.len() == 0u64
+    rt_wipe_tickets(move queued)
+    rt_wipe_tickets(move tickets0)
+    client.abort()
+    server.abort()
+}
+
+test "NewSessionTicket with lifetime 0 is ignored while a positive lifetime is queued" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+    let client_cfg: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let server_cfg = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [], ClientAuth.NoClientCert, Option.None)?
+    let listener: TlsServer = TlsServer.from_config(move server_cfg)?
+    let server_first: ServerHandshake = listener.handshake(rt_seed(113u8), RT_NOW)
+    listener.close()
+    let (client, _cp, server, _sp, tickets0, _wire) = rt_exchange_full(
+        move server_first, client_cfg, ClientSecrets.empty(), rt_seed(114u8), RT_NOW, 100000u64,
+    )?
+    assert tickets0.len() == 0u64
+    rt_wipe_tickets(move tickets0)
+    let plain = std.bytes.Bytes.new()
+    let nst0: Vec<u8> = rt_build_nst(0u32, 7u32, [9, 8, 7, 6], [0xaa, 0xbb], [])
+    let sealed0 = std.bytes.Bytes.new()
+    rt_seal_raw(mut server, RecordKind.Handshake, nst0.view_of(), mut sealed0)
+    let opened0: Opened = try {
+        rt_open_record(mut client, sealed0.view_of(), mut plain)?
+    } catch {
+        err => {
+            client.abort()
+            server.abort()
+            fail err
+        }
+    }
+    assert opened0 == Opened.Handled
+    let queued0: Vec<SessionTicket> = client.take_tickets()
+    assert queued0.len() == 0u64
+    rt_wipe_tickets(move queued0)
+    let nst1: Vec<u8> = rt_build_nst(60u32, 7u32, [5, 6, 7, 8], [0xcc, 0xdd], [])
+    let sealed1 = std.bytes.Bytes.new()
+    rt_seal_raw(mut server, RecordKind.Handshake, nst1.view_of(), mut sealed1)
+    let opened1: Opened = try {
+        rt_open_record(mut client, sealed1.view_of(), mut plain)?
+    } catch {
+        err => {
+            client.abort()
+            server.abort()
+            fail err
+        }
+    }
+    assert opened1 == Opened.Handled
+    let queued1: Vec<SessionTicket> = client.take_tickets()
+    assert queued1.len() == 1u64
+    assert queued1[0].lifetime_sec == 60u32
+    assert queued1[0].ticket.view_of().eq([0xcc, 0xdd])
+    rt_wipe_tickets(move queued1)
+    client.abort()
+    server.abort()
+}
+
+test "obfuscated_ticket_age wraps across u32::MAX without trapping" {
+    assert hs_wrapping_add_u32(0xffff_fff0u32, 0x20u32) == 0x10u32
+    assert hs_wrapping_add_u32(0xffff_ffffu32, 1u32) == 0u32
+    assert hs_wrapping_add_u32(0u32, 0u32) == 0u32
+    let pki: RtSrvPki = rt_srv_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+    let ticket: SessionTicket = rt_issue_ticket(
+        pki.root.view_of(), pki.leaf.view_of(), suite, group, [rt_tkey(1u8)],
+        ClientAuth.NoClientCert, Option.None, ClientSecrets.empty(), RT_NOW, RT_NOW,
+        rt_seed(115u8), rt_seed(116u8), 100000u64,
+    )?
+    let aged: SessionTicket = ticket.duplicate()
+    aged.age_add = 0xffff_fffeu32
+    let later: std.time.Timestamp = std.time.Timestamp { ns: RT_NOW.ns + 10_000_000i64 }
+    let client_cfg: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let server_cfg = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+    let listener: TlsServer = TlsServer.from_config(move server_cfg)?
+    let server_first: ServerHandshake = listener.handshake(rt_seed(117u8), RT_NOW)
+    listener.close()
+    let secrets: ClientSecrets = ClientSecrets.with_resume_ticket(aged.duplicate())
+    let (tickets, cp, sp, wire) = rt_run_and_close(
+        move server_first, client_cfg, move secrets, rt_seed(118u8), later, 100000u64,
+        suite, group, true, false,
+    )?
+    assert cp.did_resume && sp.did_resume
+    let hellos: Vec<Vec<u8>> = rt_client_hellos(wire.view_of())
+    assert hellos.len() == 1u64
+    let binfo_opt: Option<RtBinder> = rt_binder_info(hellos[0].view_of())
+    let age_ok: bool = match binfo_opt {
+        .Some(b) => b.age == 8u32
+        .None => false
+    }
+    assert age_ok
+    rt_wipe_tickets(move tickets)
+    aged.wipe()
+    ticket.wipe()
+}
+
+test "NST queue cap keeps only the newest 8 tickets and evicts the oldest 2" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let suite: CipherSuite = CipherSuite.Aes128GcmSha256
+    let group: Group = Group.X25519
+    let client_cfg: ClientConfig = rt_client_cfg(pki.root.view_of(), "example.test", [suite], [group], true)?
+    let server_cfg = rt_server_cfg(pki.leaf.view_of(), "example.test", [suite], [group], [], ClientAuth.NoClientCert, Option.None)?
+    let listener: TlsServer = TlsServer.from_config(move server_cfg)?
+    let server_first: ServerHandshake = listener.handshake(rt_seed(119u8), RT_NOW)
+    listener.close()
+    let (client, _cp, server, _sp, tickets0, _wire) = rt_exchange_full(
+        move server_first, client_cfg, ClientSecrets.empty(), rt_seed(120u8), RT_NOW, 100000u64,
+    )?
+    assert tickets0.len() == 0u64
+    rt_wipe_tickets(move tickets0)
+    assert TICKET_QUEUE_CAP == 8u64
+    let feed_ok: bool = try {
+        let all_ok: bool = true
+        for i in 0..10u64 {
+            let tag: u8 = i.to_u8()
+            let nonce: [u8] = [tag]
+            let tb: Vec<u8> = [0x10u8 + tag, tag, 0xaa]
+            let nst: Vec<u8> = rt_build_nst(3600u32, i.to_u32(), nonce, tb.view_of(), [])
+            let sealed = std.bytes.Bytes.new()
+            rt_seal_raw(mut server, RecordKind.Handshake, nst.view_of(), mut sealed)
+            let plain = std.bytes.Bytes.new()
+            let opened: Opened = rt_open_record(mut client, sealed.view_of(), mut plain)?
+            if opened != Opened.Handled { all_ok = false }
+        }
+        all_ok
+    } catch {
+        err => {
+            client.abort()
+            server.abort()
+            fail err
+        }
+    }
+    assert feed_ok
+    let tickets: Vec<SessionTicket> = client.take_tickets()
+    assert tickets.len() == 8u64
+    for i in 0..8u64 {
+        assert tickets[i].ticket[0] == 0x12u8 + i.to_u8()
+        assert tickets[i].ticket[1] == 2u8 + i.to_u8()
+        assert tickets[i].psk.len() == 32u64
+        assert tickets[i].suite == suite
+    }
+    rt_wipe_tickets(move tickets)
+    client.abort()
+    server.abort()
+}
+
+test "ClientSessionCache supports LRU, expiry eviction, remove, clear, share and close" {
+    assert DEFAULT_SESSION_CACHE_CAP == 64u64
+    let at0: std.time.Timestamp = std.time.Timestamp { ns: 0i64 }
+    let at5: std.time.Timestamp = std.time.Timestamp { ns: 5_000_000_000i64 }
+    let at10: std.time.Timestamp = std.time.Timestamp { ns: 10_000_000_000i64 }
+    let at20: std.time.Timestamp = std.time.Timestamp { ns: 20_000_000_000i64 }
+
+    let cache: ClientSessionCache = ClientSessionCache.new(2u64)
+    let ta: SessionTicket = rt_make_ticket(1u8, CipherSuite.Aes128GcmSha256, 0i64, 60u32)
+    cache.put("a", move ta)
+    let tb: SessionTicket = rt_make_ticket(2u8, CipherSuite.Aes128GcmSha256, 0i64, 60u32)
+    cache.put("b", move tb)
+    assert cache.len() == 2u64
+    let ga_opt: Option<SessionTicket> = cache.get("a", at0)
+    let ga_ok: bool = match move ga_opt {
+        .Some(t) => { let ok = t.ticket[0] == 1u8; t.wipe(); ok }
+        .None => false
+    }
+    assert ga_ok
+    let tc: SessionTicket = rt_make_ticket(3u8, CipherSuite.Aes128GcmSha256, 0i64, 60u32)
+    cache.put("c", move tc)
+    assert cache.len() == 2u64
+    let gb_opt: Option<SessionTicket> = cache.get("b", at0)
+    assert gb_opt is .None
+    let gc_opt: Option<SessionTicket> = cache.get("c", at0)
+    let gc_ok: bool = match move gc_opt {
+        .Some(t) => { let ok = t.ticket[0] == 3u8; t.wipe(); ok }
+        .None => false
+    }
+    assert gc_ok
+    let ta2: SessionTicket = rt_make_ticket(9u8, CipherSuite.Aes128GcmSha256, 0i64, 60u32)
+    cache.put("a", move ta2)
+    assert cache.len() == 2u64
+    let ga2_opt: Option<SessionTicket> = cache.get("a", at0)
+    let ga2_ok: bool = match move ga2_opt {
+        .Some(t) => { let ok = t.ticket[0] == 9u8; t.wipe(); ok }
+        .None => false
+    }
+    assert ga2_ok
+    cache.close()
+
+    let zero: ClientSessionCache = ClientSessionCache.new(0u64)
+    let tz: SessionTicket = rt_make_ticket(4u8, CipherSuite.Aes128GcmSha256, 0i64, 60u32)
+    zero.put("z", move tz)
+    assert zero.len() == 0u64
+    assert zero.get("z", at0) is .None
+    zero.close()
+
+    let exp: ClientSessionCache = ClientSessionCache.new(4u64)
+    let te: SessionTicket = rt_make_ticket(5u8, CipherSuite.Aes128GcmSha256, 0i64, 10u32)
+    exp.put("e", move te)
+    let ge5_opt: Option<SessionTicket> = exp.get("e", at5)
+    let ge5_ok: bool = match move ge5_opt {
+        .Some(t) => { let ok = t.ticket[0] == 5u8; t.wipe(); ok }
+        .None => false
+    }
+    assert ge5_ok
+    assert exp.get("e", at10) is .None
+    assert exp.len() == 0u64
+    let t0: SessionTicket = rt_make_ticket(6u8, CipherSuite.Aes128GcmSha256, 0i64, 0u32)
+    exp.put("zero-life", move t0)
+    assert exp.get("zero-life", at0) is .None
+    assert exp.len() == 0u64
+    let tf: SessionTicket = rt_make_ticket(7u8, CipherSuite.Aes128GcmSha256, 0i64, 10u32)
+    exp.put("future", move tf)
+    assert exp.get("future", at20) is .None
+    assert exp.len() == 0u64
+    let tx: SessionTicket = rt_make_ticket(8u8, CipherSuite.Aes128GcmSha256, 0i64, 60u32)
+    exp.put("x", move tx)
+    let ty: SessionTicket = rt_make_ticket(10u8, CipherSuite.Aes128GcmSha256, 0i64, 60u32)
+    exp.put("y", move ty)
+    assert exp.len() == 2u64
+    exp.remove("x")
+    assert exp.len() == 1u64
+    assert exp.get("x", at0) is .None
+    exp.clear()
+    assert exp.len() == 0u64
+    assert exp.get("y", at0) is .None
+    exp.close()
+
+    let shared_base: ClientSessionCache = ClientSessionCache.new(2u64)
+    let shared_other: ClientSessionCache = ClientSessionCache.share(shared_base)
+    let ts1: SessionTicket = rt_make_ticket(11u8, CipherSuite.Aes128GcmSha256, 0i64, 60u32)
+    shared_base.put("s1", move ts1)
+    let gs1_opt: Option<SessionTicket> = shared_other.get("s1", at0)
+    let gs1_ok: bool = match move gs1_opt {
+        .Some(t) => { let ok = t.ticket[0] == 11u8; t.wipe(); ok }
+        .None => false
+    }
+    assert gs1_ok
+    shared_other.remove("s1")
+    assert shared_base.len() == 0u64
+    let ts2: SessionTicket = rt_make_ticket(12u8, CipherSuite.Aes128GcmSha256, 0i64, 60u32)
+    shared_other.put("s2", move ts2)
+    let gs2_opt: Option<SessionTicket> = shared_base.get("s2", at0)
+    let gs2_ok: bool = match move gs2_opt {
+        .Some(t) => { let ok = t.ticket[0] == 12u8; t.wipe(); ok }
+        .None => false
+    }
+    assert gs2_ok
+    shared_base.clear()
+    assert shared_other.len() == 0u64
+    shared_other.close()
+    shared_base.close()
+
+    let def: ClientSessionCache = ClientSessionCache.default()
+    assert def.len() == 0u64
+    def.close()
+}
+
+priv fn rt_gen_bytes(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let s: u64 = seed ^ 0xd1b5_4a32_d192_ed03u64
+    for i in 0..len {
+        s = s.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        out.push(((s >> 56) ^ i).to_u8())
+    }
+    out
+}
+
+priv fn rt_gen_label(len: u64, seed: u64) -> str {
+    let out: str = ""
+    let s: u64 = seed ^ 0x9e37_79b9_7f4a_7c15u64
+    for _ in 0..len {
+        s = s.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        out.push_byte((97u64 + ((s >> 33) % 26u64)).to_u8())
+    }
+    out
+}
+
+priv fn rt_state_eq(a: SessionState, b: SessionState) -> bool {
+    if a.suite != b.suite || a.sni != b.sni || a.created_at_sec != b.created_at_sec
+        || a.lifetime_sec != b.lifetime_sec || a.age_add != b.age_add {
+        return false
+    }
+    if !a.psk.view_of().eq(b.psk.view_of()) { return false }
+    if a.peer_certificates.len() != b.peer_certificates.len() { return false }
+    for i in 0..a.peer_certificates.len() {
+        if !a.peer_certificates[i].view_of().eq(b.peer_certificates[i].view_of()) { return false }
+    }
+    true
+}
+
+test "property: SessionState encode/wrap/unwrap/decode round-trip and bit-flip tamper rejection" {
+    let proof: verify.Proof<()> = verify.check(
+        name: "session_state_roundtrip_tamper",
+        seed: 0x8446_0005_7a11_c0deu64,
+        trials: 48u64,
+        shrink_replays: 96u64,
+    ) { mut t =>
+        let suite: CipherSuite = SUITES[t.pick(3u64)]
+        let sni_len: u64 = t.uint_span(0u64, 80u64)
+        let sni: str = rt_gen_label(sni_len, t.uint_span(0u64, std.u64.MAX))
+        let created_at_sec: i64 = t.uint_span(0u64, 2_000_000_000u64).to_i64()
+        let lifetime_sec: u32 = t.uint_span(1u64, TICKET_MAX_LIFETIME_SEC.to_u64()).to_u32()
+        let age_add: u32 = t.uint_span(0u64, 0xffff_ffffu64).to_u32()
+        let psk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(suite.hash().len())
+        let psk_bytes: Vec<u8> = rt_gen_bytes(suite.hash().len(), t.uint_span(0u64, std.u64.MAX))
+        psk.push_bytes(psk_bytes.view_of())
+        let cert_count: u64 = t.pick(4u64)
+        let certs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(cert_count)
+        for _ in 0..cert_count {
+            let clen: u64 = t.uint_span(0u64, 64u64)
+            certs.push(rt_gen_bytes(clen, t.uint_span(0u64, std.u64.MAX)))
+        }
+        let state: SessionState = SessionState {
+            suite,
+            sni,
+            created_at_sec,
+            lifetime_sec,
+            age_add,
+            psk,
+            peer_certificates: certs,
+        }
+        let encoded = std.bytes.Bytes.new()
+        if !SessionState.encode(state, mut encoded) {
+            t.show("stage", "encode_false")
+            state.wipe()
+            return false
+        }
+        let dec_opt: Option<SessionState> = SessionState.decode(encoded.view_of())
+        let dec_ok: bool = match move dec_opt {
+            .Some(d) => {
+                let same: bool = rt_state_eq(state, d)
+                if !same { t.show("stage", "decode_mismatch") }
+                d.wipe()
+                same
+            }
+            .None => {
+                t.show("stage", "decode_none")
+                false
+            }
+        }
+        if !dec_ok {
+            state.wipe()
+            return false
+        }
+        // Truncated and trailing-byte plaintexts must be rejected.
+        if encoded.len() > 0u64 && SessionState.decode(encoded.view_of()[0..encoded.len() - 1u64]) is .Some(_) {
+            t.show("stage", "truncation_accepted")
+            state.wipe()
+            return false
+        }
+        let trailing = std.bytes.Bytes.new()
+        trailing.push_bytes(encoded.view_of())
+        trailing.push_byte(0u8)
+        if SessionState.decode(trailing.view_of()) is .Some(_) {
+            t.show("stage", "trailing_accepted")
+            state.wipe()
+            return false
+        }
+        let key_bytes: [u8; 32] = array32(rt_gen_bytes(32u64, t.uint_span(0u64, std.u64.MAX)).view_of())
+        let salt_bytes: [u8; 16] = {
+            let sb: Vec<u8> = rt_gen_bytes(16u64, t.uint_span(0u64, std.u64.MAX))
+            let out: [u8; 16] = [0; 16]
+            for i in 0..16u64 { out[i] = sb[i] }
+            out
+        }
+        let envelope = std.bytes.Bytes.new()
+        if !wrap_session(TicketKey.from_bytes(key_bytes), salt_bytes, state, mut envelope) {
+            t.show("stage", "wrap_false")
+            state.wipe()
+            return false
+        }
+        let unwrapped: Option<SessionState> = unwrap_session([TicketKey.from_bytes(key_bytes)], envelope.view_of())
+        let round_ok: bool = match move unwrapped {
+            .Some(u) => {
+                let same: bool = rt_state_eq(state, u)
+                if !same { t.show("stage", "unwrap_mismatch") }
+                u.wipe()
+                same
+            }
+            .None => {
+                t.show("stage", "unwrap_none")
+                false
+            }
+        }
+        let wrong_key: [u8; 32] = key_bytes
+        wrong_key[0] = wrong_key[0] ^ 0x01u8
+        let wrong_ok: bool = unwrap_session([TicketKey.from_bytes(wrong_key)], envelope.view_of()) is .None
+        if !wrong_ok { t.show("stage", "wrong_key_opened") }
+        let tampered: Vec<u8> = std.slice.to_vec(envelope.view_of())
+        let pos: u64 = t.uint_span(0u64, tampered.len() - 1u64)
+        let bit: u8 = t.pick(8u64).to_u8()
+        tampered[pos] = tampered[pos] ^ (1u8 << bit)
+        let tamper_ok: bool = unwrap_session([TicketKey.from_bytes(key_bytes)], tampered.view_of()) is .None
+        if !tamper_ok { t.show("stage", "tamper_opened") }
+        state.wipe()
+        if !(round_ok && wrong_ok && tamper_ok) {
+            return false
+        }
+        true
+    }
+    proof.assert_ok()
+}
+
+priv fn rt_prop_trial(
+    root: [u8],
+    leaf: [u8],
+    leaf_other: [u8],
+    suite: CipherSuite,
+    group: Group,
+    key_rotation: bool,
+    ticket_tamper: bool,
+    sni_match: bool,
+    hrr: bool,
+) -> bool {
+    let client_cfg1: ClientConfig = try {
+        rt_client_cfg(root, "example.test", [suite], [group], true)?
+    } catch {
+        CertRejected { .. } => return false
+    }
+    let server_first1: ServerHandshake = try {
+        let sc = rt_server_cfg(leaf, "example.test", [suite], [group], [rt_tkey(1u8)], ClientAuth.NoClientCert, Option.None)?
+        let l: TlsServer = TlsServer.from_config(move sc)?
+        let sf = l.handshake(rt_seed(131u8), RT_NOW)
+        l.close()
+        sf
+    } catch {
+        ServerConfigError.EmptyChain | ServerConfigError.ChainTooLarge | ServerConfigError.BadPem | ServerConfigError.EncryptedKey | ServerConfigError.UnsupportedKey | ServerConfigError.KeyMismatch | ServerConfigError.BadChain { .. } | ServerConfigError.BadFallback | ServerConfigError.BadName => return false
+    }
+    let (tickets1, cp1, sp1, _wire1) = try {
+        rt_run_and_close(
+            move server_first1, client_cfg1, ClientSecrets.empty(), rt_seed(132u8), RT_NOW, 100000u64,
+            suite, group, false, false,
+        )?
+    } catch {
+        Error.Cert { .. } | Error.Alert { .. } | Error.Protocol { .. } | Error.Truncated { .. } | Error.Io { .. } => return false
+    }
+    if tickets1.len() != 1u64 { rt_wipe_tickets(move tickets1); return false }
+    let t_opt: Option<SessionTicket> = tickets1.try_remove(0u64)
+    let ticket: SessionTicket = match move t_opt {
+        .Some(t) => t
+        .None => { rt_wipe_tickets(move tickets1); return false }
+    }
+    rt_wipe_tickets(move tickets1)
+    if cp1.did_resume || sp1.did_resume || !(cp1.scheme is .Some(_)) || sp1.local_certificate.len() == 0u64 {
+        ticket.wipe()
+        return false
+    }
+    if ticket_tamper {
+        let last: u64 = ticket.ticket.len() - 1u64
+        ticket.ticket[last] = ticket.ticket[last] ^ 0x01u8
+    }
+    let host: str = if sni_match { "example.test" } else { "other.example.com" }
+    let other_group: Group = if group == Group.X25519 { Group.Secp256r1 } else { Group.X25519 }
+    let cgroups: Vec<Group> = []
+    if hrr { cgroups.push(other_group) }
+    cgroups.push(group)
+    let client_cfg2: ClientConfig = try {
+        rt_client_cfg(root, host, [suite], cgroups, true)?
+    } catch {
+        CertRejected { .. } => { ticket.wipe(); return false }
+    }
+    let server_first2: ServerHandshake = try {
+        let sc = if sni_match {
+            let ks: Vec<TicketKey> = [rt_tkey(2u8)]
+            if !key_rotation { ks.push(rt_tkey(1u8)) }
+            rt_server_cfg(leaf, host, [suite], [group], ks, ClientAuth.NoClientCert, Option.None)?
+        } else {
+            let ks: Vec<TicketKey> = [rt_tkey(2u8)]
+            if !key_rotation { ks.push(rt_tkey(1u8)) }
+            rt_server_cfg_with_key(leaf_other, host, RT_OTHER_LEAF_KEY, [suite], [group], ks, ClientAuth.NoClientCert, Option.None)?
+        }
+        let l2: TlsServer = TlsServer.from_config(move sc)?
+        let sf2 = l2.handshake(rt_seed(133u8), RT_NOW)
+        l2.close()
+        sf2
+    } catch {
+        ServerConfigError.EmptyChain | ServerConfigError.ChainTooLarge | ServerConfigError.BadPem | ServerConfigError.EncryptedKey | ServerConfigError.UnsupportedKey | ServerConfigError.KeyMismatch | ServerConfigError.BadChain { .. } | ServerConfigError.BadFallback | ServerConfigError.BadName => { ticket.wipe(); return false }
+    }
+    let secrets2: ClientSecrets = ClientSecrets.with_resume_ticket(ticket.duplicate())
+    let expect_resume: bool = sni_match && !key_rotation && !ticket_tamper
+    let conn2: Result<(Vec<SessionTicket>, PeerInfo, ServerPeer, Vec<u8>), Error> = try {
+        Result.Ok(rt_run_and_close(
+            move server_first2, client_cfg2, move secrets2, rt_seed(134u8), RT_NOW, 100000u64,
+            suite, group, expect_resume, hrr,
+        )?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match move conn2 {
+        Result.Err(_) => {
+            ticket.wipe()
+            false
+        }
+        Result.Ok((tickets2, cp2, sp2, wire2)) => {
+            let hellos: Vec<Vec<u8>> = rt_client_hellos(wire2.view_of())
+            let want_hellos: u64 = if hrr { 2u64 } else { 1u64 }
+            let hellos_ok: bool = hellos.len() == want_hellos
+            let cached_ok: bool = if expect_resume {
+                cp2.peer_certificates.len() == 1u64
+                    && cp2.peer_certificates[0].view_of().eq(leaf)
+                    && cp2.verified_chain.len() == 2u64
+                    && cp2.verified_chain[0].view_of().eq(leaf)
+                    && cp2.verified_chain[1].view_of().eq(root)
+            } else {
+                let leaf_ok: bool = if sni_match {
+                    sp2.local_certificate.len() == 1u64 && sp2.local_certificate[0].view_of().eq(leaf)
+                } else {
+                    sp2.local_certificate.len() == 1u64 && sp2.local_certificate[0].view_of().eq(leaf_other)
+                }
+                let sni_ok: bool = match sp2.sni {
+                    .Some(s) => s == host
+                    .None => false
+                }
+                leaf_ok && sni_ok && sp2.verified_chain.len() == 0u64
+            }
+            rt_wipe_tickets(move tickets2)
+            ticket.wipe()
+            hellos_ok && cached_ok
+        }
+    }
+}
+
+test "property: end-to-end resumption across suite, group, rotation, tamper, SNI and HRR" {
+    let pki: RtSrvPki = rt_srv_pki()?
+    let proof: verify.Proof<()> = verify.check(
+        name: "resumption_end_to_end_matrix",
+        seed: 0x8446_0005_2e50_c7a1u64,
+        trials: 24u64,
+        shrink_replays: 32u64,
+    ) { mut t =>
+        let suite: CipherSuite = SUITES[t.pick(3u64)]
+        let group: Group = match t.pick(3u64) {
+            0u64 => Group.X25519
+            1u64 => Group.Secp256r1
+            _ => Group.X25519MLKEM768
+        }
+        let key_rotation: bool = t.pick(2u64) == 1u64
+        let ticket_tamper: bool = t.pick(2u64) == 1u64
+        let sni_match: bool = t.pick(2u64) == 0u64
+        let hrr: bool = t.pick(2u64) == 1u64
+        let ok: bool = rt_prop_trial(
+            pki.root.view_of(), pki.leaf.view_of(), pki.leaf_other.view_of(),
+            suite, group, key_rotation, ticket_tamper, sni_match, hrr,
+        )
+        if !ok {
+            t.show("key_rotation", if key_rotation { 1u64 } else { 0u64 })
+            t.show("ticket_tamper", if ticket_tamper { 1u64 } else { 0u64 })
+            t.show("sni_match", if sni_match { 1u64 } else { 0u64 })
+            t.show("hrr", if hrr { 1u64 } else { 0u64 })
+        }
+        ok
+    }
+    proof.assert_ok()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_budget_verify_binder(hash: HashAlg, binder_key: [u8], trunc_hash: [u8], offered: [u8]) -> bool {
+    hs_verify_binder_ct(hash, binder_key, trunc_hash, offered)
+}
+
+test "zero-alloc hs_verify_binder_ct matches and rejects for SHA-256 and SHA-384" {
+    let key256: [u8; 32] = [0x11; 32]
+    let trunc256: [u8; 32] = [0x22; 32]
+    let bind256: [u8; 48] = [0; 48]
+    finished_mac(HashAlg.Sha256, key256, trunc256, mut bind256[0..32])
+    let offered256: [u8] = bind256[0..32]
+    assert rt_budget_verify_binder(HashAlg.Sha256, key256, trunc256, offered256)
+    let bad256: [u8; 32] = [0; 32]
+    for i in 0..32u64 { bad256[i] = bind256[i] }
+    bad256[0] = bad256[0] ^ 0x01u8
+    let bad_offered256: [u8] = bad256[0..32]
+    assert !rt_budget_verify_binder(HashAlg.Sha256, key256, trunc256, bad_offered256)
+    let short256: [u8] = bind256[0..31]
+    assert !rt_budget_verify_binder(HashAlg.Sha256, key256, trunc256, short256)
+
+    let key384: [u8; 48] = [0x33; 48]
+    let trunc384: [u8; 48] = [0x44; 48]
+    let bind384: [u8; 48] = [0; 48]
+    finished_mac(HashAlg.Sha384, key384, trunc384, mut bind384[0..48])
+    let offered384: [u8] = bind384[0..48]
+    assert rt_budget_verify_binder(HashAlg.Sha384, key384, trunc384, offered384)
+    let bad384: [u8; 48] = [0; 48]
+    for i in 0..48u64 { bad384[i] = bind384[i] }
+    bad384[47] = bad384[47] ^ 0x80u8
+    let bad_offered384: [u8] = bad384[0..48]
+    assert !rt_budget_verify_binder(HashAlg.Sha384, key384, trunc384, bad_offered384)
+    let short384: [u8] = bind384[0..47]
+    assert !rt_budget_verify_binder(HashAlg.Sha384, key384, trunc384, short384)
+}
+
+priv fn rt_push_ext(mut out: Vec<u8>, ty: u16, body: [u8]) {
+    rt_push_u16(mut out, ty.to_u64())
+    rt_push_u16(mut out, body.len)
+    for b in body { out.push(b) }
+}
+
+priv fn rt_sh_msg(session_id: [u8; 32], random: [u8; 32], exts: [u8]) -> Vec<u8> {
+    let msg: Vec<u8> = []
+    msg.push(HS_SERVER_HELLO)
+    rt_push_u24(mut msg, 0u64) // placeholder length at index 1..4
+    rt_push_u16(mut msg, HS_LEGACY_VERSION.to_u64())
+    for b in random { msg.push(b) }
+    msg.push(session_id.len.to_u8())
+    for b in session_id { msg.push(b) }
+    rt_push_u16(mut msg, CipherSuite.Aes128GcmSha256.code().to_u64())
+    msg.push(0u8)
+    rt_push_u16(mut msg, exts.len())
+    for b in exts { msg.push(b) }
+    let body_len: u64 = msg.len() - 4u64
+    msg[1] = (body_len >> 16).to_u8()
+    msg[2] = ((body_len >> 8) & 0xffu64).to_u8()
+    msg[3] = (body_len & 0xffu64).to_u8()
+    msg
+}
+
+test "hs_read_hello accepts ServerHello with pre_shared_key before key_share and supported_versions" {
+    let cfg: ClientConfig = ClientConfig {
+        server_name: ServerName.Dns { name: "example.test" },
+        roots: TrustStore.new(),
+        suites: [CipherSuite.Aes128GcmSha256],
+    }
+    let sid: [u8; 32] = [0x5a; 32]
+    let psk: Vec<u8> = []
+    rt_push_u16(mut psk, 0u64)
+    let ks: Vec<u8> = []
+    rt_push_u16(mut ks, 0x001du64)
+    rt_push_u16(mut ks, 2u64)
+    rt_push_u16(mut ks, 0u64)
+    let sv: Vec<u8> = []
+    rt_push_u16(mut sv, HS_TLS13.to_u64())
+    // BoringSSL sends pre_shared_key (41) ahead of key_share (51) and supported_versions (43).
+    let exts: Vec<u8> = []
+    rt_push_ext(mut exts, 41u16, psk.view_of())
+    rt_push_ext(mut exts, 51u16, ks.view_of())
+    rt_push_ext(mut exts, 43u16, sv.view_of())
+    let msg: Vec<u8> = rt_sh_msg(sid, [0x42; 32], exts.view_of())
+    let hs_cfg = hs_config(move cfg)
+    defer hs_release_config(move hs_cfg)
+    let ok: bool = try {
+        match hs_read_hello(hs_cfg, msg.view_of(), sid)? {
+            HsHello.ServerHello { suite, key_share, selected_psk } => {
+                suite == CipherSuite.Aes128GcmSha256
+                    && key_share is .Some(_)
+                    && selected_psk == Option.Some(0u16)
+            }
+            HsHello.RetryRequest { .. } => false
+        }
+    } catch { RuleBroken { .. } => false }
+    assert ok
+}
+
+test "hs_read_hello rejects pre_shared_key in a HelloRetryRequest" {
+    let cfg: ClientConfig = ClientConfig {
+        server_name: ServerName.Dns { name: "example.test" },
+        roots: TrustStore.new(),
+        suites: [CipherSuite.Aes128GcmSha256],
+    }
+    let sid: [u8; 32] = [0x5a; 32]
+    let hrr_exts: Vec<u8> = []
+    let sv: Vec<u8> = []
+    rt_push_u16(mut sv, HS_TLS13.to_u64())
+    rt_push_ext(mut hrr_exts, 43u16, sv.view_of())
+    let cookie: Vec<u8> = []
+    rt_push_u16(mut cookie, 3u64)
+    cookie.push(1u8)
+    cookie.push(2u8)
+    cookie.push(3u8)
+    rt_push_ext(mut hrr_exts, 44u16, cookie.view_of())
+    let psk: Vec<u8> = []
+    rt_push_u16(mut psk, 0u64)
+    rt_push_ext(mut hrr_exts, 41u16, psk.view_of())
+    let msg: Vec<u8> = rt_sh_msg(sid, HS_RETRY_RANDOM, hrr_exts.view_of())
+    let hs_cfg = hs_config(move cfg)
+    defer hs_release_config(move hs_cfg)
+    let rejected: bool = try {
+        let _ = hs_read_hello(hs_cfg, msg.view_of(), sid)?
+        false
+    } catch { RuleBroken { rule } => rule == Rule.IllegalParameter }
+    assert rejected
+}

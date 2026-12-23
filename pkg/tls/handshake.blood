@@ -15,6 +15,8 @@ priv struct HelloPlan {
     priv seed: [u8; 32]
     priv now: std.time.Timestamp
     priv secrets: ClientSecrets
+    /// A session ticket to offer in `pre_shared_key`, taking it out of `secrets`.
+    priv resume_ticket: Option<SessionTicket> = .None
 }
 
 /// A ClientHello that is out and unanswered.
@@ -42,6 +44,13 @@ priv struct HelloSent {
     priv ccs_sent: bool
     /// Records dropped in a row with no effect; see `HS_MAX_IDLE`.
     priv idle: u8
+    /// The resumption ticket offered in the current (second) ClientHello.
+    priv resume_ticket: Option<SessionTicket> = .None
+    /// Whether the current (second) ClientHello actually carried `pre_shared_key`.
+    priv offered_psk: bool = false
+    priv offered_psk_suite: Option<CipherSuite> = .None
+    /// Whether a ClientHello emitted `psk_key_exchange_modes`, preserved across HRR.
+    priv psk_modes_sent: bool = false
 }
 
 /// The protected part of a handshake: suite and keys fixed, the server's flight arriving. It
@@ -86,6 +95,13 @@ priv struct Flight {
     priv client_sign_seed: [u8; 32] = [0; 32]
     /// Whether `Progress.NeedClientCertificate` has already been yielded for this handshake.
     priv dynamic_cert_asked: bool = false
+    /// Whether this handshake resumed from a PSK ticket (no Certificate/CertificateVerify).
+    priv resumed: bool = false
+    /// Peer certificates cached from the resumption ticket.
+    priv cached_peer_certs: Vec<Vec<u8>> = []
+    /// Verified chain cached from the resumption ticket.
+    priv cached_verified_chain: Vec<Vec<u8>> = []
+    priv cached_not_after: i64 = 0
 }
 
 /// The verified leaf that CertificateVerify is checked under.
@@ -146,6 +162,18 @@ priv struct TrafficState {
     /// `read` to the next key epoch, so the request is sent at most once per read key.
     priv read_key_update_requested: bool = false
     priv idle: u8
+    /// resumption_master_secret (§7.1), in the first `suite.hash().len()` bytes.
+    priv resumption_secret: [u8; 48] = [0; 48]
+    priv has_resumption_master: bool = false
+    /// Client-role NewSessionTickets received after the handshake, drained by `take_tickets`.
+    priv ticket_queue: Vec<SessionTicket> = []
+    priv allow_resumption: bool = false
+    /// The established handshake's time, for ticket ages.
+    priv established_at_ns: i64 = 0
+    priv sni: str = ""
+    priv peer_certificates: Vec<Vec<u8>> = []
+    priv verified_chain: Vec<Vec<u8>> = []
+    priv peer_not_after: i64 = 0
 }
 
 /// At most this many records in a row may pass with nothing to show for them: in a handshake
@@ -1012,8 +1040,8 @@ priv fn hs_client_finish_kex(seed: [u8; 32], group: Group, server_share: [u8], m
 
 /// Appends the ClientHello handshake message (§4.1.2), header included, with key shares for
 /// every group in `groups` (in order) and, in a second hello, the `cookie` a HelloRetryRequest
-/// carried (empty for none). The bytes are fixed by the plan, so both hellos agree in
-/// everything else, as §4.1.2 requires:
+/// carried (empty for none). Offers no PSK; [[client_hello_with_psk]] is the ticket-carrying path.
+/// The bytes are fixed by the plan, so both hellos agree in everything else, as §4.1.2 requires:
 ///
 ///   01, uint24 length
 ///   legacy_version 03 03
@@ -1032,8 +1060,25 @@ priv fn hs_client_finish_kex(seed: [u8; 32], group: Group, server_share: [u8], m
 ///       ML-KEM encapsulation key in the group's wire order, or an ML-KEM-1024 encapsulation key
 ///     application_layer_protocol_negotiation (16), only when `cfg.alpn` is not empty:
 ///       uint16 list length, then each name led by its one-byte length (RFC 7301 §3.1)
+///     psk_key_exchange_modes (45), when `cfg.allow_resumption` or a ticket is offered: 01 01
 ///     cookie (44), only when `cookie` is not empty: uint16 length, `cookie` (§4.2.2)
+///     pre_shared_key (41), only when a ticket is offered, strictly last (§4.2.11)
 priv fn client_hello(plan: HelloPlan, groups: [Group], cookie: [u8], mut out: std.bytes.Bytes) {
+    let emit_modes: bool = plan.cfg.allow_resumption || plan.resume_ticket is .Some(_)
+    client_hello_with_psk(plan, groups, cookie, Option.None, "", emit_modes, mut out)
+}
+
+/// Appends a ClientHello that may offer `psk_ticket` with RFC 8446 §4.2.11 binders computed over
+/// `hrr_prefix || out[0..binders_offset]` when `hrr_prefix` names a HelloRetryRequest transcript.
+priv fn client_hello_with_psk(
+    plan: HelloPlan,
+    groups: [Group],
+    cookie: [u8],
+    psk_ticket: Option<SessionTicket>,
+    hrr_prefix: [u8],
+    emit_psk_modes: bool,
+    mut out: std.bytes.Bytes,
+) {
     out.push_byte(HS_CLIENT_HELLO)
     let body: u64 = hs_open_len(mut out, 3)
     push_be16(mut out, HS_LEGACY_VERSION)
@@ -1053,15 +1098,49 @@ priv fn client_hello(plan: HelloPlan, groups: [Group], cookie: [u8], mut out: st
     out.push_byte(1)
     out.push_byte(0)
     let exts: u64 = hs_open_len(mut out, 2)
-    hs_push_extensions(plan, groups, cookie, mut out)
+    let binder_meta: Option<(u64, u64)> = hs_push_extensions(plan, groups, cookie, psk_ticket, emit_psk_modes, mut out)
     hs_close_len(mut out, exts, 2)
     hs_close_len(mut out, body, 3)
+    if binder_meta is .Some(meta) {
+        if psk_ticket is .Some(t) {
+            let hash: HashAlg = t.suite.hash()
+            let n: u64 = hash.len()
+            let binders_offset: u64 = meta.0
+            let binder_pos: u64 = meta.1
+            let trunc_hash: [u8; 48] = [0; 48]
+            let binder_key: [u8; 48] = [0; 48]
+            let binder: [u8; 48] = [0; 48]
+            if hrr_prefix.len == 0 {
+                hash_into(hash, out.view_of()[0..binders_offset], mut trunc_hash[0..n])
+            } else {
+                let trunc: Sha2 = Sha2.new(hash)
+                trunc.update(hrr_prefix)
+                trunc.update(out.view_of()[0..binders_offset])
+                trunc.finish_into_wipe(mut trunc_hash[0..n])
+                tls.internal.disarm_sha2(move trunc)
+            }
+            hs_binder_key(hash, t.psk.view_of(), mut binder_key[0..n])
+            finished_mac(hash, binder_key[0..n], trunc_hash[0..n], mut binder[0..n])
+            for i in 0..n { out.set(binder_pos + i, binder[i]) }
+            zeroize_bytes(mut binder_key)
+            zeroize_bytes(mut trunc_hash)
+            zeroize_bytes(mut binder)
+        }
+    }
 }
 
-/// Appends the extensions of a ClientHello in the order `client_hello` gives, each as its type, a
-/// 16-bit length and its body (§4.2). A dual-share PQ hybrid hello reuses the first share's
+/// Appends the extensions of a ClientHello in the order `client_hello_with_psk` gives, each as its
+/// type, a 16-bit length and its body (§4.2), returning `(binders_offset, binder_pos)` when a
+/// `pre_shared_key` placeholder was written. A dual-share PQ hybrid hello reuses the first share's
 /// already-computed classical public key for its second entry, doing no extra scalar work.
-priv fn hs_push_extensions(plan: HelloPlan, share_groups: [Group], cookie: [u8], mut out: std.bytes.Bytes) {
+priv fn hs_push_extensions(
+    plan: HelloPlan,
+    share_groups: [Group],
+    cookie: [u8],
+    psk_ticket: Option<SessionTicket>,
+    emit_psk_modes: bool,
+    mut out: std.bytes.Bytes,
+) -> Option<(u64, u64)> {
     match plan.cfg.server_name {
         ServerName.Dns { name } => {
             let ext: u64 = hs_open_ext(mut out, HsExt.ServerName)
@@ -1153,6 +1232,14 @@ priv fn hs_push_extensions(plan: HelloPlan, share_groups: [Group], cookie: [u8],
         hs_close_len(mut out, names, 2)
         hs_close_len(mut out, alpn, 2)
     }
+    if emit_psk_modes {
+        let ext: u64 = hs_open_ext(mut out, HsExt.PskModes)
+        let modes: u64 = hs_open_len(mut out, 1)
+        // psk_dhe_ke (1).
+        out.push_byte(1u8)
+        hs_close_len(mut out, modes, 1)
+        hs_close_len(mut out, ext, 2)
+    }
     if cookie.len > 0 {
         let ext: u64 = hs_open_ext(mut out, HsExt.Cookie)
         let held: u64 = hs_open_len(mut out, 2)
@@ -1160,6 +1247,28 @@ priv fn hs_push_extensions(plan: HelloPlan, share_groups: [Group], cookie: [u8],
         hs_close_len(mut out, held, 2)
         hs_close_len(mut out, ext, 2)
     }
+    if psk_ticket is .Some(t) {
+        let hash: HashAlg = t.suite.hash()
+        let n: u64 = hash.len()
+        let ext: u64 = hs_open_ext(mut out, HsExt.PreSharedKey)
+        let ids: u64 = hs_open_len(mut out, 2)
+        let id: u64 = hs_open_len(mut out, 2)
+        out.push_bytes(t.ticket.view_of())
+        hs_close_len(mut out, id, 2)
+        let age: u32 = hs_wrapping_add_u32(hs_ticket_age_ms(t, plan.now), t.age_add)
+        out.push_u32_be(age)
+        hs_close_len(mut out, ids, 2)
+        let binders_offset: u64 = out.len()
+        let binders: u64 = hs_open_len(mut out, 2)
+        let binder_len: u64 = hs_open_len(mut out, 1)
+        let binder_pos: u64 = out.len()
+        for _ in 0..n { out.push_byte(0) }
+        hs_close_len(mut out, binder_len, 1)
+        hs_close_len(mut out, binders, 2)
+        hs_close_len(mut out, ext, 2)
+        return Option.Some((binders_offset, binder_pos))
+    }
+    Option.None
 }
 
 /// Whether `suite` is one `cfg` offers in ClientHello: any of `SUITES` when `cfg.suites` is empty,
@@ -1178,36 +1287,77 @@ priv fn hs_group_offered(cfg: ClientHandshakeConfig, group: Group) -> bool {
     false
 }
 
-/// Whether `cfg` yields a valid ClientHello carrying shares for `groups`: a `ServerName.Dns` is
-/// a non-empty DNS host of at most 253 bytes with no trailing dot (RFC 6066 §3, not an IP
-/// literal), every ALPN protocol is 1..=255 bytes (RFC 7301 §3.1), the total extensions fit in
-/// 16 bits (§4.1.2, budgeting the exact `key_share` size across `groups`), and the suite and
-/// group lists name nothing twice and fit their 16-bit lengths.
-priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, groups: [Group]) -> bool {
+/// Wrapping 32-bit unsigned addition, for RFC 8446 §4.2.11.1 obfuscated_ticket_age.
+priv fn hs_wrapping_add_u32(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 0xffff_ffffu64).to_u32()
+}
+
+/// How old a ticket is at `now`, in milliseconds, clamped to `u32::MAX` without trapping overflow.
+priv fn hs_ticket_age_ms(t: SessionTicket, now: std.time.Timestamp) -> u32 {
+    if now.ns <= t.received_at_ns { return 0u32 }
+    let delta: i64 = try {
+        now.ns.checked_sub(t.received_at_ns)?
+    } catch {
+        std.Overflow {} => return 0xffff_ffffu32
+    }
+    let ms: i64 = delta / 1_000_000i64
+    if ms > 0xffff_ffffi64 { 0xffff_ffffu32 } else { ms.to_u32() }
+}
+
+/// Whether `t` may be offered in a ClientHello for `cfg` at `now`, with optional HRR suite.
+priv fn hs_ticket_usable(cfg: ClientHandshakeConfig, t: SessionTicket, now: std.time.Timestamp, hrr_suite: Option<CipherSuite>) -> bool {
+    if !hs_suite_offered(cfg, t.suite) { return false }
+    if hrr_suite is .Some(s) {
+        if s.hash() != t.suite.hash() { return false }
+    }
+    if t.sni != ticket_sni_string(cfg.server_name) { return false }
+    if t.is_expired(now) { return false }
+    if t.psk.len() != t.suite.hash().len() { return false }
+    if t.ticket.len() == 0 || t.ticket.len() > 16384u64 { return false }
+    true
+}
+
+/// Bytes of the RFC 8446 §4.2.11 `pre_shared_key` extension for one identity and binder.
+priv fn hs_psk_ext_len(ticket_len: u64, hash_len: u64) -> u64 {
+    15u64 + ticket_len + hash_len
+}
+
+/// Wipes and removes any ticket in `slot`, leaving `.None`.
+priv fn hs_wipe_opt_ticket(mut slot: Option<SessionTicket>) {
+    let old: Option<SessionTicket> = std.mem.replace<Option<SessionTicket>>(mut slot, Option.None)
+    match move old {
+        .Some(t) => t.wipe()
+        .None => ()
+    }
+}
+
+/// Base extension bytes of a ClientHello (sni, versions, groups, signatures, key_share, alpn),
+/// or `None` when `cfg` is invalid for `groups`.
+priv fn hs_cfg_ext_base(cfg: ClientHandshakeConfig, groups: [Group]) -> Option<u64> {
     let suite_count: u64 = if cfg.suites.len() == 0 { SUITES.len } else { cfg.suites.len() }
-    if suite_count > 0x7fff { return false }
+    if suite_count > 0x7fff { return Option.None }
     for i in 0..cfg.suites.len() {
-        for j in 0..i { if cfg.suites[i] == cfg.suites[j] { return false } }
+        for j in 0..i { if cfg.suites[i] == cfg.suites[j] { return Option.None } }
     }
     let group_count: u64 = if cfg.groups.len() == 0 { GROUPS.len } else { cfg.groups.len() }
-    if group_count > 0x7fff { return false }
+    if group_count > 0x7fff { return Option.None }
     for i in 0..cfg.groups.len() {
-        for j in 0..i { if cfg.groups[i] == cfg.groups[j] { return false } }
+        for j in 0..i { if cfg.groups[i] == cfg.groups[j] { return Option.None } }
     }
     let key_share_len: u64 = 6
     for g in groups {
         let entry: u64 = 4 + g.client_share_len()
-        if entry > 0xffff - key_share_len { return false }
+        if entry > 0xffff - key_share_len { return Option.None }
         key_share_len += entry
     }
     let sni_ext: u64 = match cfg.server_name {
         ServerName.Dns { name } => {
             let raw: [u8] = name
-            if raw.len == 0 || raw.len > 253 || raw[raw.len - 1] == 0x2e { return false }
+            if raw.len == 0 || raw.len > 253 || raw[raw.len - 1] == 0x2e { return Option.None }
             let ok: bool = try {
                 ServerName.parse(name)? is ServerName.Dns
             } catch { BadServerName { .. } => false }
-            if !ok { return false }
+            if !ok { return Option.None }
             9 + raw.len
         }
         ServerName.Ip4 { .. } => 0
@@ -1219,18 +1369,49 @@ priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, groups: [Group]) -> bool {
         let list: u64 = 0
         for proto in cfg.alpn {
             let raw: [u8] = proto
-            if raw.len == 0 || raw.len > 255 { return false }
+            if raw.len == 0 || raw.len > 255 { return Option.None }
             let entry: u64 = 1 + raw.len
-            if entry > 0xfffd - list { return false }
+            if entry > 0xfffd - list { return Option.None }
             list = list + entry
         }
         6 + list
     }
     let scheme_count: u64 = if cfg.sig_schemes.len() == 0 { SIG_SCHEMES.len } else { cfg.sig_schemes.len() }
     let cert_only_bytes: u64 = 2 * SIG_CERT_ONLY.len
-    if scheme_count > (0xfff9 - cert_only_bytes) / 2 { return false }
+    if scheme_count > (0xfff9 - cert_only_bytes) / 2 { return Option.None }
     let fixed: u64 = 7 + (6 + 2 * group_count) + (6 + 2 * (scheme_count + SIG_CERT_ONLY.len)) + key_share_len
-    sni_ext + fixed + alpn_ext <= 0xffff
+    let total: u64 = sni_ext + fixed + alpn_ext
+    if total > 0xffff { return Option.None }
+    Option.Some(total)
+}
+
+/// Whether `cfg` yields a valid ClientHello carrying shares for `groups`, budgeting
+/// `psk_key_exchange_modes` when `cfg.allow_resumption` is set.
+priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, groups: [Group]) -> bool {
+    let extra: u64 = if cfg.allow_resumption { 6u64 } else { 0u64 }
+    hs_cfg_valid_extra(cfg, groups, extra)
+}
+
+/// Whether `cfg`'s ClientHello extensions plus `extra` bytes fit in 16 bits.
+priv fn hs_cfg_valid_extra(cfg: ClientHandshakeConfig, groups: [Group], extra: u64) -> bool {
+    match hs_cfg_ext_base(cfg, groups) {
+        .Some(base) => extra <= 0xffff && base <= 0xffff - extra,
+        .None => false
+    }
+}
+
+/// Whole message length of a ClientHello for `cfg`, or `None` when its extensions overflow 16 bits.
+priv fn hs_client_hello_len(cfg: ClientHandshakeConfig, groups: [Group], cookie_len: u64, emit_modes: bool, psk_ext: u64) -> Option<u64> {
+    let base: u64 = match hs_cfg_ext_base(cfg, groups) {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    let suite_count: u64 = if cfg.suites.len() == 0 { SUITES.len } else { cfg.suites.len() }
+    let cookie_ext: u64 = if cookie_len > 0 { 6u64 + cookie_len } else { 0u64 }
+    let modes_len: u64 = if emit_modes { 6u64 } else { 0u64 }
+    let total_ext: u64 = base + cookie_ext + modes_len + psk_ext
+    if total_ext > 0xffff { return Option.None }
+    Option.Some(77u64 + 2u64 * suite_count + total_ext)
 }
 
 /// Precomputed RFC 8446 §7.1 non-PSK `KeySchedule` constants (Early Secret,
@@ -1264,9 +1445,17 @@ priv const KS_EMPTY_HASH_SHA384: [u8; 48] = [
     0x27, 0x4e, 0xde, 0xbf, 0xe7, 0x6f, 0x65, 0xfb, 0xd5, 0x1a, 0xd2, 0xf1, 0x48, 0x98, 0xb9, 0x5b,
 ]
 
-/// The key schedule of RFC 8446 §7.1 without a PSK: one secret, moving from Early to Handshake
-/// to Master, in the first `hash.len()` bytes (`Sha256` or `Sha384`).
-pub struct KeySchedule { priv guard: WipeGuard, priv hash: HashAlg, priv secret: [u8; 48], priv is_early: bool }
+/// The key schedule of RFC 8446 §7.1: one secret, moving from Early to Handshake to Master, in
+/// the first `hash.len()` bytes (`Sha256` or `Sha384`). Without a PSK, `KeySchedule.early` uses
+/// the precomputed zero-PSK Early Secret; `KeySchedule.early_with_psk` derives it from a
+/// resumption PSK instead.
+pub struct KeySchedule {
+    priv guard: WipeGuard,
+    priv hash: HashAlg,
+    priv secret: [u8; 48],
+    priv is_early: bool,
+    priv psk_early: bool = false,
+}
 
 priv fn hs_wipe_schedule(mut ks: KeySchedule) { ks.zeroize() }
 
@@ -1275,6 +1464,7 @@ priv fn hs_wipe_schedule(mut ks: KeySchedule) { ks.zeroize() }
 pub fn KeySchedule.zeroize(mut ks: KeySchedule) {
     zeroize_bytes(mut ks.secret)
     ks.is_early = false
+    ks.psk_early = false
 }
 
 priv fn hs_disarm_schedule(move ks: KeySchedule) {
@@ -1296,6 +1486,12 @@ priv fn hs_extract(hash: HashAlg, salt: [u8], ikm: [u8], mut slot: [u8]) require
     hkdf_extract(hash, salt, ikm, mut slot[0..hash.len()])
 }
 
+/// Copies the active prefix of `ks`'s secret into `out`, so a caller can retain it (for example
+/// the master secret for a `res master` derivation) after [[KeySchedule.wipe]].
+priv fn hs_copy_secret(ks: KeySchedule, mut out: [u8]) requires out.len >= ks.hash.len() {
+    let _ = std.slice.copy_bytes(mut out[0..ks.hash.len()], ks.secret[0..ks.hash.len()])
+}
+
 /// Early Secret = HKDF-Extract(salt 0, IKM `hash.len()` zero bytes): no PSK is ever offered.
 pub fn KeySchedule.early(hash: HashAlg) -> KeySchedule requires hash.len() <= 48 {
     let secret: [u8; 48] = match hash {
@@ -1303,7 +1499,34 @@ pub fn KeySchedule.early(hash: HashAlg) -> KeySchedule requires hash.len() <= 48
         HashAlg.Sha384 => KS_EARLY_SHA384
         HashAlg.Sha512 => { assert false; [0; 48] }
     }
-    KeySchedule { guard: WipeGuard.new(), hash, secret, is_early: true }
+    KeySchedule { guard: WipeGuard.new(), hash, secret, is_early: true, psk_early: false }
+}
+
+/// Early Secret = HKDF-Extract(salt `hash.len()` zero bytes, IKM `psk`), for a resumption PSK.
+pub fn KeySchedule.early_with_psk(hash: HashAlg, psk: [u8]) -> KeySchedule
+    requires hash.len() <= 48 && psk.len == hash.len() {
+    let secret: [u8; 48] = [0; 48]
+    let zeros: [u8; 48] = [0; 48]
+    hs_extract(hash, zeros[0..hash.len()], psk, mut secret)
+    KeySchedule { guard: WipeGuard.new(), hash, secret, is_early: true, psk_early: true }
+}
+
+/// `binder_key = Derive-Secret(Early Secret, "res binder", "")` (RFC 8446 §7.1) from `psk`.
+/// Builds the PSK Early Secret in a temporary schedule, derives `out`, zeroes and wipes it.
+priv fn hs_binder_key(hash: HashAlg, psk: [u8], mut out: [u8])
+    requires psk.len == hash.len() && out.len == hash.len() && hash.len() <= 48 {
+    let ks = KeySchedule.early_with_psk(hash, psk)
+    let empty: [u8] = if hash == HashAlg.Sha256 { KS_EMPTY_HASH_SHA256 } else { KS_EMPTY_HASH_SHA384 }
+    ks.derive("res binder", empty, mut out)
+    ks.zeroize()
+    ks.wipe()
+}
+
+/// `PSK = HKDF-Expand-Label(resumption_master_secret, "resumption", ticket_nonce, Hash.length)`
+/// (RFC 8446 §4.6.1).
+priv fn hs_ticket_psk(hash: HashAlg, rms: [u8], nonce: [u8], mut out: [u8])
+    requires rms.len == hash.len() && out.len == hash.len() {
+    hkdf_expand_label(hash, rms, "resumption", nonce, mut out)
 }
 
 /// The next stage of the schedule (§7.1): the secret becomes
@@ -1311,6 +1534,7 @@ pub fn KeySchedule.early(hash: HashAlg) -> KeySchedule requires hash.len() <= 48
 priv fn hs_next_stage(mut ks: KeySchedule, ikm: [u8]) {
     let n = ks.hash.len()
     ks.is_early = false
+    ks.psk_early = false
     let salt: [u8; 48] = [0; 48]
     let empty: [u8] = match ks.hash {
         HashAlg.Sha256 => KS_EMPTY_HASH_SHA256
@@ -1327,7 +1551,7 @@ priv fn hs_next_stage(mut ks: KeySchedule, ikm: [u8]) {
 /// call this before `shared.wipe()` so the caller's slot is wiped directly rather than copied.
 priv fn hs_enter_handshake_shared(mut ks: KeySchedule, mut shared: SharedSecret) {
     let ikm: [u8] = shared.bytes[0..shared.len.to_u64()]
-    if ks.is_early {
+    if ks.is_early && !ks.psk_early {
         ks.is_early = false
         match ks.hash {
             HashAlg.Sha256 => hs_extract(ks.hash, KS_DERIVED_EARLY_SHA256, ikm, mut ks.secret)
@@ -1414,6 +1638,17 @@ priv fn finished_mac(hash: HashAlg, base_key: [u8], transcript_hash: [u8], mut o
     zeroize_bytes(mut key)
 }
 
+/// Compares a received PSK binder against `finished_mac(hash, binder_key, trunc_hash)` in
+/// constant time, zeroing the expected MAC. Zero heap allocations.
+priv fn hs_verify_binder_ct(hash: HashAlg, binder_key: [u8], trunc_hash: [u8], offered: [u8]) -> bool
+    requires binder_key.len == hash.len() && trunc_hash.len == hash.len() && hash.len() <= 48 {
+    let n: u64 = hash.len()
+    let expected: [u8; 48] = [0; 48]
+    defer zeroize_bytes(mut expected)
+    finished_mac(hash, binder_key, trunc_hash, mut expected[0..n])
+    std.crypto.ct_eq(expected[0..n], offered)
+}
+
 /// A Finished is the last message under its read key (§4.4.4, §5.1). Both roles can reject
 /// a bad type on byte one and a bad length on byte four, even if the rest never arrives.
 priv fn hs_finished_size(inbox: [u8], hash: HashAlg) -> Option<u64> fails { RuleBroken } {
@@ -1493,9 +1728,9 @@ priv fn hs_close_guard(move g: SessionGuard) { let SessionGuard { live } = g }
 priv fn hs_established(move state: TrafficState) -> Session { Session { guard: SessionGuard.open(), state } }
 
 priv fn hs_config(move cfg: ClientConfig) -> ClientHandshakeConfig {
-    let ClientConfig { server_name, roots, alpn, sig_schemes, suites, groups, keylog, custom_verify, dynamic_client_cert } = cfg
+    let ClientConfig { server_name, roots, alpn, sig_schemes, suites, groups, keylog, custom_verify, dynamic_client_cert, allow_resumption } = cfg
     ClientHandshakeConfig {
-        server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, suites, groups, keylog, custom_verify, dynamic_client_cert,
+        server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, suites, groups, keylog, custom_verify, dynamic_client_cert, allow_resumption,
     }
 }
 
@@ -1510,6 +1745,7 @@ priv fn hs_share_config(cfg: ClientHandshakeConfig) -> ClientHandshakeConfig {
         keylog: cfg.keylog,
         custom_verify: cfg.custom_verify,
         dynamic_client_cert: cfg.dynamic_client_cert,
+        allow_resumption: cfg.allow_resumption,
     }
 }
 
@@ -1522,7 +1758,8 @@ priv fn hs_release_config(move cfg: ClientHandshakeConfig) {
 /// yet: the first `step` writes ClientHello. `seed` is 32 fresh random bytes and `now` the
 /// certificate validation time.
 priv fn hs_with_config_and_secrets(move cfg: ClientHandshakeConfig, move secrets: ClientSecrets, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
-    TlsHandshake { state: HandshakeState.Start { plan: HelloPlan { cfg, seed, now, secrets } } }
+    let resume_ticket: Option<SessionTicket> = std.mem.replace<Option<SessionTicket>>(mut secrets.resume_ticket, Option.None)
+    TlsHandshake { state: HandshakeState.Start { plan: HelloPlan { cfg, seed, now, secrets, resume_ticket } } }
 }
 
 /// A client handshake for an owned per-handshake config, with nothing sent yet: the first `step`
@@ -1539,7 +1776,7 @@ pub fn Client.from_shared(
     move alpn: Vec<str>,
     move sig_schemes: Vec<SigScheme>,
 ) -> Client {
-    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes, suites: [], groups: [], keylog: false, custom_verify: false, dynamic_client_cert: false } }
+    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes, suites: [], groups: [], keylog: false, custom_verify: false, dynamic_client_cert: false, allow_resumption: false } }
 }
 
 /// Takes ownership of a reusable client configuration without cloning its trust store.

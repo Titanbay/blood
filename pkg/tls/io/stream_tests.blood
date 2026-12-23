@@ -1575,3 +1575,149 @@ test "Stream forwards ExportKeyingMaterial and drains NSS keylog for both roles"
         server.close()
     }
 }
+
+priv fn st_wipe_tickets(move tickets: Vec<tls.SessionTicket>) {
+    for t in move tickets { t.wipe() }
+}
+
+priv fn st_resume_server() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let s: tls.TlsServer = server_with_keylog(false)?
+    s.set_ticket_keys([tls.TicketKey.from_bytes(seed(11))])
+    s
+}
+
+priv fn st_resumed_conn(
+    move secrets: tls.ClientSecrets,
+    client_seed: [u8; 32],
+    server_seed: [u8; 32],
+) -> (Stream, Stream) needs { std.sys.Net, std.sys.Clock } fails { HandshakeError, tls.Error, tls.ServerConfigError, tls.CertRejected, std.sys.IoError } {
+    let identity: tls.TlsServer = try {
+        st_resume_server()?
+    } catch {
+        err => {
+            secrets.wipe()
+            fail err
+        }
+    }
+    let cfg: tls.ClientConfig = try {
+        let c: tls.ClientConfig = client_cfg()?
+        c.allow_resumption = true
+        c
+    } catch {
+        err => {
+            identity.close()
+            secrets.wipe()
+            fail err
+        }
+    }
+    let (listener, client_fd, server_fd): (std.os.Fd, std.os.Fd, std.os.Fd) = try {
+        pair()?
+    } catch {
+        err => {
+            identity.close()
+            secrets.wipe()
+            fail err
+        }
+    }
+    std.sys.Net.close(move listener) ?? ()
+    let client_hs: Handshake = Handshake.client_manual_with_secrets(cfg, move secrets, move client_fd, client_seed, now())
+    let server_hs: Handshake = Handshake.server_manual(identity, move server_fd, server_seed, now())
+    identity.close()
+    let client_wait: Handshake = try {
+        want_waiting(client_hs.advance()?)?
+    } catch {
+        err => {
+            server_hs.close()
+            fail err
+        }
+    }
+    std.sys.Clock.sleep(std.time.millis(1))
+    let server_wait: Handshake = try {
+        want_waiting(server_hs.advance()?)?
+    } catch {
+        err => {
+            client_wait.close()
+            fail err
+        }
+    }
+    let client: Stream = try {
+        want_open(client_wait.advance()?)?
+    } catch {
+        err => {
+            server_wait.close()
+            fail err
+        }
+    }
+    let server: Stream = try {
+        want_open(server_wait.advance()?)?
+    } catch {
+        err => {
+            client.close()
+            fail err
+        }
+    }
+    (client, server)
+}
+
+test "tls.io.Stream loopback: stream_opened flushes NST and resumed stream exchanges data" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let (client_stream1, server_stream1) = st_resumed_conn(
+            tls.ClientSecrets.empty(), seed(121), seed(122),
+        )?
+        let cp1: Option<tls.PeerInfo> = client_stream1.client_peer()
+        let sp1: Option<tls.ServerPeer> = server_stream1.server_peer()
+        let peers1_ok: bool = match (cp1, sp1) {
+            (Option.Some(c), Option.Some(s)) => !c.did_resume && c.scheme is .Some(_) && !s.did_resume && s.local_certificate.len() > 0u64
+            _ => false,
+        }
+        assert peers1_ok
+        // No explicit server flush: stream_opened already sent the server's NewSessionTicket.
+        let plain1 = std.bytes.Bytes.new()
+        let (client_stream1, flow1) = read_ready(client_stream1, mut plain1)
+        assert flow1 == Flow.Blocked
+        let tickets: Vec<tls.SessionTicket> = client_stream1.take_tickets()
+        assert tickets.len() == 1u64
+        let t_opt: Option<tls.SessionTicket> = tickets.try_remove(0u64)
+        let ticket: tls.SessionTicket = match move t_opt {
+            .Some(t) => t,
+            .None => { st_wipe_tickets(move tickets); client_stream1.close(); server_stream1.close(); assert false; return }
+        }
+        st_wipe_tickets(move tickets)
+        client_stream1.close()
+        server_stream1.close()
+
+        let secrets2: tls.ClientSecrets = tls.ClientSecrets.with_resume_ticket(ticket.duplicate())
+        let (client_stream2, server_stream2) = st_resumed_conn(
+            move secrets2, seed(123), seed(124),
+        )?
+        let cp2: Option<tls.PeerInfo> = client_stream2.client_peer()
+        let sp2: Option<tls.ServerPeer> = server_stream2.server_peer()
+        let peers2_ok: bool = match (cp2, sp2) {
+            (Option.Some(c), Option.Some(s)) => c.did_resume && c.scheme is .None && s.did_resume && s.local_certificate.len() == 0u64
+            _ => false,
+        }
+        assert peers2_ok
+
+        let ping: [u8] = b"resumed-stream-ping"
+        let (client_stream2, w1) = client_stream2.write(ping)
+        assert w1 == Flow.Moved { n: ping.len }
+        let plain_s = std.bytes.Bytes.new()
+        let (server_stream2, r1) = read_ready(server_stream2, mut plain_s)
+        assert r1 == Flow.Moved { n: ping.len }
+        assert plain_s.view_of().eq(ping)
+
+        let pong: [u8] = b"resumed-stream-pong"
+        let (server_stream2, w2) = server_stream2.write(pong)
+        assert w2 == Flow.Moved { n: pong.len }
+        let plain_c = std.bytes.Bytes.new()
+        let (client_stream2, r2) = read_ready(client_stream2, mut plain_c)
+        assert r2 == Flow.Moved { n: pong.len }
+        assert plain_c.view_of().eq(pong)
+        let resumed_tickets: Vec<tls.SessionTicket> = client_stream2.take_tickets()
+        assert resumed_tickets.len() == 1u64
+        st_wipe_tickets(move resumed_tickets)
+        client_stream2.close()
+        server_stream2.close()
+        ticket.wipe()
+    }
+}

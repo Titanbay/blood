@@ -41,6 +41,10 @@ priv fn srv_wipe_config(move cfg: ServerConfig) {
     cfg.wipe()
 }
 
+priv fn srv_wipe_ticket_keys(move keys: Vec<TicketKey>) {
+    for key in move keys { key.wipe() }
+}
+
 priv fn srv_release_config(move cfg: std.sync.Shared<SharedServerConfig>) {
     std.sync.Shared.release_with<SharedServerConfig>(move cfg, |move inner: SharedServerConfig| {
         srv_wipe_shared_config(move inner)
@@ -48,31 +52,46 @@ priv fn srv_release_config(move cfg: std.sync.Shared<SharedServerConfig>) {
 }
 
 /// Validates every identity, fallback and ALPN name before any handshake can encode them.
+/// Ticket keys are extracted first so a validation failure wipes them along with the identities.
 pub fn TlsServer.from_config(move cfg: ServerConfig) -> TlsServer fails { ServerConfigError } {
+    let ticket_keys: Vec<TicketKey> = std.mem.replace<Vec<TicketKey>>(mut cfg.ticket_keys, [])
     try { srv_validate_config(mut cfg)? } catch {
         err => {
+            srv_wipe_ticket_keys(move ticket_keys)
             srv_wipe_config(move cfg)
             fail err
         }
     }
+    let shared_keys: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>> = ticket_new_shared_keys(move ticket_keys)
     let shared: SharedServerConfig = srv_share_config(move cfg)
-    TlsServer { cfg: std.sync.Shared.new<SharedServerConfig>(move shared) }
+    TlsServer { cfg: std.sync.Shared.new<SharedServerConfig>(move shared), ticket_keys: shared_keys }
 }
 
-priv fn srv_handshake(move cfg: std.sync.Shared<SharedServerConfig>, seed: [u8; 32], now: std.time.Timestamp) -> ServerHandshake {
-    ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello: ServerHello { cfg, seed, now, inbox: std.bytes.Bytes.new(), retry: Option.None, early_data: false, early_left: 0, idle: 0 } } }
+priv fn srv_handshake(move cfg: std.sync.Shared<SharedServerConfig>, move ticket_keys: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>>, seed: [u8; 32], now: std.time.Timestamp) -> ServerHandshake {
+    ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello: ServerHello { cfg, ticket_keys, seed, now, inbox: std.bytes.Bytes.new(), retry: Option.None, early_data: false, early_left: 0, idle: 0 } } }
 }
 
 /// Starts waiting for ClientHello. The caller supplies 32 fresh cryptographic random bytes and
 /// the current time used to validate client certificates when mTLS verification is enabled.
 pub fn TlsServer.handshake(s: TlsServer, seed: [u8; 32], now: std.time.Timestamp) -> ServerHandshake {
-    srv_handshake(std.sync.Shared.share<SharedServerConfig>(s.cfg), seed, now)
+    srv_handshake(
+        std.sync.Shared.share<SharedServerConfig>(s.cfg),
+        std.sync.Shared.share<std.sync.Mutex<Vec<SharedTicketKey>>>(s.ticket_keys),
+        seed,
+        now,
+    )
+}
+
+/// Replaces the listener's rotating ticket key queue, wiping the previous keys in place.
+pub fn TlsServer.set_ticket_keys(s: TlsServer, move keys: Vec<TicketKey>) {
+    ticket_replace_shared_keys(s.ticket_keys, move keys)
 }
 
 /// Releases a listener handle and wipes its long-term private keys once the last handle drops.
 pub fn TlsServer.close(move s: TlsServer) {
-    let TlsServer { cfg } = s
+    let TlsServer { cfg, ticket_keys } = s
     srv_release_config(move cfg)
+    ticket_release_shared_keys(move ticket_keys)
 }
 
 /// Wipes and consumes any override identity held by `h`'s hello state.
@@ -90,8 +109,9 @@ priv fn srv_end_hello(move h: ServerHello) {
     zeroize_buffer(mut h.inbox)
     let _ = std.mem.replace<Option<Vec<u8>>>(mut h.pending_ch1, Option.None)
     srv_clear_override(mut h)
-    let ServerHello { cfg, .. } = h
+    let ServerHello { cfg, ticket_keys, .. } = h
     srv_release_config(move cfg)
+    ticket_release_shared_keys(move ticket_keys)
 }
 
 /// Resumes a dynamic ClientHello decision with the listener's configured identity selection.
@@ -124,12 +144,16 @@ pub fn ServerHelloDecision.with_identity(move d: ServerHelloDecision, move ident
     ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello } }
 }
 
-/// Resumes a dynamic ClientHello decision with a fresh config shared from `server`.
+/// Resumes a dynamic ClientHello decision with a fresh config and ticket key queue shared from
+/// `server`, releasing the previous ones.
 pub fn ServerHelloDecision.with_config(move d: ServerHelloDecision, server: TlsServer) -> ServerHandshake {
     let ServerHelloDecision { hello, ch1 } = d
     let new_cfg: std.sync.Shared<SharedServerConfig> = std.sync.Shared.share<SharedServerConfig>(server.cfg)
     let old_cfg: std.sync.Shared<SharedServerConfig> = std.mem.replace<std.sync.Shared<SharedServerConfig>>(mut hello.cfg, move new_cfg)
     srv_release_config(move old_cfg)
+    let new_keys: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>> = std.sync.Shared.share<std.sync.Mutex<Vec<SharedTicketKey>>>(server.ticket_keys)
+    let old_keys: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>> = std.mem.replace<std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>>>(mut hello.ticket_keys, move new_keys)
+    ticket_release_shared_keys(move old_keys)
     srv_clear_override(mut hello)
     hello.dynamic_asked = true
     hello.pending_ch1 = .Some(ch1)
@@ -162,15 +186,18 @@ priv fn srv_wipe_flight(mut f: ServerFlight) {
     zeroize_bytes(mut f.client_hs_secret)
     zeroize_bytes(mut f.read_secret)
     zeroize_bytes(mut f.write_secret)
+    zeroize_bytes(mut f.master_secret)
+    zeroize_bytes(mut f.ticket_seed)
     zeroize_bytes(mut f.exporter_secret)
     zeroize_buffer(mut f.inbox)
     zeroize_buffer(mut f.keylog)
 }
 
 priv fn srv_disarm_flight(move f: ServerFlight) {
-    let ServerFlight { transcript, read, .. } = f
+    let ServerFlight { transcript, read, ticket_keys, .. } = f
     tls.internal.disarm_sha2(move transcript)
     tls.internal.disarm_half_conn(move read)
+    ticket_release_shared_keys(move ticket_keys)
 }
 
 /// Ends an incomplete server handshake and reports what it awaited for Error.Truncated.
@@ -200,6 +227,7 @@ priv fn srv_keylog_placeholder() -> ServerHandshake {
     let cfg: SharedServerConfig = srv_share_config(ServerConfig { identities: [], fallback: Option.None, alpn: [], suites: [], groups: [], keylog: false })
     ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello: ServerHello {
         cfg: std.sync.Shared.new<SharedServerConfig>(move cfg),
+        ticket_keys: ticket_new_shared_keys([]),
         seed: [0; 32], inbox: std.bytes.Bytes.new(), retry: Option.None,
         early_data: false, early_left: 0, idle: 0,
     } } }
@@ -270,15 +298,195 @@ priv fn srv_protected_cap(sni_matched: bool, alpn: Option<str>, cr_len: u64, sch
     srv_ee_len(sni_matched, alpn) + cr_len + 8 + cert_count * 5 + cert_bytes + sig_cap + 4 + hash_len
 }
 
+/// A PSK ticket accepted for resumption, with the client auth state rebuilt from it.
+priv struct SrvResume {
+    priv state: SessionState
+    priv peer_certificates: Vec<Vec<u8>>
+    priv verified_chain: Vec<Vec<u8>>
+}
+
+/// What PSK selection decided for one ClientHello.
+priv struct SrvPskPick {
+    priv suite: CipherSuite
+    priv selected: Option<u16>
+    priv resume: Option<SrvResume>
+}
+
+priv fn srv_psk_none(suite: CipherSuite) -> SrvPskPick {
+    SrvPskPick { suite, selected: Option.None, resume: Option.None }
+}
+
+/// Wipes and consumes any resumption state held by `r`.
+priv fn srv_wipe_resume(mut r: Option<SrvResume>) {
+    let old: Option<SrvResume> = std.mem.replace<Option<SrvResume>>(mut r, Option.None)
+    match move old {
+        .Some(v) => {
+            let SrvResume { state, .. } = v
+            state.wipe()
+        }
+        .None => ()
+    }
+}
+
+/// Re-verifies a ticket's client certificate chain against the current trust anchors and time.
+/// Answers `None` on any verification failure; the caller wipes the ticket state and skips it.
+priv fn srv_verify_resumed_chain(cfg: SharedServerConfig, certs: Vec<Vec<u8>>, now: std.time.Timestamp) -> Option<Vec<Vec<u8>>> {
+    let src: Vec<u8> = []
+    let spans: Vec<std.bytes.Span> = Vec.with_capacity<std.bytes.Span>(certs.len())
+    for cert in certs {
+        let off: u32 = src.len().to_u32()
+        let len: u32 = cert.len().to_u32()
+        src.push_bytes(cert.view_of())
+        spans.push(std.bytes.Span { off, len })
+    }
+    let cas: TrustStore = match cfg.client_cas {
+        .Some(store) => store.clone()
+        .None => TrustStore.new()
+    }
+    let verified: Verified = try {
+        verify_client_chain(cas, src.view_of(), spans, now)?
+    } catch {
+        CertRejected { .. } => return .None
+    }
+    let chain: Vec<Vec<u8>> = Vec.with_capacity(verified.chain_len.to_u64() + 1)
+    for i in 0..verified.chain_len.to_u64() {
+        chain.push(std.slice.to_vec(span_bytes(src.view_of(), verified.path_spans[i])))
+    }
+    if verified.anchor_index is .Some(idx) {
+        match trust_anchor_der(cas, idx) {
+            .Some(der) => chain.push(der),
+            .None => ()
+        }
+    }
+    Option.Some(chain)
+}
+
+/// Tries up to `TICKET_MAX_INSPECT` offered PSK identities against the shared ticket key queue.
+/// Invalid, expired, mismatched or policy-rejected tickets are silently skipped; a binder mismatch
+/// on the first otherwise-compatible ticket is fatal (`BadPskBinder`, alert decrypt_error).
+priv fn srv_select_psk(
+    shared_keys: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>>,
+    cfg: SharedServerConfig,
+    msg: [u8],
+    ch: ServerClientHello,
+    retry: Option<ServerRetry>,
+    now: std.time.Timestamp,
+) -> SrvPskPick fails { RuleBroken } {
+    let psk_body: HsReader = match ch.psk_body {
+        .Some(pb) => pb,
+        .None => return srv_psk_none(ch.suite),
+    }
+    let now_sec: i64 = std.i64.div_floor(now.ns, 1_000_000_000i64)
+    let policy: ClientAuth = cfg.client_auth
+    loop (i: u64 = 0) {
+        if i >= TICKET_MAX_INSPECT { break srv_psk_none(ch.suite) }
+        let entry_opt: Option<(HsReader, HsReader)> = srv_psk_entry_at(msg, psk_body, i)
+        let (identity, binder): (HsReader, HsReader) = match entry_opt {
+            .Some(entry) => entry,
+            .None => break srv_psk_none(ch.suite),
+        }
+        let id_bytes: [u8] = msg[identity.at..identity.end]
+        let state_opt: Option<SessionState> = ticket_unwrap_with_shared(shared_keys, id_bytes)
+        let state: SessionState = match state_opt {
+            .Some(s) => s,
+            .None => continue(i + 1),
+        }
+        let suite_ok: bool = false
+        let chosen_suite: CipherSuite = ch.suite
+        if retry is .Some(expected) {
+            if state.suite.hash() == expected.suite.hash() {
+                suite_ok = true
+                chosen_suite = expected.suite
+            }
+        } else if srv_suite_offered(ch.offered, state.suite) && srv_suite_allowed(cfg, state.suite) {
+            suite_ok = true
+            chosen_suite = state.suite
+        } else if state.suite.hash() == ch.suite.hash() {
+            suite_ok = true
+            chosen_suite = ch.suite
+        }
+        if !suite_ok {
+            state.wipe()
+            continue(i + 1)
+        }
+        if state.sni != ch.sni_str {
+            state.wipe()
+            continue(i + 1)
+        }
+        let lifetime_ok: bool = state.lifetime_sec > 0u32 && state.lifetime_sec <= TICKET_MAX_LIFETIME_SEC
+        let earliest: i64 = try {
+            state.created_at_sec.checked_sub(TICKET_CLOCK_SKEW_SEC)?
+        } catch {
+            std.Overflow {} => std.i64.MIN
+        }
+        let latest: i64 = try {
+            state.created_at_sec.checked_add(state.lifetime_sec.to_i64())?
+        } catch {
+            std.Overflow {} => std.i64.MAX
+        }
+        if !lifetime_ok || now_sec < earliest || now_sec > latest {
+            state.wipe()
+            continue(i + 1)
+        }
+        if (policy is ClientAuth.RequireAnyClientCert || policy is ClientAuth.RequireAndVerifyClientCert)
+            && state.peer_certificates.len() == 0u64 {
+            state.wipe()
+            continue(i + 1)
+        }
+        let resumed_peer_certs: Vec<Vec<u8>> = if policy is ClientAuth.NoClientCert { [] } else { state.peer_certificates.clone() }
+        let resumed_verified: Vec<Vec<u8>> = []
+        if (policy is ClientAuth.VerifyClientCertIfGiven || policy is ClientAuth.RequireAndVerifyClientCert)
+            && state.peer_certificates.len() > 0u64 {
+            match srv_verify_resumed_chain(cfg, state.peer_certificates, now) {
+                .Some(chain) => resumed_verified = chain,
+                .None => {
+                    state.wipe()
+                    continue(i + 1)
+                }
+            }
+        }
+        let hash: HashAlg = chosen_suite.hash()
+        let n: u64 = hash.len()
+        let binder_key: [u8; 48] = [0; 48]
+        hs_binder_key(hash, state.psk.view_of(), mut binder_key[0..n])
+        let trunc_hash: [u8; 48] = [0; 48]
+        let trunc: Sha2 = Sha2.new(hash)
+        if retry is .Some(expected) { trunc.update(expected.prefix.view_of()) }
+        trunc.update(msg[0..ch.psk_binders_offset])
+        trunc.finish_into_wipe(mut trunc_hash[0..n])
+        tls.internal.disarm_sha2(move trunc)
+        let offered_binder: [u8] = msg[binder.at..binder.end]
+        let binder_ok: bool = hs_verify_binder_ct(hash, binder_key[0..n], trunc_hash[0..n], offered_binder)
+        zeroize_bytes(mut binder_key)
+        zeroize_bytes(mut trunc_hash)
+        if !binder_ok {
+            state.wipe()
+            fail RuleBroken { rule: Rule.BadPskBinder }
+        }
+        break SrvPskPick {
+            suite: chosen_suite,
+            selected: Option.Some(i.to_u16()),
+            resume: Option.Some(SrvResume { state, peer_certificates: resumed_peer_certs, verified_chain: resumed_verified }),
+        }
+    }
+}
+
 /// Builds and sends ServerHello..Finished, then returns the split-key state that awaits the
 /// client's Finished. All traffic secrets are derived over exactly the transcript RFC 8446 §7.1
 /// specifies; application secrets are fixed before the client's Finished joins the transcript.
-priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerClientHello, mut tx: std.bytes.Bytes) -> ServerFlight fails { RuleBroken } {
+priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerClientHello, mut resume: Option<SrvResume>, mut tx: std.bytes.Bytes) -> ServerFlight fails { RuleBroken } {
+    let resumed: bool = resume is .Some(_)
     let suite = ch.suite
     let h: u64 = suite.hash().len()
     let group = ch.group
     let client_random: [u8; 32] = ch.client_random
-    let offered = ch.share ?? fail RuleBroken { rule: .BadKeyShare }
+    let offered: HsReader = match ch.share {
+        .Some(span) => span,
+        .None => {
+            srv_wipe_resume(mut resume)
+            fail RuleBroken { rule: .BadKeyShare }
+        }
+    }
     let share = client_msg[offered.at..offered.end]
     let server_share = std.bytes.Bytes.with_capacity(group.server_share_len())
     let shared = SharedSecret.from_slice([])
@@ -288,6 +496,7 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
         err => {
             server_share.clear()
             shared.wipe()
+            srv_wipe_resume(mut resume)
             fail err
         }
     }
@@ -301,6 +510,7 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     if tx.len() - sh_body > RECORD_MAX_PLAIN {
         tx.truncate(tx_mark)
         shared.wipe()
+        srv_wipe_resume(mut resume)
         fail RuleBroken { rule: Rule.InternalError }
     }
     hs_close_len(mut tx, sh_body, 2)
@@ -308,7 +518,20 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     if hello.retry is .Some(retry) { transcript.update(retry.prefix.view_of()) }
     transcript.update(client_msg)
     transcript.update(tx.view_of()[sh_body..tx.len()])
-    let schedule = KeySchedule.early(suite.hash())
+    let resumed_peer_certs: Vec<Vec<u8>> = []
+    let resumed_verified_chain: Vec<Vec<u8>> = []
+    let picked_resume: Option<SrvResume> = std.mem.replace<Option<SrvResume>>(mut resume, Option.None)
+    let schedule: KeySchedule = match move picked_resume {
+        .Some(r) => {
+            let SrvResume { state, peer_certificates, verified_chain } = r
+            let ks: KeySchedule = KeySchedule.early_with_psk(suite.hash(), state.psk.view_of())
+            state.wipe()
+            resumed_peer_certs = peer_certificates
+            resumed_verified_chain = verified_chain
+            ks
+        }
+        .None => KeySchedule.early(suite.hash()),
+    }
     hs_enter_handshake_shared(mut schedule, mut shared)
     shared.wipe()
 
@@ -327,85 +550,93 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
         (cfg.client_auth, cas_copy)
     })
     let cr_buf = std.bytes.Bytes.new()
-    if client_auth != ClientAuth.NoClientCert {
+    if !resumed && client_auth != ClientAuth.NoClientCert {
         srv_push_certificate_request(client_cas, mut cr_buf)
     }
     let protected = std.bytes.Bytes.new()
     let local_certificate: Vec<Vec<u8>> = []
-    match hello.override_identity {
-        .Some(ov) => {
-            let cert_bytes: u64 = 0
-            for cert in ov.chain {
-                cert_bytes += cert.len()
-                local_certificate.push(cert.clone())
+    if resumed {
+        protected.reserve(srv_ee_len(ch.sni_matched, ch.alpn) + 4 + suite.hash().len())
+        srv_push_encrypted_extensions(ch.sni_matched, ch.alpn, mut protected)
+        transcript.update(protected.view_of())
+    } else {
+        match hello.override_identity {
+            .Some(ov) => {
+                let cert_bytes: u64 = 0
+                for cert in ov.chain {
+                    cert_bytes += cert.len()
+                    local_certificate.push(cert.clone())
+                }
+                protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, cr_buf.len(), ch_scheme, suite.hash().len(), ov.chain.len(), cert_bytes))
+                srv_push_encrypted_extensions(ch.sni_matched, ch.alpn, mut protected)
+                if cr_buf.len() > 0 { protected.push_bytes(cr_buf.view_of()) }
+                srv_push_certificate_chain(ov.chain, mut protected)
             }
-            protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, cr_buf.len(), ch_scheme, suite.hash().len(), ov.chain.len(), cert_bytes))
-            srv_push_encrypted_extensions(ch.sni_matched, ch.alpn, mut protected)
-            if cr_buf.len() > 0 { protected.push_bytes(cr_buf.view_of()) }
-            srv_push_certificate_chain(ov.chain, mut protected)
+            .None => std.sync.Shared.with<SharedServerConfig, ()>(hello.cfg, |cfg: SharedServerConfig| -> () {
+                let cert_bytes: u64 = 0
+                local_certificate.reserve(cfg.identities[ch_id].chain.len())
+                for cert in cfg.identities[ch_id].chain {
+                    cert_bytes += cert.len()
+                    local_certificate.push(cert.clone())
+                }
+                protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, cr_buf.len(), ch_scheme, suite.hash().len(), cfg.identities[ch_id].chain.len(), cert_bytes))
+                srv_push_encrypted_extensions(ch.sni_matched, ch.alpn, mut protected)
+                if cr_buf.len() > 0 { protected.push_bytes(cr_buf.view_of()) }
+                srv_push_certificate_chain(cfg.identities[ch_id].chain, mut protected)
+            })
         }
-        .None => std.sync.Shared.with<SharedServerConfig, ()>(hello.cfg, |cfg: SharedServerConfig| -> () {
-            let cert_bytes: u64 = 0
-            local_certificate.reserve(cfg.identities[ch_id].chain.len())
-            for cert in cfg.identities[ch_id].chain {
-                cert_bytes += cert.len()
-                local_certificate.push(cert.clone())
-            }
-            protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, cr_buf.len(), ch_scheme, suite.hash().len(), cfg.identities[ch_id].chain.len(), cert_bytes))
-            srv_push_encrypted_extensions(ch.sni_matched, ch.alpn, mut protected)
-            if cr_buf.len() > 0 { protected.push_bytes(cr_buf.view_of()) }
-            srv_push_certificate_chain(cfg.identities[ch_id].chain, mut protected)
-        })
-    }
-    transcript.update(protected.view_of())
-    let mark: u64 = protected.len()
-    let signed_buf: [u8; 162] = [0; 162]
-    defer zeroize_bytes(mut signed_buf)
-    let dlen: u64 = transcript.alg().len()
-    let digest: [u8; 64] = [0; 64]
-    defer zeroize_bytes(mut digest)
-    transcript.finish_into(mut digest[0..dlen])
-    let slen: u64 = certificate_verify_input_into(VerifySide.Server, digest[0..dlen], mut signed_buf)
-    let sign_seed: [u8; 32] = hello.seed
-    let sign_ok: bool = match hello.override_identity {
-        .Some(ov) => try {
-            srv_push_certificate_verify_key_signed(ov.key, ch_scheme, signed_buf[0..slen], sign_seed, mut protected)?
-            true
-        } catch {
-            BadSignature { .. } => false
-        }
-        .None => std.sync.Shared.with<SharedServerConfig, bool>(hello.cfg, |cfg: SharedServerConfig| -> bool {
-            try {
-                srv_push_certificate_verify_key_signed(cfg.identities[ch_id].key, ch_scheme, signed_buf[0..slen], sign_seed, mut protected)?
+        transcript.update(protected.view_of())
+        let mark: u64 = protected.len()
+        let signed_buf: [u8; 162] = [0; 162]
+        defer zeroize_bytes(mut signed_buf)
+        let dlen: u64 = transcript.alg().len()
+        let digest: [u8; 64] = [0; 64]
+        defer zeroize_bytes(mut digest)
+        transcript.finish_into(mut digest[0..dlen])
+        let slen: u64 = certificate_verify_input_into(VerifySide.Server, digest[0..dlen], mut signed_buf)
+        let sign_seed: [u8; 32] = hello.seed
+        let sign_ok: bool = match hello.override_identity {
+            .Some(ov) => try {
+                srv_push_certificate_verify_key_signed(ov.key, ch_scheme, signed_buf[0..slen], sign_seed, mut protected)?
                 true
             } catch {
                 BadSignature { .. } => false
             }
-        })
+            .None => std.sync.Shared.with<SharedServerConfig, bool>(hello.cfg, |cfg: SharedServerConfig| -> bool {
+                try {
+                    srv_push_certificate_verify_key_signed(cfg.identities[ch_id].key, ch_scheme, signed_buf[0..slen], sign_seed, mut protected)?
+                    true
+                } catch {
+                    BadSignature { .. } => false
+                }
+            })
+        }
+        zeroize_bytes(mut sign_seed)
+        if !sign_ok {
+            tx.truncate(tx_mark)
+            protected.zeroize()
+            zeroize_bytes(mut client_hs_secret)
+            zeroize_bytes(mut server_hs_secret)
+            transcript.zeroize()
+            tls.internal.disarm_sha2(move transcript)
+            read.retire()
+            tls.internal.disarm_half_conn(move read)
+            write_hs.retire()
+            tls.internal.disarm_half_conn(move write_hs)
+            hs_wipe_schedule(mut schedule)
+            hs_disarm_schedule(move schedule)
+            fail RuleBroken { rule: Rule.InternalError }
+        }
+        transcript.update(protected.view_of()[mark..protected.len()])
     }
-    zeroize_bytes(mut sign_seed)
-    if !sign_ok {
-        tx.truncate(tx_mark)
-        protected.zeroize()
-        zeroize_bytes(mut client_hs_secret)
-        zeroize_bytes(mut server_hs_secret)
-        transcript.zeroize()
-        tls.internal.disarm_sha2(move transcript)
-        read.retire()
-        tls.internal.disarm_half_conn(move read)
-        write_hs.retire()
-        tls.internal.disarm_half_conn(move write_hs)
-        hs_wipe_schedule(mut schedule)
-        hs_disarm_schedule(move schedule)
-        fail RuleBroken { rule: Rule.InternalError }
-    }
-    transcript.update(protected.view_of()[mark..protected.len()])
     let finished: [u8; 52] = [0; 52]
     let len = hs_finished(transcript, server_hs_secret, mut finished)
     protected.push_bytes(finished[0..len])
     transcript.update(finished[0..len])
     zeroize_bytes(mut finished)
-    let keylog_on: bool = std.sync.Shared.with<SharedServerConfig, bool>(hello.cfg, |cfg: SharedServerConfig| -> bool { cfg.keylog })
+    let (keylog_on, session_tickets_disabled): (bool, bool) = std.sync.Shared.with<SharedServerConfig, (bool, bool)>(hello.cfg, |cfg: SharedServerConfig| -> (bool, bool) {
+        (cfg.keylog, cfg.session_tickets_disabled)
+    })
     let keylog = std.bytes.Bytes.new()
     if keylog_on {
         keylog_append(mut keylog, "CLIENT_HANDSHAKE_TRAFFIC_SECRET", client_random, client_hs_secret[0..h])
@@ -424,6 +655,8 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     tls.internal.disarm_half_conn(move write_hs)
 
     schedule.enter_master()
+    let master_secret: [u8; 48] = [0; 48]
+    hs_copy_secret(schedule, mut master_secret)
     let exporter_secret: [u8; 48] = [0; 48]
     let exp_th: [u8; 64] = [0; 64]
     defer zeroize_bytes(mut exp_th)
@@ -439,20 +672,25 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     }
     hs_wipe_schedule(mut schedule)
     hs_disarm_schedule(move schedule)
-    let client_phase: ServerClientPhase = if client_auth != ClientAuth.NoClientCert {
-        ServerClientPhase.WaitClientCert
-    } else {
+    let client_phase: ServerClientPhase = if resumed || client_auth == ClientAuth.NoClientCert {
         ServerClientPhase.WaitClientFinished
+    } else {
+        ServerClientPhase.WaitClientCert
     }
+    let ticket_seed: [u8; 32] = seed_bytes(hello.seed, "ticket seed")
+    let flight_ticket_keys: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>> = std.sync.Shared.share<std.sync.Mutex<Vec<SharedTicketKey>>>(hello.ticket_keys)
     let flight = ServerFlight {
         suite, group, transcript, read, client_hs_secret, read_secret, write_secret,
+        ticket_keys: flight_ticket_keys, master_secret, ticket_seed,
+        client_psk_dhe_ke: ch.psk_dhe_ke, session_tickets_disabled, resumed,
+        client_hello_sni: ch.sni_str,
         exporter_secret, keylog,
         inbox: std.bytes.Bytes.new(), idle: 0, alpn: ch.alpn, did_hrr: hello.retry is .Some(_),
         sni: ch.sni_name, local_certificate,
         early_data: ch.early_data, early_left: if ch.early_data { RECORD_MAX_PLAIN } else { 0 },
         client_phase, now: hello.now, client_auth, client_cas,
         client_leaf_key_buf: [], client_leaf_key: Option.None,
-        client_peer_certificates: [], client_verified_chain: [],
+        client_peer_certificates: resumed_peer_certs, client_verified_chain: resumed_verified_chain,
     }
     zeroize_bytes(mut read_secret)
     zeroize_bytes(mut write_secret)
@@ -503,8 +741,10 @@ priv fn srv_retry_prefix(hash: HashAlg, first: [u8], retry: [u8]) -> Vec<u8> {
 /// CH1 held by a `ServerHelloDecision` after the caller made its choice.
 priv fn srv_process_client_hello(mut h: ServerHello, msg: [u8], mut tx: std.bytes.Bytes) -> SrvHelloDone {
     try {
+        let tickets_available: bool = ticket_shared_keys_non_empty(h.ticket_keys)
+            && std.sync.Shared.with<SharedServerConfig, bool>(h.cfg, |cfg: SharedServerConfig| -> bool { !cfg.session_tickets_disabled })
         let ch_res: Result<ServerClientHello, RuleBroken> = std.sync.Shared.with<SharedServerConfig, Result<ServerClientHello, RuleBroken>>(h.cfg, |cfg: SharedServerConfig| -> Result<ServerClientHello, RuleBroken> {
-            try { Result<ServerClientHello, RuleBroken>.Ok { value: srv_read_client_hello(cfg, msg, h.retry, h.override_identity)? } } catch { err => Result<ServerClientHello, RuleBroken>.Err { error: err } }
+            try { Result<ServerClientHello, RuleBroken>.Ok { value: srv_read_client_hello_inner(cfg, msg, h.retry, h.override_identity, tickets_available)? } } catch { err => Result<ServerClientHello, RuleBroken>.Err { error: err } }
         })
         let ch: ServerClientHello = match move ch_res {
             .Ok(value) => value
@@ -535,7 +775,42 @@ priv fn srv_process_client_hello(mut h: ServerHello, msg: [u8], mut tx: std.byte
             })
             SrvHelloDone.More
         } else {
-            let flight = srv_start_flight(h, msg, move ch, mut tx)?
+            let pick_res: Result<SrvPskPick, RuleBroken> = if ch.psk_offer {
+                std.sync.Shared.with<SharedServerConfig, Result<SrvPskPick, RuleBroken>>(h.cfg, |cfg: SharedServerConfig| -> Result<SrvPskPick, RuleBroken> {
+                    try { Result<SrvPskPick, RuleBroken>.Ok { value: srv_select_psk(h.ticket_keys, cfg, msg, ch, h.retry, h.now)? } } catch { err => Result<SrvPskPick, RuleBroken>.Err { error: err } }
+                })
+            } else {
+                Result<SrvPskPick, RuleBroken>.Ok { value: srv_psk_none(ch.suite) }
+            }
+            let pick: SrvPskPick = match move pick_res {
+                .Ok(value) => value
+                .Err(error) => fail error
+            }
+            let picked_suite: CipherSuite = pick.suite
+            let picked_selected: Option<u16> = pick.selected
+            let resume: Option<SrvResume> = pick.resume
+            ch.suite = picked_suite
+            ch.selected_psk = picked_selected
+            if resume is .None {
+                if ch.psk_offer {
+                    let id_res: Result<(u64, SigScheme, bool), RuleBroken> = std.sync.Shared.with<SharedServerConfig, Result<(u64, SigScheme, bool), RuleBroken>>(h.cfg, |cfg: SharedServerConfig| -> Result<(u64, SigScheme, bool), RuleBroken> {
+                        try { Result<(u64, SigScheme, bool), RuleBroken>.Ok { value: srv_pick_hello_identity(cfg, msg, ch, h.override_identity)? } } catch { err => Result<(u64, SigScheme, bool), RuleBroken>.Err { error: err } }
+                    })
+                    let picked_identity: (u64, SigScheme, bool) = match move id_res {
+                        .Ok(value) => value
+                        .Err(error) => fail error
+                    }
+                    ch.identity = picked_identity.0
+                    ch.scheme = picked_identity.1
+                    ch.sni_matched = picked_identity.2
+                }
+            } else {
+                let matched: bool = std.sync.Shared.with<SharedServerConfig, bool>(h.cfg, |cfg: SharedServerConfig| -> bool {
+                    srv_sni_matches_config(cfg, msg, ch.sni, h.override_identity)
+                })
+                ch.sni_matched = matched
+            }
+            let flight = srv_start_flight(h, msg, move ch, mut resume, mut tx)?
             zeroize_bytes(mut h.seed)
             SrvHelloDone.Keyed { flight }
         }
@@ -872,13 +1147,77 @@ priv fn srv_flight_record(mut flight: ServerFlight, rx: [u8]) -> SrvFlightTook {
     }
 }
 
+/// Issues one NewSessionTicket (§4.6.1) under the application write key, sealing the encrypted
+/// `SessionState` (including the verified client certificate chain) with the listener's ticket
+/// keys. Wipes every ephemeral derivation before returning.
+priv fn srv_issue_ticket(mut flight: ServerFlight, mut write: HalfConn, mut tx: std.bytes.Bytes) {
+    let suite: CipherSuite = flight.suite
+    let hash: HashAlg = suite.hash()
+    let n: u64 = hash.len()
+    let salt_seed: [u8; 32] = seed_bytes(flight.ticket_seed, "ticket salt")
+    let salt: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut salt, salt_seed[0..16])
+    zeroize_bytes(mut salt_seed)
+    let age_seed: [u8; 32] = seed_bytes(flight.ticket_seed, "ticket age add")
+    let age_add: u32 = be32(age_seed, 0)
+    zeroize_bytes(mut age_seed)
+    let nonce_seed: [u8; 32] = seed_bytes(flight.ticket_seed, "ticket nonce")
+    let nonce: [u8; 8] = [0; 8]
+    let _ = std.slice.copy_bytes(mut nonce, nonce_seed[0..8])
+    zeroize_bytes(mut nonce_seed)
+    let t_cf: [u8; 48] = [0; 48]
+    flight.transcript.finish_into(mut t_cf[0..n])
+    let rms: [u8; 48] = [0; 48]
+    derive_secret(hash, flight.master_secret[0..n], "res master", t_cf[0..n], mut rms[0..n])
+    let psk_arr: [u8; 48] = [0; 48]
+    hs_ticket_psk(hash, rms[0..n], nonce, mut psk_arr[0..n])
+    let psk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    psk.push_bytes(psk_arr[0..n])
+    let state: SessionState = SessionState {
+        suite,
+        sni: flight.client_hello_sni.clone(),
+        created_at_sec: std.i64.div_floor(flight.now.ns, 1_000_000_000i64),
+        lifetime_sec: TICKET_MAX_LIFETIME_SEC,
+        age_add,
+        psk,
+        peer_certificates: flight.client_peer_certificates.clone(),
+    }
+    let ticket_buf = std.bytes.Bytes.new()
+    let wrapped: bool = ticket_wrap_with_shared(flight.ticket_keys, salt, state, mut ticket_buf)
+    state.wipe()
+    zeroize_bytes(mut salt)
+    zeroize_bytes(mut t_cf)
+    zeroize_bytes(mut rms)
+    zeroize_bytes(mut psk_arr)
+    if wrapped && ticket_buf.len() > 0u64 && ticket_buf.len() <= 65535u64 {
+        let nst = std.bytes.Bytes.with_capacity(4 + 4 + 4 + 1 + 8 + 2 + ticket_buf.len() + 2)
+        nst.push_byte(HS_NEW_SESSION_TICKET)
+        let body: u64 = hs_open_len(mut nst, 3)
+        nst.push_u32_be(TICKET_MAX_LIFETIME_SEC)
+        nst.push_u32_be(age_add)
+        nst.push_byte(8u8)
+        nst.push_bytes(nonce)
+        nst.push_u16_be(ticket_buf.len().to_u16())
+        nst.push_bytes(ticket_buf.view_of())
+        nst.push_u16_be(0)
+        hs_close_len(mut nst, body, 3)
+        srv_seal_flight(mut write, nst.view_of(), mut tx)
+        zeroize_buffer(mut nst)
+    }
+    zeroize_buffer(mut ticket_buf)
+    zeroize_bytes(mut nonce)
+}
+
 /// Converts the split state to a normal session only after client Finished has authenticated.
 /// Wipes the borrowed flight in its caller's slot via `srv_wipe_flight` (including its
 /// transcript state) and leaves disarming the guards to the caller.
-priv fn srv_establish(mut flight: ServerFlight) -> ServerProgress {
+priv fn srv_establish(mut flight: ServerFlight, mut tx: std.bytes.Bytes) -> ServerProgress {
     let n = flight.suite.hash().len()
     let read = HalfConn.from_secret(flight.suite, flight.read_secret[0..n])
     let write = HalfConn.from_secret(flight.suite, flight.write_secret[0..n])
+    if flight.client_psk_dhe_ke && !flight.session_tickets_disabled && ticket_shared_keys_non_empty(flight.ticket_keys) {
+        srv_issue_ticket(mut flight, mut write, mut tx)
+    }
     let keylog = std.mem.replace<std.bytes.Bytes>(mut flight.keylog, std.bytes.Bytes.new())
     let state: TrafficState = TrafficState {
         suite: flight.suite, role: ConnectionRole.Server, read, write,
@@ -895,7 +1234,10 @@ priv fn srv_establish(mut flight: ServerFlight) -> ServerProgress {
         local_certificate: std.mem.replace<Vec<Vec<u8>>>(mut flight.local_certificate, []),
         peer_certificates: std.mem.replace<Vec<Vec<u8>>>(mut flight.client_peer_certificates, []),
         verified_chain: std.mem.replace<Vec<Vec<u8>>>(mut flight.client_verified_chain, []),
+        did_resume: flight.resumed,
     }
+    let released_keys: std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>> = std.mem.replace<std.sync.Shared<std.sync.Mutex<Vec<SharedTicketKey>>>>(mut flight.ticket_keys, ticket_new_shared_keys([]))
+    ticket_release_shared_keys(move released_keys)
     srv_wipe_flight(mut flight)
     ServerProgress.Established { session: hs_established(move state), peer }
 }
@@ -912,7 +1254,7 @@ priv fn srv_await_finished(move flight: ServerFlight, mut rx: std.bytes.Bytes, m
             }
             SrvFlightTook.Verified { len } => {
                 at += len
-                let out = srv_establish(mut f)
+                let out = srv_establish(mut f, mut tx)
                 srv_disarm_flight(move f)
                 break out
             }

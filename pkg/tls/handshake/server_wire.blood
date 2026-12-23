@@ -21,8 +21,20 @@ priv struct ServerClientHello {
     priv scheme: SigScheme
     priv sni_matched: bool
     priv sni_name: Option<str>
+    /// Raw SNI host name, empty when absent.
+    priv sni_str: str = ""
     priv alpn: Option<str>
     priv early_data: bool
+    priv psk_dhe_ke: bool = false
+    priv selected_psk: Option<u16> = .None
+    /// Offered suites indexed as `SUITES`.
+    priv offered: [bool; 3] = [false; 3]
+    priv psk_offer: bool = false
+    priv has_sig_algs: bool = false
+    priv schemes: ServerSchemes = ServerSchemes {}
+    priv sni: Option<HsReader> = .None
+    priv psk_body: Option<HsReader> = .None
+    priv psk_binders_offset: u64 = 0
 }
 
 priv fn srv_read_alpn_offer(src: [u8], body: HsReader) -> Option<HsReader> fails { RuleBroken } {
@@ -181,7 +193,7 @@ priv fn srv_read_shares(src: [u8], body: HsReader, offered: HsReader, retrying: 
 
 /// Validate the two parallel vectors in pre_shared_key (§4.2.11) in lockstep.
 /// Keep each length-prefixed identity and the size of its binder. Neither age nor
-/// binder contents survive a transcript change. We never select a PSK.
+/// binder contents survive a transcript change.
 priv fn srv_psk_identities(src: [u8], body: HsReader, keep: bool) -> Vec<u8> fails { RuleBroken } {
     let b = body
     let identities = hs_vec(mut b, src, 2)?
@@ -216,6 +228,24 @@ priv fn srv_next_psk(src: [u8], mut identities: HsReader, mut binders: HsReader)
     let binder = hs_vec(mut binders, src, 1)?
     if hs_left(ticket) == 0 || hs_left(binder) < 32 { fail RuleBroken { rule: .Decode } }
     .Some((start, ticket.end, hs_left(binder)))
+}
+
+/// Returns the `idx`th offered `(identity, binder)` ranges in `src` for an already validated
+/// `pre_shared_key` extension body, or `.None` when there are fewer entries.
+priv fn srv_psk_entry_at(src: [u8], psk_body: HsReader, idx: u64) -> Option<(HsReader, HsReader)> {
+    let b: HsReader = psk_body
+    let identities: HsReader = try { hs_vec(mut b, src, 2)? } catch { RuleBroken { .. } => return .None }
+    let binders: HsReader = try { hs_vec(mut b, src, 2)? } catch { RuleBroken { .. } => return .None }
+    let i: u64 = 0
+    while i <= idx {
+        if identities.at >= identities.end || binders.at >= binders.end { return .None }
+        let identity: HsReader = try { hs_vec(mut identities, src, 2)? } catch { RuleBroken { .. } => return .None }
+        let _age: u64 = try { hs_take(mut identities, 4)? } catch { RuleBroken { .. } => return .None }
+        let binder: HsReader = try { hs_vec(mut binders, src, 1)? } catch { RuleBroken { .. } => return .None }
+        if i == idx { return .Some((identity, binder)) }
+        i += 1
+    }
+    .None
 }
 
 /// RFC 8446 §4.1.2: CH2 can omit any subset of identities incompatible with the selected hash.
@@ -481,7 +511,10 @@ priv struct SrvParsedHello {
     priv alpn_offer: Option<HsReader>
     priv early_data: bool
     priv psk_modes: bool
+    priv psk_dhe_ke: bool
     priv psk_body: Option<HsReader>
+    priv psk_binders_offset: u64
+    priv has_sig_algs: bool
     priv exts_init: HsReader
     priv fp_ext_len: u64
 }
@@ -544,6 +577,8 @@ priv fn srv_parse_client_hello(msg: [u8], retrying: bool) -> SrvParsedHello fail
     let alpn_offer: Option<HsReader> = Option.None
     let early_data: bool = false
     let psk_modes: bool = false
+    let psk_dhe_ke: bool = false
+    let psk_binders_offset: u64 = 0
     let seen_small: [u16; 32] = [0u16; 32]
     let seen_count: u64 = 0
     let seen_big: Vec<u8> = Vec.new<u8>()
@@ -590,6 +625,11 @@ priv fn srv_parse_client_hello(msg: [u8], retrying: bool) -> SrvParsedHello fail
                 let modes = hs_vec(mut b, msg, 1)?
                 hs_done(b)?
                 if hs_left(modes) == 0 { fail RuleBroken { rule: .Decode } }
+                let scan: HsReader = modes
+                while scan.at < scan.end {
+                    let mode: u8 = hs_u8(mut scan, msg)?
+                    if mode == 1u8 { psk_dhe_ke = true }
+                }
             }
             .Some(.Cookie) => fail RuleBroken { rule: .IllegalParameter }
             .Some(.EarlyData) => {
@@ -611,6 +651,11 @@ priv fn srv_parse_client_hello(msg: [u8], retrying: bool) -> SrvParsedHello fail
                 if exts.at != exts.end { fail RuleBroken { rule: .IllegalParameter } }
                 // Validate wire format now without allocating; copy identities only on HRR/retry.
                 let _ = srv_psk_identities(msg, body, false)?
+                let pb: HsReader = body
+                let _identities: HsReader = hs_vec(mut pb, msg, 2)?
+                psk_binders_offset = pb.at
+                let _binders: HsReader = hs_vec(mut pb, msg, 2)?
+                hs_done(pb)?
                 psk_body = .Some(body)
                 continue
             }
@@ -620,14 +665,15 @@ priv fn srv_parse_client_hello(msg: [u8], retrying: bool) -> SrvParsedHello fail
     }
     if !versions || !tls13 { fail RuleBroken { rule: Rule.VersionDowngrade } }
     if bad_compression { fail RuleBroken { rule: .IllegalParameter } }
-    if !signatures { fail RuleBroken { rule: .MissingExtension } }
+    if !signatures && psk_body is .None { fail RuleBroken { rule: .MissingExtension } }
     let groups = offered_groups ?? fail RuleBroken { rule: .MissingExtension }
     let body = share_body ?? fail RuleBroken { rule: .MissingExtension }
     let shares = srv_read_shares(msg, body, groups, retrying)?
     SrvParsedHello {
         session_id: session, client_random, suites, offered, client_prefers_chacha,
         groups_list: groups, supported,
-        sig_list, schemes, shares, sni, alpn_offer, early_data, psk_modes, psk_body,
+        sig_list, schemes, shares, sni, alpn_offer, early_data, psk_modes,
+        psk_dhe_ke, psk_body, psk_binders_offset, has_sig_algs: signatures,
         exts_init, fp_ext_len,
     }
 }
@@ -682,13 +728,63 @@ priv fn srv_override_sni_matched(ov: SharedServerIdentity, msg: [u8], sni: Optio
     false
 }
 
+/// Whether `cfg` allows `suite` when no explicit list is configured (all default suites) or when
+/// `suite` is named in its server-preference list.
+priv fn srv_suite_allowed(cfg: SharedServerConfig, suite: CipherSuite) -> bool {
+    if cfg.suites.len() == 0u64 { return true }
+    for allowed in cfg.suites {
+        if allowed == suite { return true }
+    }
+    false
+}
+
+/// Whether the ClientHello SNI names a configured identity (or the dynamic override identity).
+/// An absent SNI never matches; a present name that only hits the fallback identity is not
+/// acknowledged (RFC 6066 §3).
+priv fn srv_sni_matches_config(cfg: SharedServerConfig, msg: [u8], sni: Option<HsReader>, override_identity: Option<SharedServerIdentity>) -> bool {
+    match override_identity {
+        .Some(ov) => srv_override_sni_matched(ov, msg, sni)
+        .None => {
+            let .Some(span) = sni else { return false }
+            let name: [u8] = msg[span.at..span.end]
+            for i in 0..cfg.identities.len() {
+                for pattern in cfg.identities[i].names {
+                    if dns_name_matches(pattern, name) { return true }
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Selects the server identity and signature scheme for a full handshake, enforcing the
+/// mandatory `signature_algorithms` extension and a common scheme.
+priv fn srv_pick_hello_identity(cfg: SharedServerConfig, msg: [u8], ch: ServerClientHello, override_identity: Option<SharedServerIdentity>) -> (u64, SigScheme, bool) fails { RuleBroken } {
+    if !ch.has_sig_algs { fail RuleBroken { rule: Rule.MissingExtension } }
+    if !ch.schemes.any { fail RuleBroken { rule: Rule.NoCommonSignature } }
+    match override_identity {
+        .Some(ov) => {
+            let picked: SigScheme = srv_pick_scheme(ov.key.kind, ov.key.form, ch.schemes) ?? fail RuleBroken { rule: Rule.NoCommonSignature }
+            let matched: bool = srv_override_sni_matched(ov, msg, ch.sni)
+            (0u64, picked, matched)
+        }
+        .None => srv_choose_identity_scheme(cfg, msg, ch.sni, ch.schemes)?
+    }
+}
+
 /// Parses one complete ClientHello and, for CH2, enforces every RFC-permitted change and no others.
 /// When `override_identity` is present, its key and names select the scheme and SNI acknowledgment
 /// instead of `cfg.identities`; an absent SNI never sets `sni_matched`.
-priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<ServerRetry>, override_identity: Option<SharedServerIdentity>) -> ServerClientHello fails { RuleBroken } {
+/// When `allow_psk` is true and the client offers `psk_dhe_ke` with a `pre_shared_key` extension,
+/// the server identity/signature checks are deferred so the caller can attempt resumption first.
+priv fn srv_read_client_hello_inner(cfg: SharedServerConfig, msg: [u8], retry: Option<ServerRetry>, override_identity: Option<SharedServerIdentity>, allow_psk: bool) -> ServerClientHello fails { RuleBroken } {
     let retrying = retry is .Some(_)
     let parsed: SrvParsedHello = srv_parse_client_hello(msg, retrying)?
-    if !parsed.schemes.any { fail RuleBroken { rule: Rule.NoCommonSignature } }
+    let psk_offer: bool = allow_psk && parsed.psk_dhe_ke && parsed.psk_body is .Some(_)
+    if !psk_offer {
+        if !parsed.has_sig_algs { fail RuleBroken { rule: Rule.MissingExtension } }
+        if !parsed.schemes.any { fail RuleBroken { rule: Rule.NoCommonSignature } }
+    }
     if parsed.psk_body is .Some(_) && !parsed.psk_modes { fail RuleBroken { rule: .MissingExtension } }
     if parsed.early_data && parsed.psk_body is .None { fail RuleBroken { rule: .IllegalParameter } }
     let suite = srv_choose_suite(cfg, parsed.offered, parsed.client_prefers_chacha)?
@@ -706,24 +802,38 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
             fail RuleBroken { rule: .IllegalParameter }
         }
     }
-    let (identity, scheme, sni_matched): (u64, SigScheme, bool) = match override_identity {
-        .Some(ov) => {
-            let picked: SigScheme = srv_pick_scheme(ov.key.kind, ov.key.form, parsed.schemes) ?? fail RuleBroken { rule: Rule.NoCommonSignature }
-            let matched: bool = srv_override_sni_matched(ov, msg, parsed.sni)
-            (0u64, picked, matched)
-        }
-        .None => srv_choose_identity_scheme(cfg, msg, parsed.sni, parsed.schemes)?
-    }
     let alpn = srv_choose_alpn(cfg, msg, parsed.alpn_offer)?
+    let sni_str: str = match parsed.sni {
+        .Some(span) => std.text.from_utf8_lossy(msg[span.at..span.end]),
+        .None => "",
+    }
     let sni_name: Option<str> = match parsed.sni {
-        .Some(span) => Option.Some(std.text.from_utf8_lossy(msg[span.at..span.end])),
+        .Some(_) => Option.Some(sni_str.clone()),
         .None => Option.None,
     }
-    ServerClientHello {
+    let ch: ServerClientHello = ServerClientHello {
         session_id: parsed.session_id, client_random: parsed.client_random, suite, group, share,
-        fingerprint, psk_fingerprint, identity, scheme, sni_matched, sni_name, alpn,
-        early_data: parsed.early_data,
+        fingerprint, psk_fingerprint,
+        identity: 0u64, scheme: SigScheme.Ed25519, sni_matched: false,
+        sni_name, sni_str, alpn, early_data: parsed.early_data,
+        psk_dhe_ke: parsed.psk_dhe_ke, selected_psk: Option.None,
+        offered: parsed.offered, psk_offer,
+        has_sig_algs: parsed.has_sig_algs, schemes: parsed.schemes, sni: parsed.sni,
+        psk_body: parsed.psk_body, psk_binders_offset: parsed.psk_binders_offset,
     }
+    if !psk_offer {
+        let (identity, scheme, sni_matched) = srv_pick_hello_identity(cfg, msg, ch, override_identity)?
+        ch.identity = identity
+        ch.scheme = scheme
+        ch.sni_matched = sni_matched
+    }
+    ch
+}
+
+/// Full-handshake ClientHello reader: tests call this directly to check syntax, negotiation and
+/// identity selection without a PSK attempt.
+priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<ServerRetry>, override_identity: Option<SharedServerIdentity>) -> ServerClientHello fails { RuleBroken } {
+    srv_read_client_hello_inner(cfg, msg, retry, override_identity, false)?
 }
 
 priv fn srv_push_hello(ch: ServerClientHello, session_id: [u8], random: [u8; 32], public: [u8], retry: bool, mut out: std.bytes.Bytes) {
@@ -749,6 +859,11 @@ priv fn srv_push_hello(ch: ServerClientHello, session_id: [u8], random: [u8; 32]
         push_be16(mut out, ch.group.code())
         push_be16(mut out, public.len.to_u16())
         out.push_bytes(public)
+        if ch.selected_psk is .Some(idx) {
+            push_be16(mut out, hs_ext_code(.PreSharedKey))
+            push_be16(mut out, 2)
+            push_be16(mut out, idx)
+        }
     }
     hs_close_len(mut out, exts, 2)
     hs_close_len(mut out, body, 3)

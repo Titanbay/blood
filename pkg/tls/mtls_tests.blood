@@ -1329,7 +1329,7 @@ test "static ClientSecrets sends empty Certificate when no sig scheme overlaps" 
 
     let out_tx = std.bytes.Bytes.new()
     let peer = PeerInfo {
-        suite: fl.suite, group: fl.group, scheme: SigScheme.Ed25519,
+        suite: fl.suite, group: fl.group, scheme: Option.Some { value: SigScheme.Ed25519 },
         alpn: Option.None, did_hrr: false, sni: Option.Some("example.test"),
         peer_certificates: [], verified_chain: [],
         chain_len: 1u8, not_after: MTLS_LATER.ns / 1000000000,
