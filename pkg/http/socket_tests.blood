@@ -707,11 +707,23 @@ priv fn sock_test_tls_client_session() -> tls.Session
     let c_tx = std.bytes.Bytes.new()
     let chs: tls.TlsHandshake = match tls.TlsHandshake.client(move cfg, sock_test_key(10), now).step(mut c_rx, mut c_tx)? {
         .NeedMore { hs } => hs,
+        .VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Certificate }
+        },
+        .VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
+        },
         .Established { session, .. } => return session,
     }
     let srv_res: Result<(), tls.Error> = try {
         match srv.handshake(sock_test_key(11)).step(mut c_tx, mut c_rx)? {
             .NeedMore { hs } => { let _ = hs.abort() },
+            .NeedHelloDecision { decision, .. } => {
+                decision.abort()
+                fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.ClientHello }
+            },
             .Established { session, .. } => session.abort(),
         }
         .Ok(())
@@ -723,6 +735,14 @@ priv fn sock_test_tls_client_session() -> tls.Session
     c_tx.clear()
     match chs.step(mut c_rx, mut c_tx)? {
         .Established { session, .. } => session,
+        .VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Certificate }
+        },
+        .VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
+        },
         .NeedMore { hs } => fail tls.Error.Truncated { at: hs.abort() },
     }
 }

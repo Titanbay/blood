@@ -394,9 +394,35 @@ priv fn srv_choose_group(cfg: SharedServerConfig, supported_x: bool, supported_p
     fail RuleBroken { rule: .NoCommonGroup }
 }
 
-/// Parses one complete ClientHello and, for CH2, enforces every RFC-permitted change and no others.
-priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<ServerRetry>) -> ServerClientHello fails { RuleBroken } {
-    let retrying = retry is .Some(_)
+/// Syntax and extension content shared by `srv_inspect_client_hello` and
+/// `srv_read_client_hello`, before either applies server policy. The readers index into the
+/// message; nothing here copies a name or list.
+priv struct SrvParsedHello {
+    priv session_id: HsReader
+    priv client_random: [u8; 32]
+    priv suites: HsReader
+    priv offered: [bool; 3]
+    priv client_prefers_chacha: bool
+    priv groups_list: HsReader
+    priv supported_x: bool
+    priv supported_p: bool
+    priv supported_p384: bool
+    priv supported_p521: bool
+    priv sig_list: HsReader
+    priv schemes: ServerSchemes
+    priv shares: ServerShares
+    priv sni: Option<HsReader>
+    priv alpn_offer: Option<HsReader>
+    priv early_data: bool
+    priv psk_modes: bool
+    priv psk_body: Option<HsReader>
+    priv exts_init: HsReader
+    priv fp_ext_len: u64
+}
+
+/// Parses and validates the wire syntax and per-extension rules of one ClientHello
+/// (RFC 8446 §4.1.2, §4.2), including the RFC 8446 §4.1.2 retry flag for CH2.
+priv fn srv_parse_client_hello(msg: [u8], retrying: bool) -> SrvParsedHello fails { RuleBroken } {
     if msg.len < 4 || msg[0] != HS_CLIENT_HELLO { fail RuleBroken { rule: Rule.UnexpectedMessage } }
     let r: HsReader = hs_body(msg)
     // RFC 8446 §4.2.1: ignore ClientHello.legacy_version when supported_versions is present;
@@ -425,8 +451,9 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
     // `srv_choose_suite` honours when no suites are configured.
     let saw_known: bool = false
     let client_prefers_chacha: bool = false
-    while suites.at < suites.end {
-        let code = hs_u16(mut suites, msg)?
+    let suite_scan: HsReader = suites
+    while suite_scan.at < suite_scan.end {
+        let code = hs_u16(mut suite_scan, msg)?
         for i in 0..SUITES.len {
             if SUITES[i].code() == code {
                 offered[i] = true
@@ -445,6 +472,7 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
     let supported_p384: bool = false
     let supported_p521: bool = false
     let signatures: bool = false
+    let sig_list: HsReader = HsReader { at: 0, end: 0 }
     let schemes: ServerSchemes = ServerSchemes {}
     let share_body: Option<HsReader> = .None
     let sni: Option<HsReader> = Option.None
@@ -470,8 +498,9 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
             .Some(.SupportedGroups) => {
                 let list = hs_read_codes(msg, body, 2)?
                 offered_groups = .Some(list)
-                while list.at < list.end {
-                    let group = hs_u16(mut list, msg)?
+                let scan: HsReader = list
+                while scan.at < scan.end {
+                    let group = hs_u16(mut scan, msg)?
                     if group == Group.X25519.code() { supported_x = true }
                     if group == Group.Secp256r1.code() { supported_p = true }
                     if group == Group.Secp384r1.code() { supported_p384 = true }
@@ -481,8 +510,10 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
             .Some(.SignatureAlgorithms) => {
                 signatures = true
                 let list = hs_read_codes(msg, body, 2)?
-                while list.at < list.end {
-                    let code = hs_u16(mut list, msg)?
+                sig_list = list
+                let scan: HsReader = list
+                while scan.at < scan.end {
+                    let code = hs_u16(mut scan, msg)?
                     if SigScheme.from_code(code) is .Some(scheme) { srv_record_scheme(mut schemes, scheme) }
                 }
             }
@@ -521,39 +552,111 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
         }
         fp_ext_len += 4 + hs_left(body)
     }
-    if !versions || !tls13 { fail RuleBroken { rule: .VersionDowngrade } }
+    if !versions || !tls13 { fail RuleBroken { rule: Rule.VersionDowngrade } }
     if bad_compression { fail RuleBroken { rule: .IllegalParameter } }
     if !signatures { fail RuleBroken { rule: .MissingExtension } }
     let groups = offered_groups ?? fail RuleBroken { rule: .MissingExtension }
     let body = share_body ?? fail RuleBroken { rule: .MissingExtension }
     let shares = srv_read_shares(msg, body, groups, retrying)?
-    if !schemes.any { fail RuleBroken { rule: Rule.NoCommonSignature } }
-    if psk_body is .Some(_) && !psk_modes { fail RuleBroken { rule: .MissingExtension } }
-    if early_data && psk_body is .None { fail RuleBroken { rule: .IllegalParameter } }
-    let suite = srv_choose_suite(cfg, offered, client_prefers_chacha)?
-    let (group, share) = srv_choose_group(cfg, supported_x, supported_p, supported_p384, supported_p521, shares)?
+    SrvParsedHello {
+        session_id: session, client_random, suites, offered, client_prefers_chacha,
+        groups_list: groups, supported_x, supported_p, supported_p384, supported_p521,
+        sig_list, schemes, shares, sni, alpn_offer, early_data, psk_modes, psk_body,
+        exts_init, fp_ext_len,
+    }
+}
+
+/// Validates one ClientHello and reports what it offered without server-specific policy:
+/// no suite, group, signature scheme, or ALPN choice is applied, and no identity is selected.
+priv fn srv_inspect_client_hello(msg: [u8]) -> ClientHelloInfo fails { RuleBroken } {
+    let parsed: SrvParsedHello = srv_parse_client_hello(msg, false)?
+    if parsed.psk_body is .Some(_) && !parsed.psk_modes { fail RuleBroken { rule: .MissingExtension } }
+    if parsed.early_data && parsed.psk_body is .None { fail RuleBroken { rule: .IllegalParameter } }
+    let suites: Vec<CipherSuite> = []
+    let suite_scan: HsReader = parsed.suites
+    while suite_scan.at < suite_scan.end {
+        let code: u16 = hs_u16(mut suite_scan, msg)?
+        if CipherSuite.from_code(code) is .Some(suite) { suites.push(suite) }
+    }
+    let groups: Vec<Group> = []
+    let group_scan: HsReader = parsed.groups_list
+    while group_scan.at < group_scan.end {
+        let code: u16 = hs_u16(mut group_scan, msg)?
+        if Group.from_code(code) is .Some(group) { groups.push(group) }
+    }
+    let sig_schemes: Vec<SigScheme> = []
+    let sig_scan: HsReader = parsed.sig_list
+    while sig_scan.at < sig_scan.end {
+        let code: u16 = hs_u16(mut sig_scan, msg)?
+        if SigScheme.from_code(code) is .Some(scheme) { sig_schemes.push(scheme) }
+    }
+    let alpn: Vec<str> = []
+    if parsed.alpn_offer is .Some(list) {
+        let scan: HsReader = list
+        while scan.at < scan.end {
+            let proto: HsReader = hs_vec(mut scan, msg, 1)?
+            alpn.push(std.text.from_utf8_lossy(msg[proto.at..proto.end]))
+        }
+    }
+    let sni: Option<str> = match parsed.sni {
+        .Some(span) => Option.Some(std.text.from_utf8_lossy(msg[span.at..span.end])),
+        .None => Option.None,
+    }
+    ClientHelloInfo { sni, alpn, suites, groups, sig_schemes }
+}
+
+/// Whether an override identity matches the client's SNI name through one of its patterns.
+/// Without SNI there is nothing to match (RFC 8446 §4.3.1 never acknowledges an absent SNI).
+priv fn srv_override_sni_matched(ov: SharedServerIdentity, msg: [u8], sni: Option<HsReader>) -> bool {
+    let .Some(span) = sni else { return false }
+    let name: [u8] = msg[span.at..span.end]
+    for pattern in ov.names {
+        if dns_name_matches(pattern, name) { return true }
+    }
+    false
+}
+
+/// Parses one complete ClientHello and, for CH2, enforces every RFC-permitted change and no others.
+/// When `override_identity` is present, its key and names select the scheme and SNI acknowledgment
+/// instead of `cfg.identities`; an absent SNI never sets `sni_matched`.
+priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<ServerRetry>, override_identity: Option<SharedServerIdentity>) -> ServerClientHello fails { RuleBroken } {
+    let retrying = retry is .Some(_)
+    let parsed: SrvParsedHello = srv_parse_client_hello(msg, retrying)?
+    if !parsed.schemes.any { fail RuleBroken { rule: Rule.NoCommonSignature } }
+    if parsed.psk_body is .Some(_) && !parsed.psk_modes { fail RuleBroken { rule: .MissingExtension } }
+    if parsed.early_data && parsed.psk_body is .None { fail RuleBroken { rule: .IllegalParameter } }
+    let suite = srv_choose_suite(cfg, parsed.offered, parsed.client_prefers_chacha)?
+    let (group, share) = srv_choose_group(cfg, parsed.supported_x, parsed.supported_p, parsed.supported_p384, parsed.supported_p521, parsed.shares)?
     let save_fp: bool = retry is .None && share is .None
-    let fingerprint: Vec<u8> = if save_fp { srv_client_hello_fingerprint(msg, exts_init, fp_ext_len)? } else { [] }
-    let psk_fingerprint: Vec<u8> = match psk_body {
+    let fingerprint: Vec<u8> = if save_fp { srv_client_hello_fingerprint(msg, parsed.exts_init, parsed.fp_ext_len)? } else { [] }
+    let psk_fingerprint: Vec<u8> = match parsed.psk_body {
         .Some(pb) => if save_fp { srv_psk_identities(msg, pb, true)? } else { [] }
         .None => []
     }
     if retry is .Some(expected) {
         if suite != expected.suite || group != expected.group || share is .None
-            || !srv_client_hello_matches(msg, exts_init, expected.fingerprint.view_of())?
-            || !srv_retry_psks_match(expected.psk_fingerprint.view_of(), msg, psk_body, suite.hash().len())? {
+            || !srv_client_hello_matches(msg, parsed.exts_init, expected.fingerprint.view_of())?
+            || !srv_retry_psks_match(expected.psk_fingerprint.view_of(), msg, parsed.psk_body, suite.hash().len())? {
             fail RuleBroken { rule: .IllegalParameter }
         }
     }
-    let (identity, scheme, sni_matched) = srv_choose_identity_scheme(cfg, msg, sni, schemes)?
-    let alpn = srv_choose_alpn(cfg, msg, alpn_offer)?
-    let sni_name: Option<str> = match sni {
+    let (identity, scheme, sni_matched): (u64, SigScheme, bool) = match override_identity {
+        .Some(ov) => {
+            let picked: SigScheme = srv_pick_scheme(ov.key.kind, ov.key.form, parsed.schemes) ?? fail RuleBroken { rule: Rule.NoCommonSignature }
+            let matched: bool = srv_override_sni_matched(ov, msg, parsed.sni)
+            (0u64, picked, matched)
+        }
+        .None => srv_choose_identity_scheme(cfg, msg, parsed.sni, parsed.schemes)?
+    }
+    let alpn = srv_choose_alpn(cfg, msg, parsed.alpn_offer)?
+    let sni_name: Option<str> = match parsed.sni {
         .Some(span) => Option.Some(std.text.from_utf8_lossy(msg[span.at..span.end])),
         .None => Option.None,
     }
     ServerClientHello {
-        session_id: session, client_random, suite, group, share,
-        fingerprint, psk_fingerprint, identity, scheme, sni_matched, sni_name, alpn, early_data,
+        session_id: parsed.session_id, client_random: parsed.client_random, suite, group, share,
+        fingerprint, psk_fingerprint, identity, scheme, sni_matched, sni_name, alpn,
+        early_data: parsed.early_data,
     }
 }
 
@@ -617,17 +720,17 @@ priv fn srv_push_encrypted_extensions(sni_matched: bool, alpn: Option<str>, mut 
     hs_close_len(mut out, body, 3)
 }
 
-priv fn srv_push_certificate(cfg: SharedServerConfig, identity: u64, mut out: std.bytes.Bytes) {
+priv fn srv_push_certificate_chain(chain: [Vec<u8>], mut out: std.bytes.Bytes) {
     // 1 type + 3 body len + 1 context len + 3 list len = 8; each entry adds 3 len + 2 empty ext len.
     let total: u64 = 8
-    for cert in cfg.identities[identity].chain { total += 5 + cert.len() }
+    for cert in chain { total += 5 + cert.len() }
     out.reserve(total)
     out.push_byte(HS_CERTIFICATE)
     let body: u64 = hs_open_len(mut out, 3)
     let context: u64 = hs_open_len(mut out, 1)
     hs_close_len(mut out, context, 1)
     let list: u64 = hs_open_len(mut out, 3)
-    for cert in cfg.identities[identity].chain {
+    for cert in chain {
         let entry: u64 = hs_open_len(mut out, 3)
         out.push_bytes(cert.view_of())
         hs_close_len(mut out, entry, 3)
@@ -638,14 +741,14 @@ priv fn srv_push_certificate(cfg: SharedServerConfig, identity: u64, mut out: st
     hs_close_len(mut out, body, 3)
 }
 
-priv fn srv_push_certificate_verify_signed(cfg: SharedServerConfig, identity: u64, scheme: SigScheme, signed: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { BadSignature } {
+priv fn srv_push_certificate_verify_key_signed(key: SharedServerKey, scheme: SigScheme, signed: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { BadSignature } {
     let mark: u64 = out.len()
     out.push_byte(HS_CERTIFICATE_VERIFY)
     let body: u64 = hs_open_len(mut out, 3)
     push_be16(mut out, scheme.code())
     let sig: u64 = hs_open_len(mut out, 2)
     let ok: bool = try {
-        sign_scheme_raw_into(cfg.identities[identity].key.kind, cfg.identities[identity].key.form, cfg.identities[identity].key.secret.view_of(), scheme, signed, seed, mut out)?
+        sign_scheme_raw_into(key.kind, key.form, key.secret.view_of(), scheme, signed, seed, mut out)?
         out.len() - sig <= 0xffff && out.len() - body <= 0xffffff
     } catch {
         BadSignature {} => false

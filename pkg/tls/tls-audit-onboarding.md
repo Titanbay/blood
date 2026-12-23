@@ -298,7 +298,8 @@ Cumulative non-test `.blood` totals for common engagement scopes:
   `TrustStore.system()`'s `std.sys.TlsRoots`, with no network, clock, or RNG capability), callers
   must supply 32
   fresh OS-CSPRNG bytes (`seed: [u8; 32]`) and an accurate `now: std.time.Timestamp` per handshake,
-  flush pending alert bytes in `tx` on error, and treat transport EOF before an authenticated
+  flush pending alert bytes in `tx` on error, resolve each opted-in hook decision
+  (`ServerHelloDecision`, `ClientVerifyDecision`), and treat transport EOF before an authenticated
   `close_notify` as truncation by calling `abort` or failing the session.
 
 ### 2.3 Compiler and Toolchain TCB
@@ -332,6 +333,14 @@ matching; Ed25519, ECDSA P-256/P-384 (RFC 6979 deterministic signing), RSA-PSS
 with seed-derived salt, including `id-RSASSA-PSS` PKCS#8 keys and leaf certificates with
 plain-key promotion or fixed-hash narrowing), and RSA PKCS#1 v1.5 (certificate signature
 verification only).
+
+**Opt-in caller hooks (both off by default):** `ServerConfig.dynamic_hello` yields
+`ServerProgress.NeedHelloDecision` with a linear `ServerHelloDecision` and a `ClientHelloInfo` summary.
+`ServerHelloDecision.with_identity` runs full identity validation (chain, key, RSA form, DNS names) and
+never acknowledges SNI when the ClientHello sent none. `ClientConfig.custom_verify` yields
+`Progress.VerifyPeerCertificate` (only after X.509 path validation succeeds) and
+`Progress.VerifyConnection`, each with a linear `ClientVerifyDecision`. A hook can refuse a connection but
+cannot skip a check: CertificateVerify and Finished still verify after `VerifyPeerCertificate`.
 
 **Explicit non-goals (not implemented or out of scope):**
 
@@ -422,7 +431,7 @@ Also present: `pkg/tls/package.blood`, `pkg/tls/README.md`, and 30 `pkg/tls/*_te
 
 | File | Subset | Raw LOC | Code LOC | Role |
 | --- | --- | ---: | ---: | --- |
-| `pkg/tls/types.blood` | Client + server | 1,096 | 739 | Code points, `Group`, failure types, config structs, `TlsHandshake`, `tls.Session` |
+| `pkg/tls/types.blood` | Client + server | 1,096 | 739 | Code points, `Group`, failure types, config structs (`dynamic_hello`, `custom_verify`), hook decision tokens, `TlsHandshake`, `tls.Session` |
 | `pkg/tls/bytes.blood` | Client + server | 66 | 46 | Big-endian reads/writes, array-to-slice helpers |
 | `pkg/tls/ct.blood` | Client + server | 32 | 12 | Linear `WipeGuard` (`new`, `priv disarm`; `tls.internal.disarm_wipe_guard` wrapper), `zeroize_bytes`, `zeroize_buffer` |
 | `pkg/tls/sha2.blood` | Client + server | 247 | 178 | Inline `Sha2` and `Hmac` wrapping `std.crypto` behind `WipeGuard` |
@@ -440,14 +449,14 @@ Also present: `pkg/tls/package.blood`, `pkg/tls/README.md`, and 30 `pkg/tls/*_te
 | `pkg/tls/trust.blood` | Client + server | 315 | 219 | Trust anchors, PEM parsing, `TrustStore.system()` (`needs { std.sys.TlsRoots }`) |
 | `pkg/tls/record.blood` | Client + server | 394 | 267 | Record framing, `HalfConn`, per-direction keys/IVs/sequence numbers, padding |
 | `pkg/tls/handshake.blood` | Client + server | 804 | 554 | Shared handshake parsing, key schedule, traffic labels, `Finished` |
-| `pkg/tls/handshake/wire.blood` | Client + server | 782 | 626 | Handshake wire encoding/decoding for client and server flights |
-| `pkg/tls/handshake/client.blood` | Client + server | 781 | 473 | Client state machine, server-flight handling, `tls.Session` methods |
+| `pkg/tls/handshake/wire.blood` | Client + server | 782 | 626 | Handshake wire encoding/decoding for client and server flights, `custom_verify` pause points |
+| `pkg/tls/handshake/client.blood` | Client + server | 781 | 473 | Client state machine, server-flight handling, `ClientVerifyDecision` resolution, `tls.Session` methods |
 | `pkg/tls/sign.blood` | Server / issuance | 260 | 219 | RFC 6979 deterministic ECDSA P-256 and P-384 signing, canonical DER encoding |
 | `pkg/tls/rsa_sign.blood` | Server / issuance | 1,058 | 886 | RSA-PSS CRT signing (2048–4096-bit), CRT validation, cached Montgomery params, fault check |
 | `pkg/tls/server_config.blood` | Server / issuance | 455 | 407 | Strict PEM/DER identity loading, chain/key checks, SNI and ALPN selection, `ServerKey` |
 | `pkg/tls/x509/write.blood` | Server / issuance | 401 | 338 | P-256 CA/leaf issuance, SKI/AKI, PKCS#8 and PEM encoding |
-| `pkg/tls/handshake/server_wire.blood` | Server / issuance | 593 | 518 | `ClientHello` decoding and server-flight wire encoding |
-| `pkg/tls/handshake/server.blood` | Server / issuance | 559 | 487 | Server TLS 1.3 state machine |
+| `pkg/tls/handshake/server_wire.blood` | Server / issuance | 593 | 518 | `ClientHello` decoding, `ClientHelloInfo` summary, override-identity SNI matching, and server-flight wire encoding |
+| `pkg/tls/handshake/server.blood` | Server / issuance | 559 | 487 | Server TLS 1.3 state machine, `ServerHelloDecision` resolution, and `with_identity` validation |
 
 ### 3.2 `pkg/tls/io/` (2 Non-Test Files)
 

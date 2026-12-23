@@ -76,9 +76,21 @@ priv enum HsHelloTook {
 priv enum HsFlightTook {
     Partial
     More { len: u64 }
+    /// `len` bytes of `rx` were used, and the certificate path verified awaiting caller review.
+    VerifyCert { len: u64, raw_certs: Vec<Vec<u8>>, verified_chain: Vec<Vec<u8>> }
+    /// `len` bytes of `rx` were used, and the server's Finished verified awaiting caller review.
+    VerifyConn { len: u64, peer: PeerInfo }
     /// `len` bytes of `rx` were used, and they completed the server's Finished, which verified.
     Verified { len: u64, peer: PeerInfo }
     Stop { error: Error }
+}
+
+/// What draining `fl.inbox` found: every complete message it held was consumed.
+priv enum HsMessagesOut {
+    None
+    VerifyCert { raw_certs: Vec<Vec<u8>>, verified_chain: Vec<Vec<u8>> }
+    VerifyConn { peer: PeerInfo }
+    Verified { peer: PeerInfo }
 }
 
 /// What `Session.open` found at the front of `rx`.
@@ -682,13 +694,13 @@ priv fn hs_flight_message(mut fl: Flight, mut wait: HsWait, msg: [u8], trailing:
 /// against the borrowed leaf DER without copying the key (falling back to `hs_copy_leaf_key` on
 /// partial/unframed `CertificateVerify` or error). A message's type is judged from its first byte
 /// before its length, and `inbox` is zeroized when drained or on any failure.
-priv fn hs_flight_messages(mut fl: Flight, mut wait: HsWait) -> Option<PeerInfo> fails { RuleBroken, CertRejected } {
+priv fn hs_flight_messages(mut fl: Flight, mut wait: HsWait) -> HsMessagesOut fails { RuleBroken, CertRejected } {
     let inbox: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut fl.inbox, std.bytes.Bytes.new())
     let at: u64 = 0
-    let res: Option<PeerInfo> = try {
+    let res: HsMessagesOut = try {
         loop {
             let n: u64 = inbox.len()
-            if at == n { break Option<PeerInfo>.None }
+            if at == n { break HsMessagesOut.None }
             let rem: [u8] = inbox.view_of()[at..n]
             if !hs_takes(wait, fl.cert_request, rem[0]) { fail RuleBroken { rule: Rule.UnexpectedMessage } }
             let ready = if wait is .Finished {
@@ -696,19 +708,21 @@ priv fn hs_flight_messages(mut fl: Flight, mut wait: HsWait) -> Option<PeerInfo>
             } else {
                 handshake_ready(rem)?
             }
-            let .Some(total) = ready else { break Option<PeerInfo>.None }
+            let .Some(total) = ready else { break HsMessagesOut.None }
             fl.idle = 0
             let end: u64 = at + total
             if (wait is HsWait.Certificate) && rem[0] == HS_CERTIFICATE {
+                // Validate the X.509 path before any caller hook can see the certificate.
                 let (leaf_span, raw_key, not_after, chain_len, peer_certificates, verified_chain) = hs_verify_certificate(mut fl, inbox.view_of()[at..end])?
                 // `hs_flight_message` on CertificateVerify only calls `hs_on_certificate_verify`
                 // and `hs_verified`, `fl.idle` is already 0, and `HsWait.Finished` reads only
                 // `scheme`, `chain_len`, and `not_after`. When a
-                // complete CertificateVerify is already framed in `inbox`, verify directly against
-                // the borrowed leaf DER (falling through on partial or framing-invalid headers, and
-                // setting `HsWait.CertificateVerify` on a body/signature error so `hs_phase(wait)`
-                // reports `Phase.CertificateVerify` identically to the split path).
-                if end < n && inbox.byte(end) == HS_CERTIFICATE_VERIFY {
+                // complete CertificateVerify is already framed in `inbox` and custom verification
+                // is off, verify directly against the borrowed leaf DER (falling through on
+                // partial or framing-invalid headers, and setting `HsWait.CertificateVerify` on a
+                // body/signature error so `hs_phase(wait)` reports `Phase.CertificateVerify`
+                // identically to the split path).
+                if !fl.cfg.custom_verify && end < n && inbox.byte(end) == HS_CERTIFICATE_VERIFY {
                     if (try handshake_ready(inbox.view_of()[end..n])) is .Ok(.Some(cv_len)) {
                         let leaf_der: [u8] = span_bytes(inbox.view_of()[at..end], leaf_span)
                         let scheme: SigScheme = try {
@@ -726,13 +740,29 @@ priv fn hs_flight_messages(mut fl: Flight, mut wait: HsWait) -> Option<PeerInfo>
                     }
                 }
                 let (key_buf, key) = hs_copy_leaf_key(span_bytes(inbox.view_of()[at..end], leaf_span), raw_key)?
+                if fl.cfg.custom_verify {
+                    let raw_certs: Vec<Vec<u8>> = peer_certificates.clone()
+                    let vchain: Vec<Vec<u8>> = verified_chain.clone()
+                    wait = HsWait.CertificateVerify { leaf: Leaf { key_buf, key, not_after, chain_len, peer_certificates, verified_chain, scheme: Option.None } }
+                    at = end
+                    break HsMessagesOut.VerifyCert { raw_certs, verified_chain: vchain }
+                }
                 wait = HsWait.CertificateVerify { leaf: Leaf { key_buf, key, not_after, chain_len, peer_certificates, verified_chain, scheme: Option.None } }
                 at = end
                 continue
             }
             let proved: Option<PeerInfo> = hs_flight_message(mut fl, mut wait, inbox.view_of()[at..end], end < n)?
             at = end
-            if proved is Option.Some { break proved }
+            match move proved {
+                .Some(peer) => {
+                    if fl.cfg.custom_verify {
+                        break HsMessagesOut.VerifyConn { peer }
+                    } else {
+                        break HsMessagesOut.Verified { peer }
+                    }
+                }
+                .None => ()
+            }
         }
     } catch {
         RuleBroken { rule } => { inbox.zeroize(); fl.inbox = move inbox; fail RuleBroken { rule } }
@@ -764,9 +794,11 @@ priv fn hs_flight_record(mut fl: Flight, mut wait: HsWait, rx: [u8]) -> HsFlight
                     let mark: u64 = fl.inbox.len()
                     match fl.read.open(rx[0..total], mut fl.inbox)? {
                         RecordKind.Handshake => {
-                            match hs_flight_messages(mut fl, mut wait)? {
-                                .Some(peer) => HsFlightTook.Verified { len: total, peer }
-                                .None => HsFlightTook.More { len: total }
+                            match move hs_flight_messages(mut fl, mut wait)? {
+                                HsMessagesOut.None => HsFlightTook.More { len: total }
+                                HsMessagesOut.VerifyCert { raw_certs, verified_chain } => HsFlightTook.VerifyCert { len: total, raw_certs, verified_chain }
+                                HsMessagesOut.VerifyConn { peer } => HsFlightTook.VerifyConn { len: total, peer }
+                                HsMessagesOut.Verified { peer } => HsFlightTook.Verified { len: total, peer }
                             }
                         }
                         RecordKind.Alert => {
@@ -781,6 +813,22 @@ priv fn hs_flight_record(mut fl: Flight, mut wait: HsWait, rx: [u8]) -> HsFlight
                     }
                 }
             }
+        }
+    } catch {
+        RuleBroken { rule } => HsFlightTook.Stop { error: Error.Protocol { rule, at: hs_phase(wait) } }
+        CertRejected { fault, depth } => HsFlightTook.Stop { error: Error.Cert { fault, depth } }
+    }
+}
+
+/// Drains complete messages already buffered in `fl.inbox` after a caller verification hook
+/// resumed, mapping parsing failures to the same Stop the record path produces.
+priv fn hs_drain_inbox(mut fl: Flight, mut wait: HsWait) -> HsFlightTook {
+    try {
+        match move hs_flight_messages(mut fl, mut wait)? {
+            HsMessagesOut.None => HsFlightTook.More { len: 0 }
+            HsMessagesOut.VerifyCert { raw_certs, verified_chain } => HsFlightTook.VerifyCert { len: 0, raw_certs, verified_chain }
+            HsMessagesOut.VerifyConn { peer } => HsFlightTook.VerifyConn { len: 0, peer }
+            HsMessagesOut.Verified { peer } => HsFlightTook.Verified { len: 0, peer }
         }
     } catch {
         RuleBroken { rule } => HsFlightTook.Stop { error: Error.Protocol { rule, at: hs_phase(wait) } }

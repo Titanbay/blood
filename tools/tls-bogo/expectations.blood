@@ -406,11 +406,21 @@ priv fn load_trust_store(paths: [std.path.OsPath]) -> Result<tls.TrustStore, Shi
 }
 
 priv fn prepare_client(cfg: ShimConfig) -> Result<tls.ClientConfig, ShimOutcome> needs { std.sys.Fs } {
-    if cfg.curves.len() > 0 && !is_default_client_curves(cfg.curves.view_of()) {
-        return .Err(.Unimplemented { msg: "client -curves customization unsupported by pkg/tls" })
+    let groups: Vec<tls.Group> = if cfg.curves.len() > 0 {
+        let .Some(gs) = map_groups(cfg.curves.view_of()) else {
+            return .Err(.Unimplemented { msg: "unsupported curve in -curves" })
+        }
+        gs
+    } else {
+        []
     }
-    if cfg.tls13_ciphers.len() > 0 && !is_default_client_suites(cfg.tls13_ciphers.view_of()) {
-        return .Err(.Unimplemented { msg: "client -tls13-ciphers customization unsupported by pkg/tls" })
+    let suites: Vec<tls.CipherSuite> = if cfg.tls13_ciphers.len() > 0 {
+        let .Some(ss) = map_suites(cfg.tls13_ciphers.view_of()) else {
+            return .Err(.Unimplemented { msg: "unsupported cipher in -tls13-ciphers" })
+        }
+        ss
+    } else {
+        []
     }
     let sig_schemes: Vec<tls.SigScheme> = if cfg.verify_prefs.len() > 0 {
         let .Some(ss) = map_sig_schemes(cfg.verify_prefs.view_of()) else {
@@ -440,6 +450,8 @@ priv fn prepare_client(cfg: ShimConfig) -> Result<tls.ClientConfig, ShimOutcome>
         roots,
         alpn,
         sig_schemes,
+        suites,
+        groups,
     })
 }
 
@@ -489,6 +501,14 @@ priv fn run_client(
                         return .Fail { msg }
                     }
                 }
+            }
+            .Ok(tls.Progress.VerifyPeerCertificate { decision, .. }) => {
+                decision.abort()
+                return .Fail { msg: "TLS_ERR UNEXPECTED_VERIFY_HOOK:Certificate" }
+            }
+            .Ok(tls.Progress.VerifyConnection { decision, .. }) => {
+                decision.abort()
+                return .Fail { msg: "TLS_ERR UNEXPECTED_VERIFY_HOOK:Finished" }
             }
             .Ok(tls.Progress.Established { session, peer }) => {
                 if cfg.expect_no_peer_cert {
@@ -636,6 +656,10 @@ priv fn run_server(
                         return .Fail { msg }
                     }
                 }
+            }
+            .Ok(tls.ServerProgress.NeedHelloDecision { decision, .. }) => {
+                decision.abort()
+                return .Fail { msg: "TLS_ERR UNEXPECTED_DYNAMIC_HELLO" }
             }
             .Ok(tls.ServerProgress.Established { session, peer }) => {
                 let meta_opt = parse_client_hello_meta(in_sniffer)

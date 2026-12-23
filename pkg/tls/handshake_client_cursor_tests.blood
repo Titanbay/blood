@@ -55,6 +55,14 @@ priv fn hcc_sentinel(len: u64, salt: u64) -> std.bytes.Bytes {
 priv fn hcc_expect_need_more(move p: Progress) -> TlsHandshake fails { Error } {
     match p {
         Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, .. } => {
             session.abort()
             fail Error.Truncated { at: Phase.Connected }
@@ -65,6 +73,14 @@ priv fn hcc_expect_need_more(move p: Progress) -> TlsHandshake fails { Error } {
 priv fn hcc_expect_established(move p: Progress) -> (Session, PeerInfo) fails { Error } {
     match p {
         Progress.Established { session, peer } => (session, peer)
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.NeedMore { hs } => fail Error.Truncated { at: hs.abort() }
     }
 }
@@ -75,6 +91,14 @@ priv fn hcc_step_err(move hs: TlsHandshake, mut rx: std.bytes.Bytes, mut tx: std
             Progress.NeedMore { hs: left } => {
                 let _ = left.abort()
                 Option<Error>.None
+            }
+            Progress.VerifyPeerCertificate { decision, .. } => {
+                decision.abort()
+                Option.Some(Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate })
+            }
+            Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                Option.Some(Error.Protocol { rule: Rule.InternalError, at: Phase.Finished })
             }
             Progress.Established { session, .. } => {
                 session.abort()

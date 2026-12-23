@@ -42,6 +42,14 @@ pub fn hs_drive(move first: TlsHandshake, server: [u8], chunk: u64, mut rx: std.
     loop (cur: TlsHandshake = first, at: u64 = 0) {
         match cur.step(mut rx, mut tx)? {
             Progress.Established { session, peer } => break Progress.Established { session, peer }
+            Progress.VerifyPeerCertificate { decision, .. } => {
+                decision.abort()
+                fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+            }
+            Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
             Progress.NeedMore { hs } => {
                 if at >= server.len { break Progress.NeedMore { hs } }
                 let end: u64 = if at + chunk < server.len { at + chunk } else { server.len }
@@ -69,6 +77,14 @@ pub fn hs_outcome(move cfg: ClientConfig, seed: str, now: std.time.Timestamp, he
     let got: Error = try {
         match hs_drive(TlsHandshake.client(move cfg, hex32(seed), now), server.view_of(), 100000, mut rx, mut tx)? {
             Progress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            Progress.VerifyPeerCertificate { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+            }
+            Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
             Progress.Established { session, peer } => {
                 session.abort()
                 Error.Truncated { at: Phase.Connected }
@@ -100,6 +116,14 @@ pub fn hs_session(mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Session f
     let server: Vec<u8> = hex(HS_B_SERVER_HANDSHAKE)
     match hs_drive(TlsHandshake.client(hs_plain_cfg([X509_ROOT_RSA]), hex32(HS_B_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => fail Error.Truncated { at: hs.abort() }
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, peer } => session
     }
 }
@@ -123,6 +147,14 @@ priv fn hs_error_of(move cfg: ClientConfig, seed: str, server: str) -> Error {
     try {
         match hs_drive(TlsHandshake.client(cfg, hex32(seed), hs_now()), bytes.view_of(), 100000, mut rx, mut tx)? {
             Progress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            Progress.VerifyPeerCertificate { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+            }
+            Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
             Progress.Established { session, peer } => {
                 session.abort()
                 Error.Truncated { at: Phase.Connected }
@@ -279,6 +311,14 @@ test "client handshakes share a large trust store without copying it" {
     defer pinned_client.close()
     match hs_drive(pinned_client.handshake(hex32(HS_B_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            assert false
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            assert false
+        }
         Progress.Established { session, peer } => {
             assert peer.chain_len == 2
             session.abort()
@@ -382,6 +422,8 @@ test "a recorded exchange with OpenSSL: AES-128-GCM, X25519, ECDSA P-256 and ALP
     let server: Vec<u8> = hex(HS_A_SERVER_HANDSHAKE)
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_RSA], ["h2", "http/1.1"]), hex32(HS_A_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer == PeerInfo {
                 suite: CipherSuite.Aes128GcmSha256,
@@ -423,6 +465,8 @@ test "a recorded exchange with OpenSSL: ChaCha20-Poly1305, X25519 and RSA-PSS" {
     let server: Vec<u8> = hex(HS_B_SERVER_HANDSHAKE)
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_RSA], []), hex32(HS_B_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer == PeerInfo {
                 suite: CipherSuite.ChaCha20Poly1305Sha256,
@@ -464,6 +508,8 @@ test "a recorded exchange with OpenSSL: AES-256-GCM, X25519 and ECDSA P-384" {
     let server: Vec<u8> = hex(HS_C_SERVER_HANDSHAKE)
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_EC], []), hex32(HS_C_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer == PeerInfo {
                 suite: CipherSuite.Aes256GcmSha384,
@@ -506,6 +552,8 @@ test "the recorded AES exchanges again, through the production circuit" {
     let server: Vec<u8> = hex(HS_A_SERVER_HANDSHAKE)
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_RSA], ["h2", "http/1.1"]), hex32(HS_A_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer.suite == CipherSuite.Aes128GcmSha256
             assert holds_hex(tx, HS_A_CLIENT_HANDSHAKE)
@@ -528,6 +576,8 @@ test "the recorded AES exchanges again, through the production circuit" {
     let server256: Vec<u8> = hex(HS_C_SERVER_HANDSHAKE)
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_EC], []), hex32(HS_C_SEED), hs_now()), server256.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer.suite == CipherSuite.Aes256GcmSha384
             assert holds_hex(tx, HS_C_CLIENT_HANDSHAKE)
@@ -550,6 +600,8 @@ test "a recorded exchange with OpenSSL: a HelloRetryRequest to P-256, ChaCha20-P
     let server: Vec<u8> = hex(HS_D_SERVER_HANDSHAKE)
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_ED], []), hex32(HS_D_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer == PeerInfo {
                 suite: CipherSuite.ChaCha20Poly1305Sha256,
@@ -591,6 +643,8 @@ test "a recorded exchange with OpenSSL: a client certificate asked for and decli
     let server: Vec<u8> = hex(HS_E_SERVER_HANDSHAKE)
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_RSA], []), hex32(HS_E_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer == PeerInfo {
                 suite: CipherSuite.Aes128GcmSha256,
@@ -632,6 +686,8 @@ test "a recorded exchange arriving one byte at a time" {
     let server: Vec<u8> = hex(HS_B_SERVER_HANDSHAKE)
     match hs_drive(TlsHandshake.client(hs_plain_cfg([X509_ROOT_RSA]), hex32(HS_B_SEED), hs_now()), server.view_of(), 1, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer.suite == CipherSuite.ChaCha20Poly1305Sha256
             assert rx.len() == 0
@@ -651,6 +707,8 @@ test "what follows the server's Finished is left in the buffer for the session" 
     for i in 0..after.len() { server.push(after[i]) }
     match hs_drive(TlsHandshake.client(hs_plain_cfg([X509_ROOT_RSA]), hex32(HS_B_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer.suite == CipherSuite.ChaCha20Poly1305Sha256
             assert rx.len() == after.len()
@@ -1521,6 +1579,14 @@ pub fn hs_session_of(move cfg: ClientConfig, seed: str, exchange: str, mut rx: s
     let server: Vec<u8> = hex(exchange)
     match hs_drive(TlsHandshake.client(move cfg, hex32(seed), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => fail Error.Truncated { at: hs.abort() }
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, peer } => session
     }
 }
@@ -1654,6 +1720,7 @@ pub fn hs_flight_of(move hs: TlsHandshake) -> Flight fails { Error } {
         HandshakeState.WaitCertificate { flight } => TlsHandshake { state: HandshakeState.WaitCertificate { flight } }
         HandshakeState.WaitCertificateVerify { flight, leaf } => TlsHandshake { state: HandshakeState.WaitCertificateVerify { flight, leaf } }
         HandshakeState.WaitFinished { flight, leaf } => TlsHandshake { state: HandshakeState.WaitFinished { flight, leaf } }
+        HandshakeState.ReadyToFinish { flight, peer } => TlsHandshake { state: HandshakeState.ReadyToFinish { flight, peer } }
     }
     fail Error.Truncated { at: other.abort() }
 }
@@ -1665,6 +1732,14 @@ pub fn hs_keyed(mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> TlsHandshak
     for i in 0..hello.len() { rx.push_byte(hello[i]) }
     match TlsHandshake.client(hs_plain_cfg([X509_ROOT_RSA]), hex32(HS_B_SEED), hs_now()).step(mut rx, mut tx)? {
         Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, peer } => {
             session.abort()
             fail Error.Truncated { at: Phase.Connected }
@@ -1700,6 +1775,14 @@ pub fn hs_flight_then(messages: str, alert_hex: str) -> Error fails { Error } {
     let got: Error = try {
         match waiting.step(mut rx, mut tx)? {
             Progress.NeedMore { hs: left } => Error.Truncated { at: left.abort() }
+            Progress.VerifyPeerCertificate { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+            }
+            Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
             Progress.Established { session, peer } => {
                 session.abort()
                 Error.Truncated { at: Phase.Connected }
@@ -1968,6 +2051,14 @@ pub fn hs_ends(move cfg: ClientConfig, seed: str, server: [u8]) -> Error {
     try {
         match hs_drive(TlsHandshake.client(move cfg, hex32(seed), hs_now()), server, 100000, mut rx, mut tx)? {
             Progress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            Progress.VerifyPeerCertificate { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+            }
+            Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
             Progress.Established { session, peer } => {
                 session.abort()
                 Error.Truncated { at: Phase.Connected }
@@ -1993,6 +2084,14 @@ pub fn hs_bad_cfg_outcome(move cfg: ClientConfig) -> Error {
     let outcome: Error = try {
         match TlsHandshake.client(move cfg, hex32(HS_B_SEED), hs_now()).step(mut rx, mut tx)? {
             Progress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            Progress.VerifyPeerCertificate { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+            }
+            Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
             Progress.Established { session, peer } => {
                 session.abort()
                 Error.Truncated { at: Phase.Connected }
@@ -2039,6 +2138,8 @@ test "`TlsHandshake.step` refuses invalid ServerName.Dns and ALPN config cleanly
     let tx = std.bytes.Bytes.new()
     match TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [], [max_alpn]), hex32(HS_B_SEED), hs_now()).step(mut rx, mut tx)? {
         Progress.NeedMore { hs } => assert hs.abort() == Phase.ServerHello
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => { session.abort(); assert false }
     }
     assert tx.len() > 255
@@ -2166,6 +2267,8 @@ priv fn hs_flight_step_more(mut flight: Flight, mut wait: HsWait, rec: [u8]) -> 
     match hs_flight_record(mut flight, mut wait, rec) {
         HsFlightTook.More { .. } => true
         HsFlightTook.Partial => false
+        HsFlightTook.VerifyCert { .. } => false
+        HsFlightTook.VerifyConn { .. } => false
         HsFlightTook.Verified { .. } => false
         HsFlightTook.Stop { .. } => false
     }
@@ -2176,6 +2279,8 @@ priv fn hs_flight_step_rule(mut flight: Flight, mut wait: HsWait, rec: [u8], wan
         HsFlightTook.Stop { error } => error == Error.Protocol { rule: want, at: Phase.EncryptedExtensions }
         HsFlightTook.More { .. } => false
         HsFlightTook.Partial => false
+        HsFlightTook.VerifyCert { .. } => false
+        HsFlightTook.VerifyConn { .. } => false
         HsFlightTook.Verified { .. } => false
     }
 }
@@ -2542,6 +2647,14 @@ test "mid-handshake dummy CCS is sent once and omitted for plain or peer alerts 
     let got: Error = try {
         match hs_drive(TlsHandshake.client(hs_plain_cfg([X509_ROOT_ED]), hex32(HS_D_SEED), hs_now()), srv.view_of(), 100000, mut rx, mut tx)? {
             Progress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            Progress.VerifyPeerCertificate { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+            }
+            Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
             Progress.Established { session, .. } => {
                 session.abort()
                 Error.Truncated { at: Phase.Connected }
@@ -2610,6 +2723,8 @@ test "server Finished rejects trailing bytes in its record and checks MAC before
         HsFlightTook.Stop { error } => error == Error.Protocol { rule: Rule.KeyBoundary, at: Phase.Finished }
         HsFlightTook.Partial => false
         HsFlightTook.More { .. } => false
+        HsFlightTook.VerifyCert { .. } => false
+        HsFlightTook.VerifyConn { .. } => false
         HsFlightTook.Verified { .. } => false
     }
     assert wire_kb
@@ -2680,12 +2795,28 @@ priv fn hs_test_wait_flight(sh_bytes: [u8]) -> Flight fails { Error } {
     let c2s = std.bytes.Bytes.new()
     let cli_hs: TlsHandshake = match cli.step(mut empty, mut c2s)? {
         Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, .. } => { session.abort(); fail Error.Truncated { at: Phase.Connected } }
     }
     let sh = std.bytes.Bytes.new()
     sh.push_bytes(sh_bytes)
     let cli_wait: TlsHandshake = match cli_hs.step(mut sh, mut c2s)? {
         Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, .. } => { session.abort(); fail Error.Truncated { at: Phase.Connected } }
     }
     hs_flight_of(move cli_wait)?
@@ -2699,12 +2830,15 @@ test "hs_flight_messages borrows leaf key on coalesced CertificateVerify and pre
     let ok = true
     match (try cli.step(mut s2c, mut c2s)) {
         .Ok(Progress.NeedMore { hs }) => { let _ = hs.abort() }
+        .Ok(Progress.VerifyPeerCertificate { decision, .. }) => { decision.abort(); ok = false }
+        .Ok(Progress.VerifyConnection { decision, .. }) => { decision.abort(); ok = false }
         .Ok(Progress.Established { session, .. }) => { session.abort(); ok = false }
         .Err(_) => { ok = false }
     }
     let srv_hs = srv.handshake(hex32(SHT_SERVER_SEED))
     match (try srv_hs.step(mut c2s, mut s2c)) {
         .Ok(ServerProgress.NeedMore { hs }) => { let _ = hs.abort() }
+        .Ok(ServerProgress.NeedHelloDecision { decision, .. }) => { decision.abort(); ok = false }
         .Ok(ServerProgress.Established { session, .. }) => { session.abort(); ok = false }
         .Err(_) => { ok = false }
     }
@@ -2743,7 +2877,7 @@ test "hs_flight_messages borrows leaf key on coalesced CertificateVerify and pre
             _ => false,
         }
         fl.inbox.push_bytes(pf[cv_end..pf.len])
-        let r2 = try { (hs_flight_messages(mut fl, mut w1)?) is .Some(_) } catch { RuleBroken { .. } | CertRejected { .. } => false }
+        let r2 = try { (hs_flight_messages(mut fl, mut w1)?) is .Verified { .. } } catch { RuleBroken { .. } | CertRejected { .. } => false }
         coal_ok = r1 && empty_buf && r2
     }
     hs_wipe_flight(mut fl); hs_disarm_flight(move fl)
@@ -2768,7 +2902,7 @@ test "hs_flight_messages borrows leaf key on coalesced CertificateVerify and pre
     let sp1 = try { (hs_flight_messages(mut fl_split, mut w_split)?) is .None } catch { RuleBroken { .. } | CertRejected { .. } => false }
     let copied = match w_split { HsWait.CertificateVerify { leaf } => leaf.key_buf.len() > 0, _ => false }
     fl_split.inbox.push_bytes(pf[cert_end + 6..pf.len])
-    let sp2 = try { (hs_flight_messages(mut fl_split, mut w_split)?) is .Some(_) } catch { RuleBroken { .. } | CertRejected { .. } => false }
+    let sp2 = try { (hs_flight_messages(mut fl_split, mut w_split)?) is .Verified { .. } } catch { RuleBroken { .. } | CertRejected { .. } => false }
     hs_wipe_flight(mut fl_split); hs_disarm_flight(move fl_split)
     assert sp1 && copied && sp2
 }
@@ -2892,6 +3026,16 @@ priv fn hs_ip_peer_sni(move name: ServerName, san: str) -> Option<str> fails { E
         err => { let _ = server_hs.abort(); fail err }
     }) {
         Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            let _ = server_hs.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_hs.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, .. } => {
             session.abort()
             let _ = server_hs.abort()
@@ -2905,6 +3049,11 @@ priv fn hs_ip_peer_sni(move name: ServerName, san: str) -> Option<str> fails { E
         err => { let _ = client_first.abort(); fail err }
     }) {
         ServerProgress.NeedMore { hs } => hs
+        ServerProgress.NeedHelloDecision { decision, .. } => {
+            decision.abort()
+            let _ = client_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+        }
         ServerProgress.Established { session, .. } => {
             session.abort()
             let _ = client_first.abort()
@@ -2920,6 +3069,16 @@ priv fn hs_ip_peer_sni(move name: ServerName, san: str) -> Option<str> fails { E
         Progress.Established { session, peer } => {
             session.abort()
             peer.sni
+        }
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
         Progress.NeedMore { hs } => {
             let at: Phase = hs.abort()
@@ -2937,6 +3096,8 @@ test "a client connecting to a pinned leaf does not duplicate the anchor in veri
     let server: Vec<u8> = hex(HS_C_SERVER_HANDSHAKE)
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_LEAF_P384], []), hex32(HS_C_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer.chain_len == 1
             assert peer.peer_certificates.len() == 1
@@ -3029,6 +3190,8 @@ test "client NSS keylog lines match RFC 8446 secrets, drain once, and wipe with 
     let expected: str = "CLIENT_HANDSHAKE_TRAFFIC_SECRET afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d 60ec9c45cdf8f90d81773d6f70b1fc9bb4fdf45a8083dae55e7128ee3f9a0776\nSERVER_HANDSHAKE_TRAFFIC_SECRET afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d 86d58840cab49fe2e8d0505ca5fb1b0fc16d81d2ffdb21863d85eb8c538c3e5d\nCLIENT_TRAFFIC_SECRET_0 afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d bc4ec715588bb49361d5eefb3cb476fd2cfdab56834eb6eed2e2da8e846597d9\nSERVER_TRAFFIC_SECRET_0 afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d a0f866dc97f5420f76efe07749b84a8003648f5e0ce12f85033e4fea49acc3df\nEXPORTER_SECRET afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d 4ee0d1750b2a550ebd250963fa8dd0ab9404685b217f2d597aa32f0256292481\n"
     match hs_drive(TlsHandshake.client(cfg, hex32(HS_B_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             let log: Vec<u8> = session.take_keylog()
             let want: [u8] = expected
@@ -3057,6 +3220,8 @@ test "client take_keylog drains handshake lines mid-flight and preserves the han
     let tx = std.bytes.Bytes.with_capacity(8192)
     let wait_sh: TlsHandshake = match init.step(mut rx, mut tx)? {
         Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate } }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
         Progress.Established { session, .. } => { session.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
     }
     assert wait_sh.take_keylog().len() == 0
@@ -3064,6 +3229,8 @@ test "client take_keylog drains handshake lines mid-flight and preserves the han
     rx.push_bytes(sh.view_of())
     let wait_ee: TlsHandshake = match wait_sh.step(mut rx, mut tx)? {
         Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate } }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
         Progress.Established { session, .. } => { session.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
     }
     let first: Vec<u8> = wait_ee.take_keylog()
@@ -3075,6 +3242,8 @@ test "client take_keylog drains handshake lines mid-flight and preserves the han
     rx.push_bytes(full[sh.len()..full.len()])
     match wait_ee.step(mut rx, mut tx)? {
         Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             let rest: Vec<u8> = session.take_keylog()
             let want_rest: str = "CLIENT_TRAFFIC_SECRET_0 afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d bc4ec715588bb49361d5eefb3cb476fd2cfdab56834eb6eed2e2da8e846597d9\nSERVER_TRAFFIC_SECRET_0 afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d a0f866dc97f5420f76efe07749b84a8003648f5e0ce12f85033e4fea49acc3df\nEXPORTER_SECRET afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d 4ee0d1750b2a550ebd250963fa8dd0ab9404685b217f2d597aa32f0256292481\n"
@@ -3095,6 +3264,8 @@ test "aborting a flight and marking a session failed zeroize undrained keylog bu
     rx.push_bytes(sh.view_of())
     let waiting: TlsHandshake = match TlsHandshake.client(cfg, hex32(HS_B_SEED), hs_now()).step(mut rx, mut tx)? {
         Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate } }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
         Progress.Established { session, .. } => { session.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
     }
     let fl: Flight = hs_flight_of(move waiting)?
@@ -3110,6 +3281,8 @@ test "aborting a flight and marking a session failed zeroize undrained keylog bu
     let full: Vec<u8> = hex(HS_B_SERVER_HANDSHAKE)
     match hs_drive(TlsHandshake.client(cfg2, hex32(HS_B_SEED), hs_now()), full.view_of(), 100000, mut rx2, mut tx2)? {
         Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert session.state.keylog.len() > 0
             session.mark_failed()
@@ -3125,9 +3298,389 @@ test "key logging disabled captures nothing on a client handshake" {
     let full: Vec<u8> = hex(HS_B_SERVER_HANDSHAKE)
     match hs_drive(TlsHandshake.client(hs_plain_cfg([X509_ROOT_RSA]), hex32(HS_B_SEED), hs_now()), full.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert session.state.keylog.len() == 0 && session.take_keylog().len() == 0
             session.abort()
         }
     }
+}
+
+priv struct HsCustomVerifyOutcome {
+    priv cert_hooks: u64
+    priv conn_hooks: u64
+    priv cert_before_conn: bool
+    priv raw_certs: Vec<Vec<u8>>
+    priv verified_chain: Vec<Vec<u8>>
+    priv conn_peer: Option<PeerInfo>
+    priv final_peer: Option<PeerInfo>
+    priv tx_before_conn_accept: Vec<u8>
+    priv final_tx: Vec<u8>
+    priv established_on_empty_rx: bool
+}
+
+priv fn hs_custom_verify_accept_run(move cfg: ClientConfig, seed: str, server: [u8], chunk: u64, split_first: u64) -> HsCustomVerifyOutcome fails { Error } {
+    cfg.custom_verify = true
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(8192)
+    let cert_hooks: u64 = 0
+    let conn_hooks: u64 = 0
+    let cert_before_conn: bool = false
+    let raw_certs: Vec<Vec<u8>> = []
+    let verified_chain: Vec<Vec<u8>> = []
+    let conn_peer: Option<PeerInfo> = Option.None
+    let final_peer: Option<PeerInfo> = Option.None
+    let tx_before_conn_accept: Vec<u8> = []
+    let established_on_empty_rx: bool = false
+    let max_steps: u64 = server.len + 32
+    let steps: u64 = 0
+    let first_chunk: bool = split_first > 0 && split_first < server.len
+
+    loop (cur: TlsHandshake = TlsHandshake.client(cfg, hex32(seed), hs_now()), at: u64 = 0) {
+        steps += 1
+        if steps > max_steps {
+            let _ = cur.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        let prog: Progress = cur.step(mut rx, mut tx)?
+        match prog {
+            Progress.NeedMore { hs } => {
+                if at >= server.len {
+                    let phase: Phase = hs.abort()
+                    fail Error.Truncated { at: phase }
+                }
+                let take_end: u64 = if first_chunk && at == 0 {
+                    split_first
+                } else if at + chunk < server.len {
+                    at + chunk
+                } else {
+                    server.len
+                }
+                rx.push_bytes(server[at..take_end])
+                continue(hs, take_end)
+            }
+            Progress.VerifyPeerCertificate { decision, raw_certs: rc, verified_chain: vc } => {
+                cert_hooks += 1
+                raw_certs = rc
+                verified_chain = vc
+                if conn_hooks == 0 { cert_before_conn = true }
+                let resumed: TlsHandshake = decision.accept()
+                continue(resumed, at)
+            }
+            Progress.VerifyConnection { decision, peer } => {
+                conn_hooks += 1
+                conn_peer = Option.Some(peer)
+                tx_before_conn_accept = std.slice.to_vec(tx.view_of())
+                let resumed: TlsHandshake = decision.accept()
+                if rx.len() == 0 && at >= server.len {
+                    let empty_rx = std.bytes.Bytes.new()
+                    match resumed.step(mut empty_rx, mut tx)? {
+                        Progress.Established { session, peer: ep } => {
+                            established_on_empty_rx = true
+                            final_peer = Option.Some(ep)
+                            session.abort()
+                            break
+                        }
+                        Progress.NeedMore { hs } => {
+                            let phase: Phase = hs.abort()
+                            fail Error.Truncated { at: phase }
+                        }
+                        Progress.VerifyPeerCertificate { decision: d2, .. } => {
+                            d2.abort()
+                            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+                        }
+                        Progress.VerifyConnection { decision: d2, .. } => {
+                            d2.abort()
+                            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+                        }
+                    }
+                }
+                continue(resumed, at)
+            }
+            Progress.Established { session, peer } => {
+                final_peer = Option.Some(peer)
+                session.abort()
+                break
+            }
+        }
+    }
+    HsCustomVerifyOutcome {
+        cert_hooks,
+        conn_hooks,
+        cert_before_conn,
+        raw_certs,
+        verified_chain,
+        conn_peer,
+        final_peer,
+        tx_before_conn_accept,
+        final_tx: std.slice.to_vec(tx.view_of()),
+        established_on_empty_rx,
+    }
+}
+
+priv fn hs_custom_verify_reject_run(reject_conn: bool, alert: u8) -> (Error, Vec<u8>, u64) {
+    let cfg: ClientConfig = hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_RSA], ["h2", "http/1.1"])
+    cfg.custom_verify = true
+    let server: Vec<u8> = hex(HS_A_SERVER_HANDSHAKE)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(8192)
+    let tx_before: u64 = 0
+    let err: Error = try {
+        loop (cur: TlsHandshake = TlsHandshake.client(cfg, hex32(HS_A_SEED), hs_now()), at: u64 = 0) {
+            match cur.step(mut rx, mut tx)? {
+                Progress.NeedMore { hs } => {
+                    if at >= server.len() {
+                        break Error.Truncated { at: hs.abort() }
+                    }
+                    rx.push_bytes(server[at..server.len()])
+                    continue(hs, server.len())
+                }
+                Progress.VerifyPeerCertificate { decision, .. } => {
+                    if !reject_conn {
+                        tx_before = tx.len()
+                        break decision.reject(alert, mut tx)
+                    }
+                    continue(decision.accept(), at)
+                }
+                Progress.VerifyConnection { decision, .. } => {
+                    if reject_conn {
+                        tx_before = tx.len()
+                        break decision.reject(alert, mut tx)
+                    }
+                    decision.abort()
+                    break Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+                }
+                Progress.Established { session, .. } => {
+                    session.abort()
+                    break Error.Truncated { at: Phase.Connected }
+                }
+            }
+        }
+    } catch { e => e }
+    (err, std.slice.to_vec(tx.view_of()), tx_before)
+}
+
+priv fn hs_custom_verify_abort_run(abort_conn: bool) -> (Vec<u8>, u64) fails { Error } {
+    let cfg: ClientConfig = hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_RSA], ["h2", "http/1.1"])
+    cfg.custom_verify = true
+    let server: Vec<u8> = hex(HS_A_SERVER_HANDSHAKE)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(8192)
+    let tx_before: u64 = 0
+    loop (cur: TlsHandshake = TlsHandshake.client(cfg, hex32(HS_A_SEED), hs_now()), at: u64 = 0) {
+        match cur.step(mut rx, mut tx)? {
+            Progress.NeedMore { hs } => {
+                if at >= server.len() {
+                    fail Error.Truncated { at: hs.abort() }
+                }
+                rx.push_bytes(server[at..server.len()])
+                continue(hs, server.len())
+            }
+            Progress.VerifyPeerCertificate { decision, .. } => {
+                if !abort_conn {
+                    tx_before = tx.len()
+                    decision.abort()
+                    break
+                }
+                continue(decision.accept(), at)
+            }
+            Progress.VerifyConnection { decision, .. } => {
+                tx_before = tx.len()
+                decision.abort()
+                break
+            }
+            Progress.Established { session, .. } => {
+                session.abort()
+                fail Error.Truncated { at: Phase.Connected }
+            }
+        }
+    }
+    (std.slice.to_vec(tx.view_of()), tx_before)
+}
+
+priv fn hs_custom_verify_expect_cert_err(move cfg: ClientConfig) -> (Option<Error>, u64) {
+    cfg.custom_verify = true
+    let server: Vec<u8> = hex(HS_A_SERVER_HANDSHAKE)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(8192)
+    let cert_hooks: u64 = 0
+    let failed: Option<Error> = try {
+        loop (cur: TlsHandshake = TlsHandshake.client(cfg, hex32(HS_A_SEED), hs_now()), at: u64 = 0) {
+            match cur.step(mut rx, mut tx)? {
+                Progress.NeedMore { hs } => {
+                    if at >= server.len() {
+                        fail Error.Truncated { at: hs.abort() }
+                    }
+                    rx.push_bytes(server[at..server.len()])
+                    continue(hs, server.len())
+                }
+                Progress.VerifyPeerCertificate { decision, .. } => {
+                    cert_hooks += 1
+                    decision.abort()
+                    break
+                }
+                Progress.VerifyConnection { decision, .. } => {
+                    decision.abort()
+                    break
+                }
+                Progress.Established { session, .. } => {
+                    session.abort()
+                    break
+                }
+            }
+        }
+        Option.None
+    } catch { err => Option.Some(err) }
+    (failed, cert_hooks)
+}
+
+test "custom_verify accept fires hooks once with full PeerInfo across coalesced, 1-byte, and split delivery" {
+    let server: Vec<u8> = hex(HS_A_SERVER_HANDSHAKE)
+    let cli_full: Vec<u8> = hex(HS_A_CLIENT_HANDSHAKE)
+    let ch_len: u64 = 5 + be16(cli_full.view_of(), 3).to_u64()
+    let want_raw: Vec<Vec<u8>> = [hex(X509_LEAF), hex(X509_INT)]
+    let want_chain: Vec<Vec<u8>> = [hex(X509_LEAF), hex(X509_INT), hex(X509_ROOT_RSA)]
+    let want_peer = PeerInfo {
+        suite: CipherSuite.Aes128GcmSha256,
+        group: Group.X25519,
+        scheme: SigScheme.EcdsaP256Sha256,
+        alpn: Option.Some { value: "h2" },
+        did_hrr: false,
+        sni: Option.Some { value: "example.test" },
+        peer_certificates: want_raw.clone(),
+        verified_chain: want_chain.clone(),
+        chain_len: 2,
+        not_after: 2051222400,
+    }
+    let cases: [(u64, u64); 5] = [
+        (100000u64, 0u64),
+        (1u64, 0u64),
+        (37u64, 127u64),
+        (100000u64, 200u64),
+        (100000u64, server.len() - 40),
+    ]
+    for case in cases {
+        let cfg: ClientConfig = hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_RSA], ["h2", "http/1.1"])
+        let out: HsCustomVerifyOutcome = hs_custom_verify_accept_run(move cfg, HS_A_SEED, server.view_of(), case.0, case.1)?
+        assert out.cert_hooks == 1
+        assert out.conn_hooks == 1
+        assert out.cert_before_conn
+        assert out.raw_certs == want_raw
+        assert out.verified_chain == want_chain
+        assert out.conn_peer == Option.Some(want_peer.clone())
+        assert out.final_peer == Option.Some(want_peer.clone())
+        assert out.tx_before_conn_accept.len() == ch_len
+        assert std.bytes.eq(out.tx_before_conn_accept.view_of(), cli_full.view_of()[0..ch_len])
+        assert out.established_on_empty_rx
+        assert out.final_tx == cli_full
+    }
+}
+
+test "custom_verify reject sends dummy CCS and sealed fatal alert and clamps code 0 to 42" {
+    let cli_full: Vec<u8> = hex(HS_A_CLIENT_HANDSHAKE)
+    let ch_len: u64 = 5 + be16(cli_full.view_of(), 3).to_u64()
+    let dummy_ccs: [u8; 6] = [0x14, 0x03, 0x03, 0x00, 0x01, 0x01]
+
+    // Reject at VerifyPeerCertificate with alert 42.
+    let (e_cert, tx_cert, before_cert) = hs_custom_verify_reject_run(false, 42)
+    assert e_cert == Error.Alert { code: 42, at: Phase.Certificate }
+    assert before_cert == ch_len
+    assert tx_cert.len() == ch_len + 6 + 24
+    assert std.bytes.eq(tx_cert.view_of()[0..ch_len], cli_full.view_of()[0..ch_len])
+    assert std.bytes.eq(tx_cert.view_of()[ch_len..ch_len + 6], dummy_ccs)
+    assert tx_cert[ch_len + 6] == RecordKind.ApplicationData.code()
+    assert tx_cert[ch_len + 9] == 0 && tx_cert[ch_len + 10] == 19
+
+    // Reject at VerifyPeerCertificate with code 0 (CloseNotify) clamps to 42 (BadCertificate).
+    let (e_cert0, tx_cert0, before_cert0) = hs_custom_verify_reject_run(false, 0)
+    assert e_cert0 == Error.Alert { code: 42, at: Phase.Certificate }
+    assert before_cert0 == ch_len
+    assert tx_cert0.len() == ch_len + 6 + 24
+    assert std.bytes.eq(tx_cert0.view_of()[ch_len..ch_len + 6], dummy_ccs)
+    assert tx_cert0[ch_len + 6] == RecordKind.ApplicationData.code()
+    assert tx_cert0[ch_len + 9] == 0 && tx_cert0[ch_len + 10] == 19
+
+    // Reject at VerifyConnection with alert 42 before any client Finished.
+    let (e_conn, tx_conn, before_conn) = hs_custom_verify_reject_run(true, 42)
+    assert e_conn == Error.Alert { code: 42, at: Phase.Finished }
+    assert before_conn == ch_len
+    assert tx_conn.len() == ch_len + 6 + 24
+    assert std.bytes.eq(tx_conn.view_of()[0..ch_len], cli_full.view_of()[0..ch_len])
+    assert std.bytes.eq(tx_conn.view_of()[ch_len..ch_len + 6], dummy_ccs)
+    assert tx_conn[ch_len + 6] == RecordKind.ApplicationData.code()
+    assert tx_conn[ch_len + 9] == 0 && tx_conn[ch_len + 10] == 19
+
+    // Reject at VerifyConnection with code 0 clamps to 42.
+    let (e_conn0, tx_conn0, before_conn0) = hs_custom_verify_reject_run(true, 0)
+    assert e_conn0 == Error.Alert { code: 42, at: Phase.Finished }
+    assert before_conn0 == ch_len
+    assert tx_conn0.len() == ch_len + 6 + 24
+    assert std.bytes.eq(tx_conn0.view_of()[ch_len..ch_len + 6], dummy_ccs)
+}
+
+test "custom_verify abort at VerifyPeerCertificate and VerifyConnection writes nothing to tx" {
+    let cli_full: Vec<u8> = hex(HS_A_CLIENT_HANDSHAKE)
+    let ch_len: u64 = 5 + be16(cli_full.view_of(), 3).to_u64()
+
+    let (tx_cert, before_cert) = hs_custom_verify_abort_run(false)?
+    assert before_cert == ch_len
+    assert tx_cert.len() == ch_len
+    assert std.bytes.eq(tx_cert.view_of(), cli_full.view_of()[0..ch_len])
+
+    let (tx_conn, before_conn) = hs_custom_verify_abort_run(true)?
+    assert before_conn == ch_len
+    assert tx_conn.len() == ch_len
+    assert std.bytes.eq(tx_conn.view_of(), cli_full.view_of()[0..ch_len])
+}
+
+test "custom_verify cannot bypass X.509 trust store or hostname validation" {
+    // Wrong trust store fails Error.Cert before VerifyPeerCertificate ever yields.
+    let bad_root_cfg: ClientConfig = hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_ED], ["h2", "http/1.1"])
+    let (root_err, root_hooks) = hs_custom_verify_expect_cert_err(move bad_root_cfg)
+    assert root_hooks == 0
+    assert root_err == Option.Some(Error.Cert { fault: CertError.UnknownIssuer, depth: 1 })
+
+    // Wrong hostname against a live in-process server fails NameMismatch before VerifyPeerCertificate ever yields.
+    let srv: TlsServer = sht_server()?
+    let srv_hs: ServerHandshake = srv.handshake(hex32(SHT_SERVER_SEED))
+    srv.close()
+    let bad_host_cfg: ClientConfig = hs_cfg(ServerName.Dns { name: "wrong.test" }, [SHT_ROOT], [])
+    bad_host_cfg.custom_verify = true
+    let rx_c = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let cli_wait: TlsHandshake = match (try {
+        TlsHandshake.client(bad_host_cfg, hex32(SHT_CLIENT_SEED), sht_now()).step(mut rx_c, mut tx_c)?
+    } catch {
+        err => { let _ = srv_hs.abort(); fail err }
+    }) {
+        Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); let _ = srv_hs.abort(); fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate } }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); let _ = srv_hs.abort(); fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
+        Progress.Established { session, .. } => { session.abort(); let _ = srv_hs.abort(); fail Error.Truncated { at: Phase.Connected } }
+    }
+    rx_s.push_bytes(tx_c.view_of())
+    match (try { srv_hs.step(mut rx_s, mut tx_s)? } catch { err => { let _ = cli_wait.abort(); fail err } }) {
+        ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+        ServerProgress.NeedHelloDecision { decision, .. } => { decision.abort(); let _ = cli_wait.abort(); assert false }
+        ServerProgress.Established { session, .. } => { session.abort(); let _ = cli_wait.abort(); assert false }
+    }
+    rx_c.push_bytes(tx_s.view_of())
+    let host_hooks: u64 = 0
+    let host_err: Option<Error> = try {
+        match cli_wait.step(mut rx_c, mut tx_c)? {
+            Progress.VerifyPeerCertificate { decision, .. } => {
+                host_hooks += 1
+                decision.abort()
+            }
+            Progress.VerifyConnection { decision, .. } => { decision.abort() }
+            Progress.NeedMore { hs } => { let _ = hs.abort() }
+            Progress.Established { session, .. } => { session.abort() }
+        }
+        Option.None
+    } catch { err => Option.Some(err) }
+    assert host_hooks == 0
+    assert host_err == Option.Some(Error.Cert { fault: CertError.NameMismatch, depth: 0 })
 }

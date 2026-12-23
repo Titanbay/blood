@@ -1895,6 +1895,16 @@ priv fn test_make_established_session() -> tls.Session fails { tls.ServerConfigE
     let s2c: std.bytes.Bytes = std.bytes.Bytes.new()
     let chs1: tls.TlsHandshake = match (try chs.step(mut s2c, mut c2s)) {
         .Ok(tls.Progress.NeedMore { hs }) => hs,
+        .Ok(tls.Progress.VerifyPeerCertificate { decision, .. }) => {
+            decision.abort()
+            let _ = shs.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Certificate }
+        },
+        .Ok(tls.Progress.VerifyConnection { decision, .. }) => {
+            decision.abort()
+            let _ = shs.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
+        },
         .Ok(tls.Progress.Established { session, peer: _ }) => {
             let _ = shs.abort()
             return session
@@ -1906,6 +1916,11 @@ priv fn test_make_established_session() -> tls.Session fails { tls.ServerConfigE
     }
     match (try shs.step(mut c2s, mut s2c)) {
         .Ok(tls.ServerProgress.NeedMore { hs }) => { let _ = hs.abort() },
+        .Ok(tls.ServerProgress.NeedHelloDecision { decision, .. }) => {
+            decision.abort()
+            let _ = chs1.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.ClientHello }
+        },
         .Ok(tls.ServerProgress.Established { session, peer: _ }) => { session.mark_failed(); session.abort() },
         .Err(err) => {
             let _ = chs1.abort()
@@ -1914,6 +1929,14 @@ priv fn test_make_established_session() -> tls.Session fails { tls.ServerConfigE
     }
     match chs1.step(mut s2c, mut c2s)? {
         tls.Progress.Established { session, peer: _ } => session,
+        tls.Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Certificate }
+        },
+        tls.Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
+        },
         tls.Progress.NeedMore { hs } => {
             let at: tls.Phase = hs.abort()
             fail tls.Error.Protocol { rule: tls.Rule.InternalError, at }

@@ -71,12 +71,19 @@ test "parse_args rejects lone -expect-cipher-no-aes and preserves typed flag val
     assert parse_args(bad_utf8.view_of()) is .Unimplemented { .. }
 }
 
-test "client curve and cipher gates accept only pkg/tls defaults (GROUPS and default_suites)" {
-    assert is_default_client_curves([0x001du16, 0x0017u16, 0x0018u16, 0x0019u16])
-    assert !is_default_client_curves([0x001du16, 0x0017u16])
-    assert !is_default_client_curves([0x001du16, 0x0017u16, 0x0018u16, 0x0019u16, 0x0019u16])
-    let want = tls.default_suites()
-    assert is_default_client_suites([want[0].code(), want[1].code(), want[2].code()])
-    assert !is_default_client_suites([want[0].code(), want[1].code()])
-    assert !is_default_client_suites([want[0].code(), want[0].code(), want[0].code()])
+test "client -curves and -tls13-ciphers map to ClientConfig groups and suites" {
+    match map_groups([0x001du16, 0x0018u16]) {
+        .Some(gs) => {
+            assert gs.len() == 2 && gs[0] == tls.Group.X25519 && gs[1] == tls.Group.Secp384r1
+        }
+        .None => assert false,
+    }
+    assert map_groups([0x0017u16, 0x9999u16]) is .None
+    match map_suites([0x1303u16, 0x1301u16]) {
+        .Some(ss) => {
+            assert ss.len() == 2 && ss[0] == tls.CipherSuite.ChaCha20Poly1305Sha256 && ss[1] == tls.CipherSuite.Aes128GcmSha256
+        }
+        .None => assert false,
+    }
+    assert map_suites([0x1301u16, 0x1304u16]) is .None
 }
