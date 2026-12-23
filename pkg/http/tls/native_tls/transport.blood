@@ -437,6 +437,10 @@ priv fn step_handshaking_until(
                     decision.abort()
                     break fail_wire(move wire, mut poll, tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }, server_name)
                 },
+                tls.Progress.NeedClientCertificate { decision, .. } => {
+                    decision.abort()
+                    break fail_wire(move wire, mut poll, tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }, server_name)
+                },
                 tls.Progress.Established { session, peer } => {
                     let .Some(alpn) = map_opt_alpn(peer.alpn) else {
                         session.abort()

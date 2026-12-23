@@ -74,6 +74,7 @@ priv struct TlsServerTransport {
     priv handshake_timeout_ms: u64,
     priv write_ms: u64,
     priv now_ms: std.sync.Atomic<u64>,
+    priv wall_ns: std.sync.Atomic<i64>,
     priv state: std.sync.Mutex<TlsServerState>,
 }
 
@@ -101,7 +102,7 @@ priv fn tls_drop_peer(move peer: TlsPeer) needs { std.sys.Net } {
     }
 }
 
-priv fn tls_server_transport_new(move server: tls.TlsServer, listener: i32, handshake_timeout_ms: u64, write_ms: u64, now_ms: u64) -> TlsServerTransport {
+priv fn tls_server_transport_new(move server: tls.TlsServer, listener: i32, handshake_timeout_ms: u64, write_ms: u64, now_ms: u64, wall_ns: i64) -> TlsServerTransport {
     let eff: u64 = if handshake_timeout_ms == 0u64 { DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS } else { handshake_timeout_ms }
     let st: TlsServerState = TlsServerState {
         peers: Vec.new_linear<TlsPeer>(),
@@ -116,12 +117,13 @@ priv fn tls_server_transport_new(move server: tls.TlsServer, listener: i32, hand
         handshake_timeout_ms: eff,
         write_ms,
         now_ms: std.sync.Atomic.new<u64>(now_ms),
+        wall_ns: std.sync.Atomic.new<i64>(wall_ns),
         state: std.sync.Mutex.new(move st),
     }
 }
 
 priv fn tls_server_transport_close(move t: TlsServerTransport) needs { std.sys.Net } {
-    let TlsServerTransport { server, listener: _, handshake_timeout_ms: _, write_ms: _, now_ms: _, state } = move t
+    let TlsServerTransport { server, listener: _, handshake_timeout_ms: _, write_ms: _, now_ms: _, wall_ns: _, state } = move t
     let TlsServerState { peers, free: _, by_fd: _, seeds } = std.sync.Mutex.into_inner<TlsServerState>(move state)
     seeds.zeroize()
     for peer in move peers {
@@ -476,8 +478,9 @@ priv layer TlsSocketTransport(tls: TlsServerTransport): SocketTransportOps needs
         match got {
             Accepted.Conn { fd } => {
                 let now_ms: u64 = tls.now_ms.load(std.sync.Ordering.Acquire)
+                let wall: std.time.Timestamp = std.time.Timestamp { ns: tls.wall_ns.load(std.sync.Ordering.Acquire) }
                 let deadline_ms: u64 = sat_add_ms(now_ms, tls.handshake_timeout_ms)
-                let hs: tls.ServerHandshake = tls.server.handshake(seed)
+                let hs: tls.ServerHandshake = tls.server.handshake(seed, wall)
                 let peer: TlsPeer = TlsPeer.Handshake {
                     hs,
                     fd: std.os.from_raw(fd),

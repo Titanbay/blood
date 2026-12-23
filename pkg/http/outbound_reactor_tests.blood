@@ -109,7 +109,7 @@ priv fn orc_run_tls_handshake(
     move sfd: std.os.Fd,
     seed_tag: u8,
 ) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let hs: tls.io.Handshake = tls.io.Handshake.server_manual(srv_tls, move sfd, sock_test_key(seed_tag))
+    let hs: tls.io.Handshake = tls.io.Handshake.server_manual(srv_tls, move sfd, sock_test_key(seed_tag), std.sys.Clock.wall())
     loop (i: u64 = 0u64, cur: tls.io.Handshake = move hs) {
         if i >= 32u64 {
             cur.close()

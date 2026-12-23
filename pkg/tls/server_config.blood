@@ -435,9 +435,13 @@ priv fn cfg_cert(der: [u8], depth: u8) -> Cert fails { ServerConfigError } {
     }
 }
 
-/// Validate a leaf-first flight and keep the public key for the identity check. Static server
+/// Validate a leaf-first flight and keep the public key for the identity check. Static
 /// configuration has no clock or trust store. A peer still checks time, trust and names.
-priv fn cfg_chain_key(chain: Vec<Vec<u8>>) -> PublicKey fails { ServerConfigError } {
+priv fn cfg_chain_key(chain: Vec<Vec<u8>>, purpose: CertPurpose) -> PublicKey fails { ServerConfigError } {
+    cfg_chain_key_opt(chain, Option.Some(purpose))?
+}
+
+priv fn cfg_chain_key_opt(chain: Vec<Vec<u8>>, purpose: Option<CertPurpose>) -> PublicKey fails { ServerConfigError } {
     if chain.len() == 0 { fail ServerConfigError.EmptyChain }
     cfg_depth(chain.len())?
     let total: u64 = 8 // handshake header, empty certificate_request_context and list header
@@ -449,7 +453,9 @@ priv fn cfg_chain_key(chain: Vec<Vec<u8>>) -> PublicKey fails { ServerConfigErro
     }
 
     let child = cfg_cert(chain[0].view_of(), 0)?
-    if x509_leaf_policy(child) is .Some(fault) { fail ServerConfigError.BadChain { fault, depth: 0 } }
+    if purpose is .Some(p) {
+        if x509_leaf_policy(child, p) is .Some(fault) { fail ServerConfigError.BadChain { fault, depth: 0 } }
+    }
     let key = child.key
     let counted: u8 = 0
     for i in 1..chain.len() {
@@ -460,8 +466,10 @@ priv fn cfg_chain_key(chain: Vec<Vec<u8>>) -> PublicKey fails { ServerConfigErro
         if !span_bytes(src, child.issuer).eq(span_bytes(der, issuer.subject)) {
             fail ServerConfigError.BadChain { fault: CertError.UnknownIssuer, depth }
         }
-        if x509_issuer_policy(issuer, counted) is .Some(fault) {
-            fail ServerConfigError.BadChain { fault, depth: i.to_u8() }
+        if purpose is .Some(p) {
+            if x509_issuer_policy(issuer, counted, p) is .Some(fault) {
+                fail ServerConfigError.BadChain { fault, depth: i.to_u8() }
+            }
         }
         try {
             verify_signature(child.sig_alg, issuer.key, der, span_bytes(src, child.tbs), span_bytes(src, child.signature))?
@@ -476,12 +484,12 @@ priv fn cfg_chain_key(chain: Vec<Vec<u8>>) -> PublicKey fails { ServerConfigErro
 
 /// Checks a leaf-first chain's grammar, links and encoded flight size.
 pub fn cfg_validate_chain(chain: Vec<Vec<u8>>) fails { ServerConfigError } {
-    let _ = cfg_chain_key(chain)?
+    let _ = cfg_chain_key(chain, CertPurpose.ServerAuth)?
 }
 
 pub fn ServerIdentity.from_pem(chain_pem: [u8], key_pem: [u8], move names: Vec<str>) -> ServerIdentity fails { ServerConfigError } {
     let chain: Vec<Vec<u8>> = cfg_chain_pem(chain_pem)?
-    let public = cfg_chain_key(chain)?
+    let public = cfg_chain_key(chain, CertPurpose.ServerAuth)?
     let key = ServerKey.from_pem(key_pem)?
     if !key.matches(public, chain[0].view_of()) {
         key.wipe()
@@ -497,4 +505,36 @@ pub fn ServerIdentity.from_pem(chain_pem: [u8], key_pem: [u8], move names: Vec<s
         }
     }
     ServerIdentity { chain, key, names }
+}
+
+priv fn cfg_client_identity_from_pem(chain_pem: [u8], key_pem: [u8], purpose: Option<CertPurpose>) -> ClientIdentity fails { ServerConfigError } {
+    let chain: Vec<Vec<u8>> = cfg_chain_pem(chain_pem)?
+    let public = cfg_chain_key_opt(chain, purpose)?
+    let key = ServerKey.from_pem(key_pem)?
+    if !key.matches(public, chain[0].view_of()) {
+        key.wipe()
+        fail ServerConfigError.KeyMismatch
+    }
+    if public is PublicKey.Rsa { form: cert_form, .. } {
+        match rsa_form_narrow(key.form, cert_form) {
+            Option.Some(eff) => key.form = eff,
+            Option.None => {
+                key.wipe()
+                fail ServerConfigError.KeyMismatch
+            }
+        }
+    }
+    ClientIdentity { chain, key }
+}
+
+/// Loads a client certificate chain and private key from PEM, enforcing `CertPurpose.ClientAuth`
+/// policy, key correspondence and RSA form narrowing.
+pub fn ClientIdentity.from_pem(chain_pem: [u8], key_pem: [u8]) -> ClientIdentity fails { ServerConfigError } {
+    cfg_client_identity_from_pem(chain_pem, key_pem, Option.Some(CertPurpose.ClientAuth))?
+}
+
+/// Loads a client certificate chain and private key from PEM, validating chain grammar, linkage
+/// and signatures while skipping leaf and issuer EKU policy checks.
+pub fn ClientIdentity.from_pem_unchecked_eku(chain_pem: [u8], key_pem: [u8]) -> ClientIdentity fails { ServerConfigError } {
+    cfg_client_identity_from_pem(chain_pem, key_pem, Option.None)?
 }

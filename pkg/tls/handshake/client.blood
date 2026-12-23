@@ -64,7 +64,8 @@ priv fn hs_answer_sealed(mut write: HalfConn, error: Error, mut tx: std.bytes.By
 /// ClientHello..server Finished, before the client's own flight joins the transcript. The
 /// borrowed flight is wiped in its caller's slot once the session holds its own keys; the caller
 /// disarms the guards.
-priv fn hs_establish(mut flight: Flight, move peer: PeerInfo, mut tx: std.bytes.Bytes) -> Progress {
+priv fn hs_establish(mut flight: Flight, move peer: PeerInfo, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
+    defer zeroize_bytes(mut flight.client_sign_seed)
     let n = flight.suite.hash().len()
     flight.schedule.enter_master()
     let exporter_secret: [u8; 48] = [0; 48]
@@ -81,16 +82,82 @@ priv fn hs_establish(mut flight: Flight, move peer: PeerInfo, mut tx: std.bytes.
         keylog_append(mut keylog, "SERVER_TRAFFIC_SECRET_0", flight.client_random, read_secret[0..n])
         keylog_append(mut keylog, "EXPORTER_SECRET", flight.client_random, exporter_secret[0..n])
     }
-    if !flight.ccs_sent { push_dummy_ccs(mut tx) }
+    if !flight.ccs_sent {
+        push_dummy_ccs(mut tx)
+        flight.ccs_sent = true
+    }
     if flight.cert_request {
-        // RFC 8446 §4.4.2: empty context and empty certificate list.
-        let declined: [u8; 8] = [HS_CERTIFICATE, 0, 0, 4, 0, 0, 0, 0]
-        flight.write.seal(.Handshake, declined, mut tx)
-        flight.transcript.update(declined)
+        let schemes = ServerSchemes {}
+        if flight.cert_request_info is .Some(info) {
+            for s in info.sig_schemes { srv_record_scheme(mut schemes, s) }
+        }
+        let cert_buf = std.bytes.Bytes.new()
+        let chosen: Option<SigScheme> = match flight.secrets.client_identity {
+            .None => Option.None
+            .Some(shared_id) => std.sync.Shared.with<SharedClientIdentityInner, Option<SigScheme>>(shared_id.inner, |inner: SharedClientIdentityInner| -> Option<SigScheme> {
+                let .Some(scheme) = srv_pick_scheme(inner.key.kind, inner.key.form, schemes) else {
+                    return Option.None
+                }
+                srv_push_certificate_chain(inner.chain, mut cert_buf)
+                Option.Some(scheme)
+            })
+        }
+        match chosen {
+            .Some(scheme) => {
+                flight.transcript.update(cert_buf.view_of())
+                let th_cv: [u8; 64] = [0; 64]
+                defer zeroize_bytes(mut th_cv)
+                flight.transcript.finish_into(mut th_cv[0..n])
+                let signed_buf: [u8; 162] = [0; 162]
+                defer zeroize_bytes(mut signed_buf)
+                let slen: u64 = certificate_verify_input_into(VerifySide.Client, th_cv[0..n], mut signed_buf)
+                let cv_buf = std.bytes.Bytes.new()
+                let sign_seed: [u8; 32] = flight.client_sign_seed
+                let sign_ok: bool = match flight.secrets.client_identity {
+                    .None => false
+                    .Some(shared_id) => std.sync.Shared.with<SharedClientIdentityInner, bool>(shared_id.inner, |inner: SharedClientIdentityInner| -> bool {
+                        try {
+                            srv_push_certificate_verify_key_signed(inner.key, scheme, signed_buf[0..slen], sign_seed, mut cv_buf)?
+                            true
+                        } catch {
+                            BadSignature { .. } => false
+                        }
+                    })
+                }
+                zeroize_bytes(mut sign_seed)
+                zeroize_bytes(mut flight.client_sign_seed)
+                if !sign_ok {
+                    cert_buf.zeroize()
+                    cv_buf.zeroize()
+                    zeroize_bytes(mut read_secret)
+                    zeroize_bytes(mut write_secret)
+                    zeroize_bytes(mut exporter_secret)
+                    keylog.zeroize()
+                    hs_seal_alert(mut flight.write, HS_ALERT_FATAL, Alert.InternalError, mut tx)
+                    hs_wipe_flight(mut flight)
+                    fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+                }
+                srv_seal_flight(mut flight.write, cert_buf.view_of(), mut tx)
+                cert_buf.zeroize()
+                flight.transcript.update(cv_buf.view_of())
+                srv_seal_flight(mut flight.write, cv_buf.view_of(), mut tx)
+                cv_buf.zeroize()
+            }
+            .None => {
+                // RFC 8446 §4.4.2: empty context and empty certificate list.
+                let declined: [u8; 8] = [HS_CERTIFICATE, 0, 0, 4, 0, 0, 0, 0]
+                flight.write.seal(.Handshake, declined, mut tx)
+                flight.transcript.update(declined)
+                zeroize_bytes(mut flight.client_sign_seed)
+            }
+        }
+    } else {
+        zeroize_bytes(mut flight.client_sign_seed)
     }
     let msg: [u8; 52] = [0; 52]
     let len = hs_finished(flight.transcript, flight.client_secret, mut msg)
     flight.write.seal(.Handshake, msg[0..len], mut tx)
+    flight.transcript.update(msg[0..len])
     zeroize_bytes(mut msg)
     let read = HalfConn.from_secret(flight.suite, read_secret[0..n])
     let write = HalfConn.from_secret(flight.suite, write_secret[0..n])
@@ -133,9 +200,24 @@ priv fn hs_await_flight(move flight: Flight, move wait: HsWait, mut rx: std.byte
                 }
                 HsFlightTook.Verified { len: _, peer } => {
                     hs_end_wait(move w)
-                    let out = hs_establish(mut fl, move peer, mut tx)
+                    if fl.cert_request && fl.cfg.dynamic_client_cert && !fl.dynamic_cert_asked {
+                        fl.dynamic_cert_asked = true
+                        let info: CertRequestInfo = match fl.cert_request_info {
+                            .Some(ref_info) => ref_info.clone()
+                            .None => CertRequestInfo { sig_schemes: [], certificate_authorities: [] }
+                        }
+                        break Progress.NeedClientCertificate { decision: ClientCertDecision { flight: fl, peer }, info }
+                    }
+                    let res: Result<Progress, Error> = try {
+                        Result.Ok(hs_establish(mut fl, move peer, mut tx)?)
+                    } catch {
+                        err => Result.Err(err)
+                    }
                     hs_disarm_flight(move fl)
-                    break out
+                    match move res {
+                        .Ok(out) => break out
+                        .Err(err) => fail err
+                    }
                 }
                 HsFlightTook.Stop { error } => {
                     if !fl.ccs_sent && error.alert() is Option.Some(_) {
@@ -173,9 +255,24 @@ priv fn hs_await_flight(move flight: Flight, move wait: HsWait, mut rx: std.byte
             HsFlightTook.Verified { len, peer } => {
                 at += len
                 hs_end_wait(move w)
-                let out = hs_establish(mut fl, move peer, mut tx)
+                if fl.cert_request && fl.cfg.dynamic_client_cert && !fl.dynamic_cert_asked {
+                    fl.dynamic_cert_asked = true
+                    let info: CertRequestInfo = match fl.cert_request_info {
+                        .Some(ref_info) => ref_info.clone()
+                        .None => CertRequestInfo { sig_schemes: [], certificate_authorities: [] }
+                    }
+                    break Progress.NeedClientCertificate { decision: ClientCertDecision { flight: fl, peer }, info }
+                }
+                let res: Result<Progress, Error> = try {
+                    Result.Ok(hs_establish(mut fl, move peer, mut tx)?)
+                } catch {
+                    err => Result.Err(err)
+                }
                 hs_disarm_flight(move fl)
-                break out
+                match move res {
+                    .Ok(out) => break out
+                    .Err(err) => fail err
+                }
             }
             HsFlightTook.Stop { error } => {
                 if !fl.ccs_sent && error.alert() is Option.Some(_) {
@@ -210,7 +307,7 @@ priv fn hs_await_hello(move sent: HelloSent, mut rx: std.bytes.Bytes, mut tx: st
                 // Hand the pending prefix to `hs_await_flight` so ServerHello..Finished
                 // consumes `rx` at most once.
                 at = 0u64
-                hs_wipe_sent(mut st)
+                hs_wipe_sent_ephemeral(mut st)
                 break hs_await_flight(hs_flight(move st, move keyed), HsWait.EncryptedExtensions, mut rx, next_at, mut tx)?
             }
             HsHelloTook.Stop { error } => {
@@ -322,9 +419,25 @@ priv fn hs_step(move hs: TlsHandshake, mut rx: std.bytes.Bytes, mut tx: std.byte
         HandshakeState.WaitCertificateVerify { flight, leaf } => hs_await_flight(move flight, HsWait.CertificateVerify { leaf }, mut rx, 0u64, mut tx)?
         HandshakeState.WaitFinished { flight, leaf } => hs_await_flight(move flight, HsWait.Finished { leaf }, mut rx, 0u64, mut tx)?
         HandshakeState.ReadyToFinish { flight, peer } => {
-            let out = hs_establish(mut flight, move peer, mut tx)
-            hs_disarm_flight(move flight)
-            out
+            if flight.cert_request && flight.cfg.dynamic_client_cert && !flight.dynamic_cert_asked {
+                flight.dynamic_cert_asked = true
+                let info: CertRequestInfo = match flight.cert_request_info {
+                    .Some(ref_info) => ref_info.clone()
+                    .None => CertRequestInfo { sig_schemes: [], certificate_authorities: [] }
+                }
+                Progress.NeedClientCertificate { decision: ClientCertDecision { flight, peer }, info }
+            } else {
+                let res: Result<Progress, Error> = try {
+                    Result.Ok(hs_establish(mut flight, move peer, mut tx)?)
+                } catch {
+                    err => Result.Err(err)
+                }
+                hs_disarm_flight(move flight)
+                match move res {
+                    .Ok(out) => out
+                    .Err(err) => fail err
+                }
+            }
         }
     }
 }
@@ -426,6 +539,7 @@ priv fn hs_keylog_placeholder() -> TlsHandshake {
     TlsHandshake { state: HandshakeState.Start { plan: HelloPlan {
         cfg: hs_config(ClientConfig { server_name: ServerName.Dns { name: "" }, roots: TrustStore.new() }),
         seed: [0; 32], now: std.time.Timestamp { ns: 0 },
+        secrets: ClientSecrets.empty(),
     } } }
 }
 
@@ -447,24 +561,29 @@ pub fn TlsHandshake.take_keylog(mut hs: TlsHandshake) -> Vec<u8> {
 @inline
 priv fn hs_end_plan(move p: HelloPlan) {
     hs_wipe_plan(mut p)
-    hs_release_config(move p.cfg)
+    let HelloPlan { cfg, secrets, .. } = p
+    hs_release_config(move cfg)
+    secrets.wipe()
 }
 
 priv fn hs_end_sent(move s: HelloSent) -> [u8; 32] {
     hs_wipe_sent(mut s)
     let wiped = s.plan.seed
     let HelloSent { plan, .. } = s
-    hs_release_config(move plan.cfg)
+    let HelloPlan { cfg, secrets, .. } = plan
+    hs_release_config(move cfg)
+    secrets.wipe()
     wiped
 }
 
 priv fn hs_disarm_flight(move f: Flight) {
-    let Flight { cfg, transcript, schedule, read, write, .. } = f
+    let Flight { cfg, transcript, schedule, read, write, secrets, .. } = f
     hs_release_config(move cfg)
     tls.internal.disarm_sha2(move transcript)
     hs_disarm_schedule(move schedule)
     tls.internal.disarm_half_conn(move read)
     tls.internal.disarm_half_conn(move write)
+    secrets.wipe()
 }
 
 priv fn hs_end_leaf(move l: Leaf) { () }
@@ -510,6 +629,41 @@ pub fn ClientVerifyDecision.abort(move d: ClientVerifyDecision) {
     hs_end_wait(move wait)
 }
 
+priv fn hs_set_client_identity(mut f: Flight, move id: Option<SharedClientIdentity>) {
+    let old_secrets = std.mem.replace<ClientSecrets>(mut f.secrets, ClientSecrets { client_identity: id })
+    old_secrets.wipe()
+}
+
+/// Supplies `id` for the server's CertificateRequest and resumes into `ReadyToFinish`.
+pub fn ClientCertDecision.send_identity(move d: ClientCertDecision, move id: ClientIdentity) -> TlsHandshake {
+    let ClientCertDecision { flight, peer } = d
+    let shared = SharedClientIdentity.from_identity(move id)
+    hs_set_client_identity(mut flight, Option.Some(move shared))
+    TlsHandshake { state: HandshakeState.ReadyToFinish { flight, peer } }
+}
+
+/// Supplies `shared` for the server's CertificateRequest and resumes into `ReadyToFinish`.
+pub fn ClientCertDecision.send_shared(move d: ClientCertDecision, move shared: SharedClientIdentity) -> TlsHandshake {
+    let ClientCertDecision { flight, peer } = d
+    hs_set_client_identity(mut flight, Option.Some(move shared))
+    TlsHandshake { state: HandshakeState.ReadyToFinish { flight, peer } }
+}
+
+/// Declines the server's CertificateRequest with an empty Certificate, wiping any configured
+/// client identity, and resumes into `ReadyToFinish`.
+pub fn ClientCertDecision.send_empty(move d: ClientCertDecision) -> TlsHandshake {
+    let ClientCertDecision { flight, peer } = d
+    hs_set_client_identity(mut flight, Option.None)
+    TlsHandshake { state: HandshakeState.ReadyToFinish { flight, peer } }
+}
+
+/// Abandons the paused client certificate decision, wiping secrets without writing anything.
+pub fn ClientCertDecision.abort(move d: ClientCertDecision) {
+    let ClientCertDecision { flight, .. } = d
+    hs_wipe_flight(mut flight)
+    hs_disarm_flight(move flight)
+}
+
 /// Consumes both directions' linear key guards after `hs_kill` has already wiped them.
 priv fn hs_disarm_traffic(move t: TrafficState) {
     let TrafficState { read, write, .. } = t
@@ -517,25 +671,41 @@ priv fn hs_disarm_traffic(move t: TrafficState) {
     tls.internal.disarm_half_conn(move write)
 }
 
-/// Overwrites the seed every private key and random byte of a handshake comes from.
-priv fn hs_wipe_plan(mut p: HelloPlan) { zeroize_bytes(mut p.seed) }
+/// Overwrites the seed every private key and random byte of a handshake comes from, and wipes
+/// any configured client identity handle.
+priv fn hs_wipe_plan(mut p: HelloPlan) {
+    zeroize_bytes(mut p.seed)
+    let old_secrets = std.mem.replace<ClientSecrets>(mut p.secrets, ClientSecrets.empty())
+    old_secrets.wipe()
+}
 
-/// Overwrites what a ClientHello that is out holds of a secret: its plan's seed. The transcript
-/// and the inbox hold what went over the wire in the clear.
+/// Overwrites ephemeral secrets of a ClientHello that is transitioning into `Flight`, leaving
+/// any configured `ClientSecrets` and shared `cfg` intact to move into `Flight`.
+priv fn hs_wipe_sent_ephemeral(mut s: HelloSent) {
+    zeroize_bytes(mut s.plan.seed)
+}
+
+/// Overwrites what a ClientHello that is out holds of a secret: its plan's seed and any
+/// configured client identity handle. The transcript and the inbox hold what went over the wire
+/// in the clear.
 priv fn hs_wipe_sent(mut s: HelloSent) { hs_wipe_plan(mut s.plan) }
 
 /// Overwrites everything secret a flight holds: the key schedule, the transcript hash state built
-/// over the handshake, both handshake traffic secrets, both directions' keys and IVs (`HalfConn.retire`),
-/// and the protected handshake content it decrypted.
+/// over the handshake, both handshake traffic secrets, the client signing seed, both directions'
+/// keys and IVs (`HalfConn.retire`), the protected handshake content it decrypted, and any client
+/// identity handle.
 priv fn hs_wipe_flight(mut f: Flight) {
     hs_wipe_schedule(mut f.schedule)
     f.transcript.zeroize()
     zeroize_bytes(mut f.client_secret)
     zeroize_bytes(mut f.server_secret)
+    zeroize_bytes(mut f.client_sign_seed)
     f.read.retire()
     f.write.retire()
     zeroize_buffer(mut f.inbox)
     zeroize_buffer(mut f.keylog)
+    let old_secrets = std.mem.replace<ClientSecrets>(mut f.secrets, ClientSecrets.empty())
+    old_secrets.wipe()
 }
 
 /// Ends both directions of a session that failed (§6.2). Each key and IV is overwritten and

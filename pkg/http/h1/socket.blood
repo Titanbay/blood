@@ -837,7 +837,7 @@ pub fn accept_tls(move fd: std.os.Fd, server: tls.TlsServer, config: H2Config, d
         fetch_close_socket(move peer, mut poll)
         fail FetchError.Cancelled {}
     }
-    let hs = tls.io.Handshake.server_manual(server, move peer, seed)
+    let hs = tls.io.Handshake.server_manual(server, move peer, seed, std.sys.Clock.wall())
     fetch_zero_bytes(mut seed)
     let (io, alpn) = socket_handshake(move hs, move poll, deadline)?
     if std.tasks.scope_cancelled() {

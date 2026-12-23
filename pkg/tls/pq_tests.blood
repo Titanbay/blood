@@ -83,7 +83,7 @@ priv fn pq_run_pair(
     server_seed: [u8; 32],
 ) -> PqPairResult fails { Error, ServerConfigError, RuleBroken } {
     let listener: TlsServer = sht_server_with([suite], move server_groups)?
-    let server_wait: ServerHandshake = listener.handshake(server_seed)
+    let server_wait: ServerHandshake = listener.handshake(server_seed, sht_now())
     listener.close()
 
     let rx_c = std.bytes.Bytes.new()
@@ -111,6 +111,11 @@ priv fn pq_run_pair(
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = server_wait.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -189,6 +194,11 @@ priv fn pq_run_pair(
             let _ = server_wait.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.NeedMore { hs: client_retry } => {
             tx_s.clear()
             let sp2: ServerProgress = try {
@@ -241,6 +251,11 @@ priv fn pq_run_pair(
                     fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
                 }
                 Progress.VerifyConnection { decision, .. } => {
+                    decision.abort()
+                    let _ = server_wait.abort()
+                    fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+                }
+                Progress.NeedClientCertificate { decision, .. } => {
                     decision.abort()
                     let _ = server_wait.abort()
                     fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -308,6 +323,10 @@ priv fn pq_capture_ch1(move client_groups: Vec<Group>, seed: [u8; 32]) -> Vec<u8
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
@@ -500,7 +519,7 @@ test "hs_retry rejects HRR naming any group already sent in dual-share CH1" {
         let cfg: ClientConfig = hs_plain_cfg([SHT_ROOT])
         cfg.groups = []
         let tx = std.bytes.Bytes.new()
-        let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(move cfg), seed: hex32(SHT_CLIENT_SEED), now: sht_now() }, mut tx)?
+        let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(move cfg), seed: hex32(SHT_CLIENT_SEED), now: sht_now(), secrets: ClientSecrets.empty() }, mut tx)?
         assert sent.group_count == 2
         assert sent.groups[0] == Group.X25519MLKEM768 && sent.groups[1] == Group.X25519
         let body: [u8; 2] = [0, 0]
@@ -683,7 +702,7 @@ test "tampered ML-KEM ciphertext triggers implicit rejection and fails full hand
 
     // Full handshake with tampered ML-KEM ciphertext in ServerHello fails BadRecordMac or BadFinished.
     let listener: TlsServer = sht_server_with([CipherSuite.Aes128GcmSha256], [Group.X25519MLKEM768])?
-    let server_wait: ServerHandshake = listener.handshake(s_seed)
+    let server_wait: ServerHandshake = listener.handshake(s_seed, sht_now())
     listener.close()
     let rx_c = std.bytes.Bytes.new()
     let rx_s = std.bytes.Bytes.new()
@@ -707,6 +726,11 @@ test "tampered ML-KEM ciphertext triggers implicit rejection and fails full hand
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = server_wait.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -750,6 +774,10 @@ test "tampered ML-KEM ciphertext triggers implicit rejection and fails full hand
                 Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
             }
             Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
+            Progress.NeedClientCertificate { decision, .. } => {
                 decision.abort()
                 Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
             }

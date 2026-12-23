@@ -63,6 +63,10 @@ priv fn hcc_expect_need_more(move p: Progress) -> TlsHandshake fails { Error } {
             decision.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, .. } => {
             session.abort()
             fail Error.Truncated { at: Phase.Connected }
@@ -78,6 +82,10 @@ priv fn hcc_expect_established(move p: Progress) -> (Session, PeerInfo) fails { 
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
@@ -97,6 +105,10 @@ priv fn hcc_step_err(move hs: TlsHandshake, mut rx: std.bytes.Bytes, mut tx: std
                 Option.Some(Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate })
             }
             Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                Option.Some(Error.Protocol { rule: Rule.InternalError, at: Phase.Finished })
+            }
+            Progress.NeedClientCertificate { decision, .. } => {
                 decision.abort()
                 Option.Some(Error.Protocol { rule: Rule.InternalError, at: Phase.Finished })
             }

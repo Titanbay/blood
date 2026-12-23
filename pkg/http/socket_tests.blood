@@ -715,10 +715,14 @@ priv fn sock_test_tls_client_session() -> tls.Session
             decision.abort()
             fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
         },
+        .NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
+        },
         .Established { session, .. } => return session,
     }
     let srv_res: Result<(), tls.Error> = try {
-        match srv.handshake(sock_test_key(11)).step(mut c_tx, mut c_rx)? {
+        match srv.handshake(sock_test_key(11), now).step(mut c_tx, mut c_rx)? {
             .NeedMore { hs } => { let _ = hs.abort() },
             .NeedHelloDecision { decision, .. } => {
                 decision.abort()
@@ -740,6 +744,10 @@ priv fn sock_test_tls_client_session() -> tls.Session
             fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Certificate }
         },
         .VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
+        },
+        .NeedClientCertificate { decision, .. } => {
             decision.abort()
             fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
         },
@@ -1036,7 +1044,7 @@ priv fn sock_test_accept_before(listener: std.os.Fd, dl: u64) -> std.os.Fd
 priv fn sock_test_serve_one(listener: std.os.Fd, srv: tls.TlsServer, seed_tag: u8, gate: std.sync.Channel<u64>, with_gate: bool, dl: u64) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let fd = try { sock_test_accept_before(listener, dl)? } catch { err => return std.text.show(err) }
-    let hs = tls.io.Handshake.server_manual(srv, move fd, sock_test_key(seed_tag))
+    let hs = tls.io.Handshake.server_manual(srv, move fd, sock_test_key(seed_tag), std.sys.Clock.wall())
     let sock_res: Result<http.Socket, str> = try {
         .Ok(http.Socket.handshake(move hs, dl)?)
     } catch {

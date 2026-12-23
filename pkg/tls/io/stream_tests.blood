@@ -150,7 +150,7 @@ priv fn connected_with(keylog: bool) -> (Stream, Stream) needs { std.sys.Net, st
     let client = tls.Client.from_config(move cfg)
     let client_hs: Handshake = Handshake.from_client_manual(client, move client_fd, seed(7), now())
     client.close()
-    let server_hs: Handshake = Handshake.server_manual(identity, move server_fd, seed(9))
+    let server_hs: Handshake = Handshake.server_manual(identity, move server_fd, seed(9), now())
     identity.close()
     let client_wait: Handshake = try {
         want_waiting(client_hs.advance()?)?
@@ -440,7 +440,7 @@ test "a quiet slowloris consumes no input and times out" {
         let (listener, client_fd, server_fd) = pair()?
         defer { std.sys.Net.close(move listener) ?? () }
         defer { std.sys.Net.close(move client_fd) ?? () }
-        let hs: Handshake = Handshake.server(identity, move server_fd, seed(3), 100, 10)
+        let hs: Handshake = Handshake.server(identity, move server_fd, seed(3), now(), 100, 10)
         let quiet: Handshake = want_waiting(hs.drive(100)?)?
         let quiet2: Handshake = want_waiting(quiet.drive(101)?)?
         assert quiet2.wire.rx.len() == 0 && quiet2.wire.tx.len() == 0
@@ -662,7 +662,7 @@ test "advance reports the rule and phase for a malformed record" {
         let (listener, client_fd, server_fd) = pair()?
         defer { std.sys.Net.close(move listener) ?? () }
         defer { std.sys.Net.close(move client_fd) ?? () }
-        let hs = Handshake.server_manual(identity, move server_fd, seed(4))
+        let hs = Handshake.server_manual(identity, move server_fd, seed(4), now())
         hs.wire.rx.push_str("GET /")
         assert advance_failure(move hs) == .Some(tls.Error.Protocol { rule: tls.Rule.BadRecord, at: tls.Phase.ClientHello })
     }
@@ -675,7 +675,7 @@ test "advance reports the pending phase on TCP EOF" {
         let (listener, client_fd, server_fd) = pair()?
         defer { std.sys.Net.close(move listener) ?? () }
         std.sys.Net.close(move client_fd) ?? ()
-        let hs = Handshake.server_manual(identity, move server_fd, seed(4))
+        let hs = Handshake.server_manual(identity, move server_fd, seed(4), now())
         assert advance_failure(move hs) == .Some(tls.Error.Truncated { at: tls.Phase.ClientHello })
     }
 }
@@ -710,8 +710,8 @@ test "at time zero drive waits with a live deadline and rejects a manual handsha
         defer identity.close()
         let (listener, client_fd, server_fd) = pair()?
         defer { std.sys.Net.close(move listener) ?? () }
-        let hs = Handshake.server_manual(identity, move server_fd, seed(4))
-        let timed = Handshake.server(identity, move client_fd, seed(5), 0, 1)
+        let hs = Handshake.server_manual(identity, move server_fd, seed(4), now())
+        let timed = Handshake.server(identity, move client_fd, seed(5), now(), 0, 1)
         let waiting = try { want_waiting(timed.drive(0)?)? } catch {
             err => { hs.close(); fail err }
         }
@@ -733,7 +733,7 @@ test "plaintext during a server handshake is a protocol error" {
         let (listener, client_fd, server_fd) = pair()?
         defer { std.sys.Net.close(move listener) ?? () }
         defer { std.sys.Net.close(move client_fd) ?? () }
-        let hs: Handshake = Handshake.server(identity, move server_fd, seed(4), 0, 1000)
+        let hs: Handshake = Handshake.server(identity, move server_fd, seed(4), now(), 0, 1000)
         let sent: Result<u64, std.sys.IoError> = try {
             std.sys.Net.send(client_fd, "GET / HTTP/1.1\r\n\r\n")?
             Result.Ok(0)

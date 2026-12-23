@@ -30,7 +30,7 @@ priv fn shc_seal_fragmented(move flight: ServerFlight, payload: [u8], max_frag: 
 
 priv fn shc_fresh_server() -> ServerHandshake fails { ServerConfigError } {
     let listener: TlsServer = sht_server()?
-    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     hs
 }
@@ -105,6 +105,10 @@ priv fn shc_client_hello_record() -> Vec<u8> fails { Error } {
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
@@ -213,7 +217,7 @@ test "srv_await_hello mid-stream errors consume prior records and preserve offen
 
     // After a HelloRetryRequest and a dummy CCS, a clean peer alert leaves the alert and tail.
     let hrr_listener: TlsServer = sht_server_with([], [Group.Secp256r1])?
-    let hrr_hs: ServerHandshake = hrr_listener.handshake(hex32(SHT_SERVER_SEED))
+    let hrr_hs: ServerHandshake = hrr_listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     hrr_listener.close()
     let rx2 = std.bytes.Bytes.new()
     shc_push_fragmented(raw.view_of()[RECORD_HEADER_LEN..raw.len()], 1u64, mut rx2)

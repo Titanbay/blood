@@ -1,0 +1,1933 @@
+/// Deterministic Stage 3A mTLS verification tests covering ClientAuth policies, negative client
+/// certificate checks, extension 47 (certificate_authorities), static/dynamic client identity
+/// flows, client-flight framing, property checks, and zero-allocation budgets.
+namespace tls
+
+priv const MTLS_NOW: std.time.Timestamp = std.time.Timestamp { ns: 1800000000i64 * 1000000000 }
+priv const MTLS_LATER: std.time.Timestamp = std.time.Timestamp { ns: 1800003600i64 * 1000000000 }
+priv const MTLS_PAST_NB: std.time.Timestamp = std.time.Timestamp { ns: 1700000000i64 * 1000000000 }
+priv const MTLS_PAST_NA: std.time.Timestamp = std.time.Timestamp { ns: 1700003600i64 * 1000000000 }
+priv const MTLS_VALIDITY: CertValidity = CertValidity { not_before: MTLS_NOW, not_after: MTLS_LATER }
+priv const MTLS_EXPIRED_VALIDITY: CertValidity = CertValidity { not_before: MTLS_PAST_NB, not_after: MTLS_PAST_NA }
+
+priv const MTLS_SRV_CA_KEY: [u8; 32] = [0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01]
+priv const MTLS_SRV_LEAF_KEY: [u8; 32] = [0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02]
+priv const MTLS_CLI_CA_KEY: [u8; 32] = [0x21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01]
+priv const MTLS_CLI_CA2_KEY: [u8; 32] = [0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02]
+priv const MTLS_CLI_LEAF_KEY: [u8; 32] = [0x23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03]
+
+priv const MTLS_SER_SRV_CA: [u8; 16] = [0x31, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const MTLS_SER_SRV_LEAF: [u8; 16] = [0x32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const MTLS_SER_CLI_CA: [u8; 16] = [0x41, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const MTLS_SER_CLI_CA2: [u8; 16] = [0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const MTLS_SER_CLI_LEAF: [u8; 16] = [0x43, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const MTLS_SER_CLI_EXP: [u8; 16] = [0x44, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const MTLS_SER_CLI_SRV_EKU: [u8; 16] = [0x45, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const MTLS_SER_CLI_CRIT_EKU: [u8; 16] = [0x46, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const MTLS_SER_CLI_ANY_EKU: [u8; 16] = [0x47, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+priv const MTLS_CLIENT_SEED: str = "51a7c2e90f843d6b2e91f4087c35a6d10b4e8f2a9c63d7105f28e4b9a6c30d71"
+priv const MTLS_SERVER_SEED: str = "92c4e1a73b685f0d4c82a6193e7b5d0f81a4c2e69b3d7058f12c4a6e8b9d0357"
+
+// Critical id-kp-clientAuth EKU extension TLV.
+priv const MTLS_EKU_CLIENT_CRITICAL: [u8; 24] = [
+    0x30, 0x16,
+    0x06, 0x03, 0x55, 0x1d, 0x25,
+    0x01, 0x01, 0xff,
+    0x04, 0x0c,
+    0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02,
+]
+
+// Non-critical anyExtendedKeyUsage (2.5.29.37.0) EKU extension TLV.
+priv const MTLS_EKU_ANY: [u8; 17] = [
+    0x30, 0x0f,
+    0x06, 0x03, 0x55, 0x1d, 0x25,
+    0x04, 0x08,
+    0x30, 0x06, 0x06, 0x04, 0x55, 0x1d, 0x25, 0x00,
+]
+
+priv linear enum MtlsStaged {
+    Ok { client: Session, client_peer: PeerInfo, server_wait: ServerHandshake, client_flight: Vec<u8> }
+    Err
+}
+
+priv fn mtls_srv_certs() -> (Vec<u8>, Vec<u8>) fails { CertWriteError } {
+    let srv_ca: Vec<u8> = cert_ca_p256(CertAuthority {
+        common_name: "mtls server root",
+        key: MTLS_SRV_CA_KEY,
+        serial: MTLS_SER_SRV_CA,
+        validity: MTLS_VALIDITY,
+    })?
+    let srv_leaf: Vec<u8> = cert_leaf_p256(
+        "example.test",
+        MTLS_VALIDITY,
+        srv_ca.view_of(),
+        MTLS_SRV_CA_KEY,
+        MTLS_SRV_LEAF_KEY,
+        MTLS_SER_SRV_LEAF,
+    )?
+    (srv_ca, srv_leaf)
+}
+
+priv fn mtls_srv_id(srv_leaf: [u8]) -> ServerIdentity fails { ServerConfigError } {
+    ServerIdentity {
+        chain: [std.slice.to_vec(srv_leaf)],
+        key: ServerKey.p256(MTLS_SRV_LEAF_KEY)?,
+        names: ["example.test"],
+    }
+}
+
+priv fn mtls_client_ca(common_name: str, key: [u8; 32], serial: [u8; 16]) -> Vec<u8> fails { CertWriteError } {
+    cert_ca_p256(CertAuthority { common_name: common_name.clone(), key, serial, validity: MTLS_VALIDITY })?
+}
+
+priv fn mtls_client_leaf(common_name: str, validity: CertValidity, ca_der: [u8], ca_key: [u8; 32], leaf_key: [u8; 32], serial: [u8; 16]) -> Vec<u8> fails { CertWriteError } {
+    cert_client_leaf_p256(common_name, validity, ca_der, ca_key, leaf_key, serial)?
+}
+
+/// Issues a CA-signed P-256 client leaf with arbitrary EKU extension bytes (for critical or
+/// anyExtendedKeyUsage negative tests).
+priv fn mtls_client_leaf_custom_eku(
+    common_name: str,
+    validity: CertValidity,
+    ca_der: [u8],
+    ca_key: [u8; 32],
+    leaf_key: [u8; 32],
+    serial: [u8; 16],
+    eku_ext: [u8],
+) -> Vec<u8> fails { CertWriteError } {
+    xw_check_name(common_name)?
+    xw_check_key(ca_key)?
+    xw_check_key(leaf_key)?
+    let ca_pub: [u8; 65] = [0; 65]
+    defer zeroize_bytes(mut ca_pub)
+    let ca: Cert = xw_check_ca(ca_der, ca_key, mut ca_pub)?
+    let ca_ski: Option<std.bytes.Span> = xw_ca_ski(ca, ca_der)?
+    let ser_at: u64 = xw_serial_start(serial)?
+    let fallback_kid: [u8; 20] = if ca_ski is .Some(_) { [0; 20] } else { xw_key_id_from_point(ca_pub) }
+    let key_id: [u8] = match ca_ski { .Some(sp) => span_bytes(ca_der, sp), .None => fallback_kid }
+    let leaf_pub: [u8; 65] = [0; 65]
+    p256_public_into(leaf_key, mut leaf_pub)
+    let out = std.bytes.Bytes.with_capacity(512 + ca.subject.len.to_u64() + key_id.len + common_name.len + eku_ext.len)
+    let cert_body = xw_open(mut out, DER_SEQUENCE)
+    let tbs_body = xw_open(mut out, DER_SEQUENCE)
+    out.push_bytes(XW_V3)
+    xw_push_serial(mut out, serial, ser_at)
+    out.push_bytes(XW_SIG_ALG)
+    out.push_bytes(span_bytes(ca_der, ca.subject))
+    xw_push_validity(mut out, validity)
+    xw_push_name(mut out, common_name)
+    xw_push_spki(mut out, leaf_pub)
+    let wrap = xw_open(mut out, X509_EXTENSIONS)
+    let list = xw_open(mut out, DER_SEQUENCE)
+    xw_push_aki(mut out, key_id)
+    out.push_bytes(XW_BC_EE)
+    out.push_bytes(XW_KU_EE)
+    out.push_bytes(eku_ext)
+    xw_close(mut out, list)
+    xw_close(mut out, wrap)
+    xw_finish_signed(mut out, cert_body, tbs_body, ca_key)
+    out.into_vec()
+}
+
+priv fn mtls_load_client_id(leaf_der: [u8], leaf_key: [u8; 32], check_eku: bool) -> ClientIdentity fails { CertWriteError, ServerConfigError } {
+    let chain_pem: Vec<u8> = cert_pem(leaf_der)
+    let key_pem: Vec<u8> = p256_pkcs8_pem(leaf_key)?
+    defer std.crypto.Wipe.wipe_in_place(mut key_pem)
+    if check_eku {
+        ClientIdentity.from_pem(chain_pem.view_of(), key_pem.view_of())?
+    } else {
+        ClientIdentity.from_pem_unchecked_eku(chain_pem.view_of(), key_pem.view_of())?
+    }
+}
+
+priv fn mtls_store(ders: [Vec<u8>]) -> TrustStore fails { CertRejected } {
+    let store = TrustStore.new()
+    for d in ders { store.insert_der(d.view_of())? }
+    store
+}
+
+priv fn mtls_server_cfg(move srv_id: ServerIdentity, client_auth: ClientAuth, client_cas: Option<TrustStore>) -> ServerConfig {
+    ServerConfig {
+        identities: [srv_id],
+        fallback: Option.Some(0),
+        suites: [CipherSuite.Aes128GcmSha256],
+        groups: [Group.X25519],
+        client_auth,
+        client_cas: client_cas.clone(),
+    }
+}
+
+priv fn mtls_client_cfg(srv_ca: [u8], custom_verify: bool, dynamic_client_cert: bool) -> ClientConfig fails { CertRejected } {
+    let roots = TrustStore.new()
+    roots.insert_der(srv_ca)?
+    ClientConfig {
+        server_name: ServerName.Dns { name: "example.test" },
+        roots,
+        suites: [CipherSuite.Aes128GcmSha256],
+        groups: [Group.X25519],
+        custom_verify,
+        dynamic_client_cert,
+    }
+}
+
+/// Drives one client handshake while preserving all callback events (`NeedClientCertificate`,
+/// `VerifyPeerCertificate`, `VerifyConnection`).
+priv fn mtls_drive_client(move first: TlsHandshake, server: [u8], chunk: u64, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Progress fails { Error } {
+    loop (cur: TlsHandshake = first, at: u64 = 0) {
+        match cur.step(mut rx, mut tx)? {
+            Progress.NeedMore { hs } => {
+                if at >= server.len { break Progress.NeedMore { hs } }
+                let end: u64 = if at + chunk < server.len { at + chunk } else { server.len }
+                rx.push_bytes(server[at..end])
+                continue(hs, end)
+            }
+            Progress.VerifyPeerCertificate { decision, raw_certs, verified_chain } => {
+                break Progress.VerifyPeerCertificate { decision, raw_certs, verified_chain }
+            }
+            Progress.VerifyConnection { decision, peer } => {
+                break Progress.VerifyConnection { decision, peer }
+            }
+            Progress.NeedClientCertificate { decision, info } => {
+                break Progress.NeedClientCertificate { decision, info }
+            }
+            Progress.Established { session, peer } => {
+                break Progress.Established { session, peer }
+            }
+        }
+    }
+}
+
+priv fn mtls_abort_progress(move p: Progress) {
+    match p {
+        Progress.NeedMore { hs } => { let _ = hs.abort() }
+        Progress.VerifyPeerCertificate { decision, .. } => decision.abort()
+        Progress.VerifyConnection { decision, .. } => decision.abort()
+        Progress.NeedClientCertificate { decision, .. } => decision.abort()
+        Progress.Established { session, .. } => session.abort()
+    }
+}
+
+priv fn mtls_abort_server_progress(move p: ServerProgress) {
+    match p {
+        ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+        ServerProgress.NeedHelloDecision { decision, .. } => decision.abort()
+        ServerProgress.Established { session, .. } => session.abort()
+    }
+}
+
+priv fn mtls_unwrap_server_secrets(move hs: ServerHandshake) -> (ServerHandshake, CipherSuite, [u8; 48], [u8; 48]) fails { Error } {
+    let ServerHandshake { state } = hs
+    match state {
+        ServerHandshakeState.WaitClientFinished { flight } => {
+            let suite: CipherSuite = flight.suite
+            let cli_hs: [u8; 48] = flight.client_hs_secret
+            let srv_app_w: [u8; 48] = flight.write_secret
+            (ServerHandshake { state: ServerHandshakeState.WaitClientFinished { flight } }, suite, cli_hs, srv_app_w)
+        }
+        ServerHandshakeState.WaitClientHello { hello } => {
+            srv_end_hello(move hello)
+            fail Error.Truncated { at: Phase.ClientHello }
+        }
+    }
+}
+
+/// Decrypts the fatal alert record sealed by the server under its application write key.
+priv fn mtls_decrypt_alert(suite: CipherSuite, write_secret: [u8; 48], wire: [u8]) -> (u8, u8) fails { RuleBroken } {
+    let reader = HalfConn.from_secret(suite, write_secret[0..suite.hash().len()])
+    let plain = std.bytes.Bytes.new()
+    let opened: RecordKind = try {
+        reader.open(wire, mut plain)?
+    } catch {
+        err => {
+            reader.wipe()
+            fail err
+        }
+    }
+    reader.wipe()
+    let level: u8 = if opened is RecordKind.Alert && plain.len() == 2 { plain.view_of()[0] } else { 0xffu8 }
+    let code: u8 = if opened is RecordKind.Alert && plain.len() == 2 { plain.view_of()[1] } else { 0xffu8 }
+    (level, code)
+}
+
+/// Decrypts all handshake records in `wire` (skipping leading plaintext CCS records) and returns
+/// the concatenated plaintext handshake bytes.
+priv fn mtls_decrypt_client_flight(suite: CipherSuite, client_hs_secret: [u8; 48], wire: [u8]) -> Vec<u8> fails { RuleBroken } {
+    let reader = HalfConn.from_secret(suite, client_hs_secret[0..suite.hash().len()])
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let res: Result<(), RuleBroken> = try {
+        while at < wire.len {
+            let rem: [u8] = wire[at..wire.len]
+            match record_frame(rem)? {
+                Frame.Partial => break
+                Frame.Whole { kind, len } => {
+                    let total: u64 = RECORD_HEADER_LEN + len
+                    if kind is RecordKind.ChangeCipherSpec {
+                        at += total
+                        continue
+                    }
+                    let opened: RecordKind = reader.open(rem[0..total], mut out)?
+                    if !(opened is RecordKind.Handshake) {
+                        fail RuleBroken { rule: Rule.UnexpectedMessage }
+                    }
+                    at += total
+                }
+            }
+        }
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err)
+    }
+    reader.wipe()
+    match res {
+        Result.Ok(()) => out.into_vec()
+        Result.Err(err) => fail err
+    }
+}
+
+/// Splits concatenated TLS handshake messages into individual messages using their 3-byte length.
+priv fn mtls_split_hs_msgs(stream: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at + 4 <= stream.len {
+        let body_len: u64 = (stream[at + 1].to_u64() << 16) | (stream[at + 2].to_u64() << 8) | stream[at + 3].to_u64()
+        let end: u64 = at + 4 + body_len
+        if end > stream.len { break }
+        out.push(std.slice.to_vec(stream[at..end]))
+        at = end
+    }
+    out
+}
+
+/// Seals each chunk as its own TLS handshake record under `client_hs_secret`.
+priv fn mtls_seal_records(suite: CipherSuite, client_hs_secret: [u8; 48], chunks: [Vec<u8>]) -> Vec<u8> {
+    let writer = HalfConn.from_secret(suite, client_hs_secret[0..suite.hash().len()])
+    let out = std.bytes.Bytes.new()
+    for c in chunks {
+        writer.seal(RecordKind.Handshake, c.view_of(), mut out)
+    }
+    writer.wipe()
+    out.into_vec()
+}
+
+priv fn mtls_take_client_first(move p: Progress) -> TlsHandshake fails { Error } {
+    match p {
+        Progress.NeedMore { hs } => hs
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.Established { session, .. } => {
+            session.abort()
+            fail Error.Truncated { at: Phase.ServerHello }
+        }
+    }
+}
+
+priv fn mtls_take_server_wait(move p: ServerProgress) -> ServerHandshake fails { Error } {
+    match p {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.NeedHelloDecision { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+        }
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+}
+
+priv fn mtls_ekm_agree(client: Session, server: Session) -> bool fails { Error } {
+    let c_ekm: Vec<u8> = client.export_keying_material("EXPORTER-mtls-test", b"ctx", 32)?
+    let s_ekm: Vec<u8> = server.export_keying_material("EXPORTER-mtls-test", b"ctx", 32)?
+    c_ekm.len() == 32 && c_ekm.view_of().eq(s_ekm.view_of())
+}
+
+/// Runs a client+server mTLS handshake up to server receipt of the client flight.
+priv fn mtls_stage_handshake(
+    move server_cfg: ServerConfig,
+    client_cfg: ClientConfig,
+    move secrets: ClientSecrets,
+    server_chunk: u64,
+) -> (Session, PeerInfo, ServerHandshake, Vec<u8>) fails { Error, ServerConfigError } {
+    let listener: TlsServer = try {
+        TlsServer.from_config(move server_cfg)?
+    } catch {
+        err => {
+            secrets.wipe()
+            fail err
+        }
+    }
+    let server_first: ServerHandshake = listener.handshake(hex32(MTLS_SERVER_SEED), MTLS_NOW)
+    listener.close()
+    let rx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+
+    let client_first: TlsHandshake = try {
+        mtls_take_client_first(TlsHandshake.client_with_secrets(client_cfg.clone(), move secrets, hex32(MTLS_CLIENT_SEED), MTLS_NOW).step(mut rx_c, mut tx_c)?)?
+    } catch {
+        err => { let _ = server_first.abort(); fail err }
+    }
+    let server_wait: ServerHandshake = try {
+        mtls_take_server_wait(sht_drive(move server_first, tx_c.view_of(), server_chunk, mut rx_s, mut tx_s)?)?
+    } catch {
+        err => { let _ = client_first.abort(); fail err }
+    }
+    tx_c.clear()
+    let client_done: Progress = try {
+        mtls_drive_client(move client_first, tx_s.view_of(), 100000, mut rx_c, mut tx_c)?
+    } catch {
+        err => { let _ = server_wait.abort(); fail err }
+    }
+    let (client_sess, client_peer): (Session, PeerInfo) = match client_done {
+        Progress.Established { session, peer } => (session, peer)
+        other => {
+            mtls_abort_progress(move other)
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+    }
+    (client_sess, client_peer, server_wait, tx_c.into_vec())
+}
+
+/// Runs a complete static mTLS handshake expecting both sides to establish and agree on EKM.
+priv fn mtls_run_established(
+    move server_cfg: ServerConfig,
+    client_cfg: ClientConfig,
+    move secrets: ClientSecrets,
+    chunk: u64,
+) -> (PeerInfo, ServerPeer) needs { std.test.Asserts } fails { Error, ServerConfigError } {
+    let (client_sess, client_peer, server_wait, client_flight) = mtls_stage_handshake(move server_cfg, client_cfg, move secrets, 100000)?
+    let rx_s = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let srv_res: ServerProgress = try {
+        sht_drive(move server_wait, client_flight.view_of(), chunk, mut rx_s, mut tx_s)?
+    } catch {
+        err => { client_sess.abort(); fail err }
+    }
+    let (server_sess, server_peer): (Session, ServerPeer) = match srv_res {
+        ServerProgress.Established { session, peer } => (session, peer)
+        other => {
+            mtls_abort_server_progress(move other)
+            client_sess.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+    }
+    let ok: bool = try {
+        mtls_ekm_agree(client_sess, server_sess)?
+    } catch {
+        err => {
+            client_sess.abort()
+            server_sess.abort()
+            fail err
+        }
+    }
+    client_sess.abort()
+    server_sess.abort()
+    assert ok
+    (client_peer, server_peer)
+}
+
+/// Runs a static mTLS handshake expecting the server to fail with `want_err` and emit fatal
+/// alert `want_alert` (decrypted directly from `tx_s` and observed by `client_sess.open`).
+priv fn mtls_run_server_reject(
+    move server_cfg: ServerConfig,
+    client_cfg: ClientConfig,
+    move secrets: ClientSecrets,
+    want_err: Error,
+    want_alert: u8,
+) needs { std.test.Asserts } fails { Error, ServerConfigError, RuleBroken } {
+    let (client_sess, _client_peer, server_wait, client_flight) = mtls_stage_handshake(move server_cfg, client_cfg, move secrets, 100000)?
+    let (server_swapped, suite, _cli_hs, srv_app_w) = try {
+        mtls_unwrap_server_secrets(move server_wait)?
+    } catch {
+        err => { client_sess.abort(); fail err }
+    }
+    let rx_s = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let got: Error = try {
+        match sht_drive(move server_swapped, client_flight.view_of(), 100000, mut rx_s, mut tx_s)? {
+            ServerProgress.Established { session, .. } => {
+                session.abort()
+                Error.Truncated { at: Phase.Connected }
+            }
+            ServerProgress.NeedHelloDecision { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello }
+            }
+            ServerProgress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+        }
+    } catch {
+        err => err
+    }
+    assert got == want_err
+    let (level, code) = try {
+        mtls_decrypt_alert(suite, srv_app_w, tx_s.view_of())?
+    } catch {
+        err => {
+            client_sess.abort()
+            fail err
+        }
+    }
+    assert level == HS_ALERT_FATAL
+    assert code == want_alert
+    // Confirm the client session sees the exact same fatal alert on the wire.
+    let rx_c = std.bytes.Bytes.new()
+    let plain_c = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    rx_c.push_bytes(tx_s.view_of())
+    let cli_got: Error = try {
+        let _ = client_sess.open(mut rx_c, mut plain_c, mut tx_c)?
+        Error.Truncated { at: Phase.Connected }
+    } catch {
+        err => err
+    }
+    client_sess.abort()
+    assert cli_got == Error.Alert { code: want_alert, at: Phase.Connected }
+}
+
+/// Runs one dynamic-client-cert handshake, invoking `mode`:
+/// 0 = send_identity, 1 = send_shared, 2 = send_empty (overriding static secrets), 3 = abort.
+priv fn mtls_run_dynamic_case(
+    srv_leaf: [u8],
+    client_cfg: ClientConfig,
+    cli_cas: TrustStore,
+    auth: ClientAuth,
+    cli_leaf: [u8],
+    mode: u8,
+) -> (bool, u64, u64) needs { std.test.Asserts } fails { Error, CertWriteError, ServerConfigError } {
+    let cli_id = mtls_load_client_id(cli_leaf, MTLS_CLI_LEAF_KEY, true)?
+    let srv_id = try {
+        mtls_srv_id(srv_leaf)?
+    } catch {
+        err => { cli_id.wipe(); fail err }
+    }
+    let listener = try {
+        TlsServer.from_config(mtls_server_cfg(move srv_id, auth, Option.Some(cli_cas.clone())))?
+    } catch {
+        err => { cli_id.wipe(); fail err }
+    }
+    let server_first = listener.handshake(hex32(MTLS_SERVER_SEED), MTLS_NOW)
+    listener.close()
+    let rx_c = std.bytes.Bytes.new(); let tx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new(); let tx_s = std.bytes.Bytes.new()
+    let static_secrets = if mode == 2u8 {
+        ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id))
+    } else {
+        cli_id.wipe()
+        ClientSecrets.empty()
+    }
+    let c1: TlsHandshake = if mode == 2u8 {
+        try {
+            mtls_take_client_first(TlsHandshake.client_with_secrets(client_cfg.clone(), move static_secrets, hex32(MTLS_CLIENT_SEED), MTLS_NOW).step(mut rx_c, mut tx_c)?)?
+        } catch {
+            err => { let _ = server_first.abort(); fail err }
+        }
+    } else {
+        static_secrets.wipe()
+        try {
+            mtls_take_client_first(TlsHandshake.client(client_cfg.clone(), hex32(MTLS_CLIENT_SEED), MTLS_NOW).step(mut rx_c, mut tx_c)?)?
+        } catch {
+            err => { let _ = server_first.abort(); fail err }
+        }
+    }
+    let sw = try {
+        mtls_take_server_wait(sht_drive(move server_first, tx_c.view_of(), 100000, mut rx_s, mut tx_s)?)?
+    } catch {
+        err => { let _ = c1.abort(); fail err }
+    }
+    tx_c.clear()
+    let paused = try {
+        mtls_drive_client(move c1, tx_s.view_of(), 100000, mut rx_c, mut tx_c)?
+    } catch {
+        err => { let _ = sw.abort(); fail err }
+    }
+    if mode == 3u8 {
+        match paused {
+            Progress.NeedClientCertificate { decision, .. } => ClientCertDecision.abort(move decision)
+            other => { mtls_abort_progress(move other); let _ = sw.abort(); assert false }
+        }
+        assert sw.abort() == Phase.Finished
+        return (true, 0u64, 0u64)
+    }
+    let fresh_id = try {
+        mtls_load_client_id(cli_leaf, MTLS_CLI_LEAF_KEY, true)?
+    } catch {
+        err => { mtls_abort_progress(move paused); let _ = sw.abort(); fail err }
+    }
+    let resumed: TlsHandshake = match paused {
+        Progress.NeedClientCertificate { decision, .. } => {
+            if mode == 0u8 {
+                ClientCertDecision.send_identity(move decision, move fresh_id)
+            } else if mode == 1u8 {
+                let shared = SharedClientIdentity.from_identity(move fresh_id)
+                ClientCertDecision.send_shared(move decision, move shared)
+            } else {
+                fresh_id.wipe()
+                ClientCertDecision.send_empty(move decision)
+            }
+        }
+        other => {
+            fresh_id.wipe()
+            mtls_abort_progress(move other)
+            let _ = sw.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+    }
+    assert resumed.state is HandshakeState.ReadyToFinish
+    let c_sess: Session = match (try {
+        resumed.step(mut rx_c, mut tx_c)?
+    } catch {
+        err => { let _ = sw.abort(); fail err }
+    }) {
+        Progress.Established { session, .. } => session
+        other => { mtls_abort_progress(move other); let _ = sw.abort(); fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
+    }
+    let srv_res = try {
+        sht_drive(move sw, tx_c.view_of(), 100000, mut rx_s, mut tx_s)?
+    } catch {
+        err => { c_sess.abort(); fail err }
+    }
+    let (s_sess, s_peer): (Session, ServerPeer) = match srv_res {
+        ServerProgress.Established { session, peer } => (session, peer)
+        other => { mtls_abort_server_progress(move other); c_sess.abort(); fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
+    }
+    let ekm_ok: bool = try {
+        mtls_ekm_agree(c_sess, s_sess)?
+    } catch {
+        err => { c_sess.abort(); s_sess.abort(); fail err }
+    }
+    c_sess.abort()
+    s_sess.abort()
+    (ekm_ok, s_peer.peer_certificates.len(), s_peer.verified_chain.len())
+}
+
+/// Builds a synthetic CertificateRequest message carrying `sig_schemes` and arbitrary `extra_exts`.
+priv fn mtls_build_cert_request(context: [u8], sig_codes: [u16], extra_exts: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HS_CERTIFICATE_REQUEST)
+    let body: u64 = hs_open_len(mut out, 3)
+    out.push_byte(context.len.to_u8())
+    out.push_bytes(context)
+    let exts: u64 = hs_open_len(mut out, 2)
+    if sig_codes.len > 0 {
+        let sig_ext: u64 = hs_open_ext(mut out, HsExt.SignatureAlgorithms)
+        let sig_list: u64 = hs_open_len(mut out, 2)
+        for c in sig_codes { push_be16(mut out, c) }
+        hs_close_len(mut out, sig_list, 2)
+        hs_close_len(mut out, sig_ext, 2)
+    }
+    if extra_exts.len > 0 { out.push_bytes(extra_exts) }
+    hs_close_len(mut out, exts, 2)
+    hs_close_len(mut out, body, 3)
+    out.into_vec()
+}
+
+/// Builds a raw extension 47 (`certificate_authorities`) TLV from raw DN byte vectors.
+priv fn mtls_build_ca_ext(dns: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let ext: u64 = hs_open_ext(mut out, HsExt.CertificateAuthorities)
+    let list: u64 = hs_open_len(mut out, 2)
+    for dn in dns {
+        push_be16(mut out, dn.len().to_u16())
+        out.push_bytes(dn.view_of())
+    }
+    hs_close_len(mut out, list, 2)
+    hs_close_len(mut out, ext, 2)
+    out.into_vec()
+}
+
+/// Runs `hs_on_certificate_request` against a fresh `Flight` and returns the outcome.
+priv fn mtls_parse_cr_outcome(msg: [u8]) -> Result<CertRequestInfo, RuleBroken> fails { Error } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let fl: Flight = hs_flight_of(hs_keyed(mut rx, mut tx)?)?
+    let res: Result<CertRequestInfo, RuleBroken> = try {
+        hs_on_certificate_request(mut fl, msg)?
+        match fl.cert_request_info {
+            .Some(info) => Result.Ok(info.clone())
+            .None => Result.Err(RuleBroken { rule: Rule.InternalError })
+        }
+    } catch {
+        RuleBroken { rule } => Result.Err(RuleBroken { rule })
+    }
+    hs_wipe_flight(mut fl)
+    hs_disarm_flight(move fl)
+    res
+}
+
+/// Finds whether a CertificateRequest wire message contains extension type `want_ty`, returning
+/// its extension body bytes when present.
+priv fn mtls_find_cr_ext(msg: [u8], want_ty: u16) -> Option<Vec<u8>> fails { RuleBroken } {
+    let r: HsReader = hs_body(msg)
+    let _ctx: HsReader = hs_vec(mut r, msg, 1)?
+    let exts: HsReader = hs_vec(mut r, msg, 2)?
+    hs_done(r)?
+    while exts.at < exts.end {
+        let ty: u16 = hs_u16(mut exts, msg)?
+        let body: HsReader = hs_vec(mut exts, msg, 2)?
+        if ty == want_ty { return Option.Some(std.slice.to_vec(msg[body.at..body.end])) }
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// 1. All 5 ClientAuth policies
+// ---------------------------------------------------------------------------
+
+test "all five ClientAuth policies with a valid client certificate" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls client root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let cli_leaf: Vec<u8> = mtls_client_leaf("alice", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_LEAF)?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let cli_cas: TrustStore = mtls_store([cli_ca.clone()])?
+    let base_client_cfg: ClientConfig = mtls_client_cfg(srv_ca.view_of(), false, false)?
+
+    let policies: [ClientAuth; 5] = [
+        ClientAuth.NoClientCert,
+        ClientAuth.RequestClientCert,
+        ClientAuth.RequireAnyClientCert,
+        ClientAuth.VerifyClientCertIfGiven,
+        ClientAuth.RequireAndVerifyClientCert,
+    ]
+    for policy in policies {
+        let cli_id: ClientIdentity = mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+        let s_id: ServerIdentity = try {
+            mtls_srv_id(srv_leaf.view_of())?
+        } catch {
+            err => { cli_id.wipe(); fail err }
+        }
+        let s_cfg = mtls_server_cfg(move s_id, policy, Option.Some(cli_cas.clone()))
+        let secrets = ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id))
+        let (_c_peer, s_peer) = mtls_run_established(move s_cfg, base_client_cfg, move secrets, 100000)?
+        match policy {
+            ClientAuth.NoClientCert => {
+                assert s_peer.peer_certificates.is_empty()
+                assert s_peer.verified_chain.is_empty()
+            }
+            ClientAuth.RequestClientCert | ClientAuth.RequireAnyClientCert => {
+                assert s_peer.peer_certificates.len() == 1
+                assert s_peer.peer_certificates[0].view_of().eq(cli_leaf.view_of())
+                assert s_peer.verified_chain.is_empty()
+            }
+            ClientAuth.VerifyClientCertIfGiven | ClientAuth.RequireAndVerifyClientCert => {
+                assert s_peer.peer_certificates.len() == 1
+                assert s_peer.peer_certificates[0].view_of().eq(cli_leaf.view_of())
+                assert s_peer.verified_chain.len() == 2
+                assert s_peer.verified_chain[0].view_of().eq(cli_leaf.view_of())
+                assert s_peer.verified_chain[1].view_of().eq(cli_ca.view_of())
+            }
+        }
+    }
+}
+
+test "all five ClientAuth policies without a client certificate" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls client root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let cli_cas: TrustStore = mtls_store([cli_ca])?
+    let base_client_cfg: ClientConfig = mtls_client_cfg(srv_ca.view_of(), false, false)?
+
+    let policies: [ClientAuth; 5] = [
+        ClientAuth.NoClientCert,
+        ClientAuth.RequestClientCert,
+        ClientAuth.RequireAnyClientCert,
+        ClientAuth.VerifyClientCertIfGiven,
+        ClientAuth.RequireAndVerifyClientCert,
+    ]
+    for policy in policies {
+        let s_id = mtls_srv_id(srv_leaf.view_of())?
+        let s_cfg = mtls_server_cfg(move s_id, policy, Option.Some(cli_cas.clone()))
+        match policy {
+            ClientAuth.NoClientCert | ClientAuth.RequestClientCert | ClientAuth.VerifyClientCertIfGiven => {
+                let (_c_peer, s_peer) = mtls_run_established(move s_cfg, base_client_cfg, ClientSecrets.empty(), 100000)?
+                assert s_peer.peer_certificates.is_empty()
+                assert s_peer.verified_chain.is_empty()
+            }
+            ClientAuth.RequireAnyClientCert | ClientAuth.RequireAndVerifyClientCert => {
+                mtls_run_server_reject(
+                    move s_cfg,
+                    base_client_cfg,
+                    ClientSecrets.empty(),
+                    Error.Protocol { rule: Rule.CertificateRequired, at: Phase.Finished },
+                    Alert.CertificateRequired.code(),
+                )?
+            }
+        }
+    }
+}
+
+test "NoClientCert rejects an unsolicited client Certificate with UnexpectedMessage" {
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let c_cfg = mtls_client_cfg(srv_ca.view_of(), false, false)?
+    let s_cfg = mtls_server_cfg(mtls_srv_id(srv_leaf.view_of())?, ClientAuth.NoClientCert, Option.None)
+    let (client_sess, _c_peer, server_wait, client_flight) = mtls_stage_handshake(move s_cfg, c_cfg, ClientSecrets.empty(), 100000)?
+    let (server_swapped, suite, cli_hs, srv_app_w) = try {
+        mtls_unwrap_server_secrets(move server_wait)?
+    } catch {
+        err => { client_sess.abort(); fail err }
+    }
+    let plain_flight: Vec<u8> = try {
+        mtls_decrypt_client_flight(suite, cli_hs, client_flight.view_of())?
+    } catch {
+        err => { client_sess.abort(); let _ = server_swapped.abort(); fail err }
+    }
+    let msgs: Vec<Vec<u8>> = mtls_split_hs_msgs(plain_flight.view_of())
+    assert msgs.len() == 1
+    let unsolicited: Vec<u8> = [HS_CERTIFICATE, 0, 0, 4, 0, 0, 0, 0]
+    let wire: Vec<u8> = mtls_seal_records(suite, cli_hs, [unsolicited, msgs[0].clone()])
+    let rx_s = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let got: Error = try {
+        match sht_drive(move server_swapped, wire.view_of(), 100000, mut rx_s, mut tx_s)? {
+            ServerProgress.Established { session, .. } => { session.abort(); Error.Truncated { at: Phase.Connected } }
+            ServerProgress.NeedHelloDecision { decision, .. } => { decision.abort(); Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello } }
+            ServerProgress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+        }
+    } catch {
+        err => err
+    }
+    client_sess.abort()
+    assert got == Error.Protocol { rule: Rule.UnexpectedMessage, at: Phase.Finished }
+    let (level, code) = mtls_decrypt_alert(suite, srv_app_w, tx_s.view_of())?
+    assert level == HS_ALERT_FATAL
+    assert code == Alert.UnexpectedMessage.code()
+    assert code == 10u8
+}
+
+// ---------------------------------------------------------------------------
+// 2. Negative client cert cases
+// ---------------------------------------------------------------------------
+
+test "RequireAndVerifyClientCert rejects expired client cert with Expired alert 45" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls client root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let expired_leaf: Vec<u8> = mtls_client_leaf("expired", MTLS_EXPIRED_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_EXP)?
+    let cli_cas = mtls_store([cli_ca])?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let c_cfg = mtls_client_cfg(srv_ca.view_of(), false, false)?
+    let s_cfg = mtls_server_cfg(mtls_srv_id(srv_leaf.view_of())?, ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas))
+    let cli_id: ClientIdentity = try {
+        mtls_load_client_id(expired_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+    } catch {
+        err => { s_cfg.wipe(); fail err }
+    }
+    mtls_run_server_reject(
+        move s_cfg,
+        c_cfg,
+        ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id)),
+        Error.Cert { fault: CertError.Expired, depth: 0 },
+        45u8,
+    )?
+}
+
+test "RequireAndVerifyClientCert rejects untrusted CA with UnknownIssuer alert 48" {
+    let trusted_ca: Vec<u8> = mtls_client_ca("mtls trusted root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let other_ca: Vec<u8> = mtls_client_ca("mtls other root", MTLS_CLI_CA2_KEY, MTLS_SER_CLI_CA2)?
+    let cli_leaf: Vec<u8> = mtls_client_leaf("bob", MTLS_VALIDITY, other_ca.view_of(), MTLS_CLI_CA2_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_LEAF)?
+    let cli_cas = mtls_store([trusted_ca])?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let c_cfg = mtls_client_cfg(srv_ca.view_of(), false, false)?
+    let s_cfg = mtls_server_cfg(mtls_srv_id(srv_leaf.view_of())?, ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas))
+    let cli_id: ClientIdentity = try {
+        mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+    } catch {
+        err => { s_cfg.wipe(); fail err }
+    }
+    mtls_run_server_reject(
+        move s_cfg,
+        c_cfg,
+        ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id)),
+        Error.Cert { fault: CertError.UnknownIssuer, depth: 0 },
+        48u8,
+    )?
+}
+
+test "RequireAndVerifyClientCert with client_cas None never falls back to OS roots" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls os root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let cli_leaf: Vec<u8> = mtls_client_leaf("carol", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_LEAF)?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let c_cfg = mtls_client_cfg(srv_ca.view_of(), false, false)?
+    let s_cfg = mtls_server_cfg(mtls_srv_id(srv_leaf.view_of())?, ClientAuth.RequireAndVerifyClientCert, Option.None)
+    let cli_id: ClientIdentity = try {
+        mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+    } catch {
+        err => { s_cfg.wipe(); fail err }
+    }
+    provide { std.sys.TlsRoots.Test } {
+        std.sys.TlsRoots.Test.set_der([cli_ca])
+        mtls_run_server_reject(
+            move s_cfg,
+            c_cfg,
+            ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id)),
+            Error.Cert { fault: CertError.UnknownIssuer, depth: 0 },
+            48u8,
+        )?
+    }
+}
+
+test "ClientIdentity.from_pem rejects serverAuth-only leaf with ExtendedKeyUsage at depth 0" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls client root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let srv_eku_leaf: Vec<u8> = cert_leaf_p256("not-a-client.test", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_SRV_EKU)?
+    let chain_pem: Vec<u8> = cert_pem(srv_eku_leaf.view_of())
+    let key_pem: Vec<u8> = p256_pkcs8_pem(MTLS_CLI_LEAF_KEY)?
+    defer std.crypto.Wipe.wipe_in_place(mut key_pem)
+    let got: ServerConfigError = try {
+        let bad_id: ClientIdentity = ClientIdentity.from_pem(chain_pem.view_of(), key_pem.view_of())?
+        bad_id.wipe()
+        ServerConfigError.BadPem
+    } catch {
+        err => err
+    }
+    assert got == ServerConfigError.BadChain { fault: CertError.ExtendedKeyUsage, depth: 0 }
+}
+
+test "RequireAndVerifyClientCert rejects serverAuth-only client cert with ExtendedKeyUsage alert 42" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls client root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let srv_eku_leaf: Vec<u8> = cert_leaf_p256("wrong-eku.test", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_SRV_EKU)?
+    let cli_cas = mtls_store([cli_ca])?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let c_cfg = mtls_client_cfg(srv_ca.view_of(), false, false)?
+    let s_cfg = mtls_server_cfg(mtls_srv_id(srv_leaf.view_of())?, ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas))
+    let cli_id: ClientIdentity = try {
+        mtls_load_client_id(srv_eku_leaf.view_of(), MTLS_CLI_LEAF_KEY, false)?
+    } catch {
+        err => { s_cfg.wipe(); fail err }
+    }
+    mtls_run_server_reject(
+        move s_cfg,
+        c_cfg,
+        ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id)),
+        Error.Cert { fault: CertError.ExtendedKeyUsage, depth: 0 },
+        42u8,
+    )?
+}
+
+test "RequireAndVerifyClientCert rejects critical EKU on client leaf with ExtendedKeyUsage alert 42" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls client root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let crit_leaf: Vec<u8> = mtls_client_leaf_custom_eku(
+        "crit-eku",
+        MTLS_VALIDITY,
+        cli_ca.view_of(),
+        MTLS_CLI_CA_KEY,
+        MTLS_CLI_LEAF_KEY,
+        MTLS_SER_CLI_CRIT_EKU,
+        MTLS_EKU_CLIENT_CRITICAL,
+    )?
+    let cli_cas = mtls_store([cli_ca])?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let c_cfg = mtls_client_cfg(srv_ca.view_of(), false, false)?
+    let s_cfg = mtls_server_cfg(mtls_srv_id(srv_leaf.view_of())?, ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas))
+    let cli_id: ClientIdentity = try {
+        mtls_load_client_id(crit_leaf.view_of(), MTLS_CLI_LEAF_KEY, false)?
+    } catch {
+        err => { s_cfg.wipe(); fail err }
+    }
+    mtls_run_server_reject(
+        move s_cfg,
+        c_cfg,
+        ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id)),
+        Error.Cert { fault: CertError.ExtendedKeyUsage, depth: 0 },
+        42u8,
+    )?
+}
+
+test "RequireAndVerifyClientCert rejects anyExtendedKeyUsage on client leaf with ExtendedKeyUsage alert 42" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls client root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let any_leaf: Vec<u8> = mtls_client_leaf_custom_eku(
+        "any-eku",
+        MTLS_VALIDITY,
+        cli_ca.view_of(),
+        MTLS_CLI_CA_KEY,
+        MTLS_CLI_LEAF_KEY,
+        MTLS_SER_CLI_ANY_EKU,
+        MTLS_EKU_ANY,
+    )?
+    let cli_cas = mtls_store([cli_ca])?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let c_cfg = mtls_client_cfg(srv_ca.view_of(), false, false)?
+    let s_cfg = mtls_server_cfg(mtls_srv_id(srv_leaf.view_of())?, ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas))
+    let cli_id: ClientIdentity = try {
+        mtls_load_client_id(any_leaf.view_of(), MTLS_CLI_LEAF_KEY, false)?
+    } catch {
+        err => { s_cfg.wipe(); fail err }
+    }
+    mtls_run_server_reject(
+        move s_cfg,
+        c_cfg,
+        ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id)),
+        Error.Cert { fault: CertError.ExtendedKeyUsage, depth: 0 },
+        42u8,
+    )?
+}
+
+test "tampered client CertificateVerify signature fails BadCertificateVerify alert 51 across policies" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls client root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let cli_leaf: Vec<u8> = mtls_client_leaf("dave", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_LEAF)?
+    let cli_cas = mtls_store([cli_ca])?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let base_client_cfg = mtls_client_cfg(srv_ca.view_of(), false, false)?
+
+    let policies: [ClientAuth; 3] = [
+        ClientAuth.RequireAndVerifyClientCert,
+        ClientAuth.RequireAnyClientCert,
+        ClientAuth.RequestClientCert,
+    ]
+    for policy in policies {
+        let cli_id = mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+        let s_id = try {
+            mtls_srv_id(srv_leaf.view_of())?
+        } catch {
+            err => { cli_id.wipe(); fail err }
+        }
+        let s_cfg = mtls_server_cfg(move s_id, policy, Option.Some(cli_cas.clone()))
+        let secrets = ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id))
+        let (client_sess, _c_peer, server_wait, client_flight) = mtls_stage_handshake(move s_cfg, base_client_cfg, move secrets, 100000)?
+        let (server_swapped, suite, cli_hs, srv_app_w) = try {
+            mtls_unwrap_server_secrets(move server_wait)?
+        } catch {
+            err => { client_sess.abort(); fail err }
+        }
+        let plain: Vec<u8> = try {
+            mtls_decrypt_client_flight(suite, cli_hs, client_flight.view_of())?
+        } catch {
+            err => { client_sess.abort(); let _ = server_swapped.abort(); fail err }
+        }
+        let msgs: Vec<Vec<u8>> = mtls_split_hs_msgs(plain.view_of())
+        assert msgs.len() == 3
+        assert msgs[0][0] == HS_CERTIFICATE
+        assert msgs[1][0] == HS_CERTIFICATE_VERIFY
+        assert msgs[2][0] == HS_FINISHED
+        let bad_cv: Vec<u8> = msgs[1].clone()
+        let last: u64 = bad_cv.len() - 1
+        bad_cv[last] = bad_cv[last] ^ 0x01u8
+        let wire: Vec<u8> = mtls_seal_records(suite, cli_hs, [msgs[0].clone(), bad_cv, msgs[2].clone()])
+        let rx_s = std.bytes.Bytes.new()
+        let tx_s = std.bytes.Bytes.new()
+        let got: Error = try {
+            match sht_drive(move server_swapped, wire.view_of(), 100000, mut rx_s, mut tx_s)? {
+                ServerProgress.Established { session, .. } => { session.abort(); Error.Truncated { at: Phase.Connected } }
+                ServerProgress.NeedHelloDecision { decision, .. } => { decision.abort(); Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello } }
+                ServerProgress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            }
+        } catch {
+            err => err
+        }
+        client_sess.abort()
+        assert got == Error.Protocol { rule: Rule.BadCertificateVerify, at: Phase.Finished }
+        let (level, code) = mtls_decrypt_alert(suite, srv_app_w, tx_s.view_of())?
+        assert level == HS_ALERT_FATAL
+        assert code == 51u8
+    }
+}
+
+test "SAN-less client cert with non-empty Subject DN passes verify_client_chain and mTLS handshake" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls client root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let cli_leaf: Vec<u8> = mtls_client_leaf("cn-only-device", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_LEAF)?
+    let parsed: Cert = Cert.parse(cli_leaf.view_of())?
+    assert parsed.subject.len > 0
+    assert parsed.san is Option.None
+    let roots = mtls_store([cli_ca.clone()])?
+    let spans: Vec<std.bytes.Span> = [std.bytes.Span { off: 0, len: cli_leaf.len().to_u32() }]
+    let verified: Verified = verify_client_chain(roots, cli_leaf.view_of(), spans, MTLS_NOW)?
+    assert verified.chain_len == 1
+    assert verified.anchor_index == Option.Some(0u64)
+
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let c_cfg = mtls_client_cfg(srv_ca.view_of(), false, false)?
+    let s_cfg = mtls_server_cfg(mtls_srv_id(srv_leaf.view_of())?, ClientAuth.RequireAndVerifyClientCert, Option.Some(roots))
+    let cli_id: ClientIdentity = try {
+        mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+    } catch {
+        err => { s_cfg.wipe(); fail err }
+    }
+    let (_c_peer, s_peer) = mtls_run_established(
+        move s_cfg,
+        c_cfg,
+        ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id)),
+        100000,
+    )?
+    assert s_peer.verified_chain.len() == 2
+    assert s_peer.verified_chain[0].view_of().eq(cli_leaf.view_of())
+    assert s_peer.verified_chain[1].view_of().eq(cli_ca.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 3. Extension 47 (certificate_authorities)
+// ---------------------------------------------------------------------------
+
+test "srv_push_certificate_request emits ext 47 only when client_cas has non-empty DNs" {
+    let out_none = std.bytes.Bytes.new()
+    srv_push_certificate_request(Option.None, mut out_none)
+    assert mtls_find_cr_ext(out_none.view_of(), 47u16)? is Option.None
+
+    let out_empty = std.bytes.Bytes.new()
+    srv_push_certificate_request(Option.Some(TrustStore.new()), mut out_empty)
+    assert mtls_find_cr_ext(out_empty.view_of(), 47u16)? is Option.None
+
+    let ca1: Vec<u8> = mtls_client_ca("ca-one", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let ca2: Vec<u8> = mtls_client_ca("ca-two", MTLS_CLI_CA2_KEY, MTLS_SER_CLI_CA2)?
+    let p1: Cert = Cert.parse_anchor(ca1.view_of())?
+    let p2: Cert = Cert.parse_anchor(ca2.view_of())?
+    let want_dn1: [u8] = span_bytes(ca1.view_of(), p1.subject)
+    let want_dn2: [u8] = span_bytes(ca2.view_of(), p2.subject)
+    let store = mtls_store([ca1.clone(), ca2.clone()])?
+    let out_some = std.bytes.Bytes.new()
+    srv_push_certificate_request(Option.Some(store), mut out_some)
+    let .Some(ext_body) = mtls_find_cr_ext(out_some.view_of(), 47u16)? else { assert false; return }
+    let r = HsReader { at: 0, end: ext_body.len() }
+    let list = hs_vec(mut r, ext_body.view_of(), 2)?
+    hs_done(r)?
+    let dn1 = hs_vec(mut list, ext_body.view_of(), 2)?
+    let dn2 = hs_vec(mut list, ext_body.view_of(), 2)?
+    hs_done(list)?
+    assert ext_body.view_of()[dn1.at..dn1.end].eq(want_dn1)
+    assert ext_body.view_of()[dn2.at..dn2.end].eq(want_dn2)
+}
+
+test "TrustStore.subjects skips empty DNs, preserves raw DER TLV, and caps at 65533 bytes" {
+    let ca: Vec<u8> = mtls_client_ca("subject-tlv-check", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let parsed: Cert = Cert.parse_anchor(ca.view_of())?
+    let want_dn: Vec<u8> = std.slice.to_vec(span_bytes(ca.view_of(), parsed.subject))
+    assert want_dn[0] == DER_SEQUENCE
+
+    let empty_cert: Cert = Cert { subject: std.bytes.Span { off: 0, len: 0 }, ..parsed }
+    let store = TrustStore.new()
+    store.anchors.push(TrustAnchor { der: ca.clone(), cert: empty_cert })
+    store.anchors.push(TrustAnchor { der: ca.clone(), cert: parsed })
+    let subs: Vec<Vec<u8>> = store.subjects()
+    assert subs.len() == 1
+    assert subs[0].view_of().eq(want_dn.view_of())
+
+    // Exact 65533-byte boundary: one anchor with dn.len == 65531 takes 2 + 65531 == 65533 bytes.
+    let big_dn: Vec<u8> = Vec.filled<u8>(65531u64, 0x30u8)
+    let big_cert: Cert = Cert { subject: std.bytes.Span { off: 0, len: 65531u32 }, ..parsed }
+    let exact = TrustStore.new()
+    exact.anchors.push(TrustAnchor { der: big_dn.clone(), cert: big_cert })
+    exact.anchors.push(TrustAnchor { der: ca.clone(), cert: parsed })
+    let exact_subs: Vec<Vec<u8>> = exact.subjects()
+    assert exact_subs.len() == 1
+    assert exact_subs[0].len() == 65531u64
+
+    // One byte over (dn.len == 65532 -> 2 + 65532 == 65534 > 65533) stops cleanly.
+    let over_dn: Vec<u8> = Vec.filled<u8>(65532u64, 0x30u8)
+    let over_cert: Cert = Cert { subject: std.bytes.Span { off: 0, len: 65532u32 }, ..parsed }
+    let over = TrustStore.new()
+    over.anchors.push(TrustAnchor { der: over_dn, cert: over_cert })
+    assert over.subjects().is_empty()
+
+    // Cumulative cap across many anchors stops at or below 65533 bytes.
+    let long_ca: Vec<u8> = mtls_client_ca("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let long_parsed: Cert = Cert.parse_anchor(long_ca.view_of())?
+    let long_dn_len: u64 = long_parsed.subject.len.to_u64()
+    let many = TrustStore.new()
+    for _ in 0..900u64 {
+        many.anchors.push(TrustAnchor { der: long_ca.clone(), cert: long_parsed })
+    }
+    let many_subs: Vec<Vec<u8>> = many.subjects()
+    let total: u64 = 0
+    for dn in many_subs { total += 2 + dn.len() }
+    assert many_subs.len() > 0 && many_subs.len() < 900u64
+    assert total <= 65533u64
+    assert total + 2 + long_dn_len > 65533u64
+}
+
+test "srv_push_certificate_request handles a huge TrustStore without trapping" {
+    let ca: Vec<u8> = mtls_client_ca("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let parsed: Cert = Cert.parse_anchor(ca.view_of())?
+    let huge = TrustStore.new()
+    for _ in 0..900u64 {
+        huge.anchors.push(TrustAnchor { der: ca.clone(), cert: parsed })
+    }
+    let out = std.bytes.Bytes.new()
+    srv_push_certificate_request(Option.Some(huge), mut out)
+    let msg: [u8] = out.view_of()
+    assert msg.len > 4
+    assert msg.len <= HANDSHAKE_MAX_LEN
+    let body_len: u64 = (msg[1].to_u64() << 16) | (msg[2].to_u64() << 8) | msg[3].to_u64()
+    assert body_len == msg.len - 4
+    let ext_len: u64 = (msg[5].to_u64() << 8) | msg[6].to_u64()
+    assert ext_len <= 0xffffu64
+    assert ext_len == msg.len - 7
+    let .Some(ca_body) = mtls_find_cr_ext(msg, 47u16)? else { assert false; return }
+    assert ca_body.len() > 0
+}
+
+test "client parses ext 47 into CertRequestInfo.certificate_authorities" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls ext47 root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let parsed_ca: Cert = Cert.parse_anchor(cli_ca.view_of())?
+    let want_dn: Vec<u8> = std.slice.to_vec(span_bytes(cli_ca.view_of(), parsed_ca.subject))
+    let cli_leaf: Vec<u8> = mtls_client_leaf("eve", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_LEAF)?
+    let cli_cas = mtls_store([cli_ca])?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let c_cfg = mtls_client_cfg(srv_ca.view_of(), false, true)?
+    let s_cfg = mtls_server_cfg(mtls_srv_id(srv_leaf.view_of())?, ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas))
+    let listener = TlsServer.from_config(move s_cfg)?
+    let server_first = listener.handshake(hex32(MTLS_SERVER_SEED), MTLS_NOW)
+    listener.close()
+    let rx_c = std.bytes.Bytes.new(); let tx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new(); let tx_s = std.bytes.Bytes.new()
+    let client_first = try {
+        mtls_take_client_first(TlsHandshake.client(c_cfg.clone(), hex32(MTLS_CLIENT_SEED), MTLS_NOW).step(mut rx_c, mut tx_c)?)?
+    } catch {
+        err => { let _ = server_first.abort(); fail err }
+    }
+    let server_wait = try {
+        mtls_take_server_wait(sht_drive(move server_first, tx_c.view_of(), 100000, mut rx_s, mut tx_s)?)?
+    } catch {
+        err => { let _ = client_first.abort(); fail err }
+    }
+    tx_c.clear()
+    let paused = try {
+        mtls_drive_client(move client_first, tx_s.view_of(), 100000, mut rx_c, mut tx_c)?
+    } catch {
+        err => { let _ = server_wait.abort(); fail err }
+    }
+    let cli_id: ClientIdentity = try {
+        mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+    } catch {
+        err => { mtls_abort_progress(move paused); let _ = server_wait.abort(); fail err }
+    }
+    let resumed: TlsHandshake = match paused {
+        Progress.NeedClientCertificate { decision, info } => {
+            assert info.certificate_authorities.len() == 1
+            assert info.certificate_authorities[0].view_of().eq(want_dn.view_of())
+            assert info.sig_schemes.len() > 0
+            ClientCertDecision.send_identity(move decision, move cli_id)
+        }
+        other => {
+            cli_id.wipe()
+            mtls_abort_progress(move other)
+            let _ = server_wait.abort()
+            assert false
+            return
+        }
+    }
+    let client_sess: Session = match (try {
+        resumed.step(mut rx_c, mut tx_c)?
+    } catch {
+        err => { let _ = server_wait.abort(); fail err }
+    }) {
+        Progress.Established { session, .. } => session
+        other => { mtls_abort_progress(move other); let _ = server_wait.abort(); assert false; return }
+    }
+    let srv_res = try {
+        sht_drive(move server_wait, tx_c.view_of(), 100000, mut rx_s, mut tx_s)?
+    } catch {
+        err => { client_sess.abort(); fail err }
+    }
+    let server_sess: Session = match srv_res {
+        ServerProgress.Established { session, .. } => session
+        other => { mtls_abort_server_progress(move other); client_sess.abort(); assert false; return }
+    }
+    let ok: bool = try {
+        mtls_ekm_agree(client_sess, server_sess)?
+    } catch {
+        err => { client_sess.abort(); server_sess.abort(); fail err }
+    }
+    client_sess.abort()
+    server_sess.abort()
+    assert ok
+}
+
+test "hs_on_certificate_request rejects malformed ext 47 and skips ext 50" {
+    let empty_list_ext: [u8; 6] = [0x00, 0x2f, 0x00, 0x02, 0x00, 0x00]
+    let bad_empty_list = mtls_build_cert_request([], [SigScheme.EcdsaP256Sha256.code()], empty_list_ext)
+    assert mtls_parse_cr_outcome(bad_empty_list.view_of())? == Result.Err(RuleBroken { rule: Rule.Decode })
+
+    let empty_dn_ext: [u8; 8] = [0x00, 0x2f, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00]
+    let bad_empty_dn = mtls_build_cert_request([], [SigScheme.EcdsaP256Sha256.code()], empty_dn_ext)
+    assert mtls_parse_cr_outcome(bad_empty_dn.view_of())? == Result.Err(RuleBroken { rule: Rule.Decode })
+
+    let one_dn: Vec<u8> = mtls_build_ca_ext([[0x30, 0x03, 0x01, 0x02, 0x03]])
+    let dup_exts = std.bytes.Bytes.new()
+    dup_exts.push_bytes(one_dn.view_of())
+    dup_exts.push_bytes(one_dn.view_of())
+    let bad_dup = mtls_build_cert_request([], [SigScheme.EcdsaP256Sha256.code()], dup_exts.view_of())
+    assert mtls_parse_cr_outcome(bad_dup.view_of())? == Result.Err(RuleBroken { rule: Rule.IllegalParameter })
+
+    let good_exts = std.bytes.Bytes.new()
+    good_exts.push_bytes(one_dn.view_of())
+    good_exts.push_bytes([0x00, 50u8, 0x00, 0x04, 0x00, 0x02, 0x04, 0x03])
+    let ok_msg = mtls_build_cert_request([], [SigScheme.EcdsaP256Sha256.code()], good_exts.view_of())
+    match mtls_parse_cr_outcome(ok_msg.view_of())? {
+        Result.Ok(info) => {
+            assert info.certificate_authorities.len() == 1
+            assert info.certificate_authorities[0].view_of().eq([0x30, 0x03, 0x01, 0x02, 0x03])
+        }
+        Result.Err(_) => assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Static ClientSecrets & Dynamic NeedClientCertificate
+// ---------------------------------------------------------------------------
+
+test "ClientConfig stays cloneable and SharedClientIdentity is shared across handshakes" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls shared root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let cli_leaf: Vec<u8> = mtls_client_leaf("shared-cli", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_LEAF)?
+    let cli_cas = mtls_store([cli_ca])?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let c_cfg = mtls_client_cfg(srv_ca.view_of(), false, false)?
+    let c_cfg_copy = c_cfg.clone()
+    let cli_id: ClientIdentity = mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+    let shared_id = SharedClientIdentity.from_identity(move cli_id)
+
+    let s_cfg1 = mtls_server_cfg(try { mtls_srv_id(srv_leaf.view_of())? } catch { err => { SharedClientIdentity.close(move shared_id); fail err } }, ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas.clone()))
+    let (_, p1) = try {
+        mtls_run_established(move s_cfg1, c_cfg, ClientSecrets.with_client_identity(SharedClientIdentity.share(shared_id)), 100000)?
+    } catch {
+        err => { SharedClientIdentity.close(move shared_id); fail err }
+    }
+    assert p1.verified_chain.len() == 2
+
+    let s_cfg2 = mtls_server_cfg(try { mtls_srv_id(srv_leaf.view_of())? } catch { err => { SharedClientIdentity.close(move shared_id); fail err } }, ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas))
+    let (_, p2) = mtls_run_established(move s_cfg2, c_cfg_copy, ClientSecrets.with_client_identity(move shared_id), 100000)?
+    assert p2.verified_chain.len() == 2
+}
+
+test "static ClientSecrets sends empty Certificate when no sig scheme overlaps" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let cli_leaf: Vec<u8> = mtls_client_leaf("p256-cli", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_LEAF)?
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let fl: Flight = hs_flight_of(hs_keyed(mut rx, mut tx)?)?
+    let suite: CipherSuite = fl.suite
+    let cli_hs: [u8; 48] = fl.client_secret
+    let cli_id: ClientIdentity = try {
+        mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+    } catch {
+        err => { hs_wipe_flight(mut fl); hs_disarm_flight(move fl); fail err }
+    }
+    let shared_id = SharedClientIdentity.from_identity(move cli_id)
+    let cr_ed_only: Vec<u8> = mtls_build_cert_request([], [SigScheme.Ed25519.code()], [])
+    let cr_ok: Result<(), RuleBroken> = try {
+        hs_on_certificate_request(mut fl, cr_ed_only.view_of())?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err)
+    }
+    match cr_ok {
+        Result.Ok(()) => ()
+        Result.Err(err) => {
+            SharedClientIdentity.close(move shared_id)
+            hs_wipe_flight(mut fl)
+            hs_disarm_flight(move fl)
+            fail err
+        }
+    }
+    hs_set_client_identity(mut fl, Option.Some(move shared_id))
+
+    let out_tx = std.bytes.Bytes.new()
+    let peer = PeerInfo {
+        suite: fl.suite, group: fl.group, scheme: SigScheme.Ed25519,
+        alpn: Option.None, did_hrr: false, sni: Option.Some("example.test"),
+        peer_certificates: [], verified_chain: [],
+        chain_len: 1u8, not_after: MTLS_LATER.ns / 1000000000,
+    }
+    let res: Result<Progress, Error> = try {
+        Result.Ok(hs_establish(mut fl, move peer, mut out_tx)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    hs_disarm_flight(move fl)
+    match res {
+        Result.Ok(p) => match p {
+            Progress.Established { session, .. } => session.abort()
+            other => { mtls_abort_progress(move other); assert false; return }
+        }
+        Result.Err(_) => { assert false; return }
+    }
+    let plain: Vec<u8> = mtls_decrypt_client_flight(suite, cli_hs, out_tx.view_of())?
+    let msgs: Vec<Vec<u8>> = mtls_split_hs_msgs(plain.view_of())
+    assert msgs.len() == 2
+    assert msgs[0].view_of().eq([HS_CERTIFICATE, 0, 0, 4, 0, 0, 0, 0])
+    assert msgs[1][0] == HS_FINISHED
+}
+
+test "NeedClientCertificate covers send_identity, send_shared, send_empty override, and abort" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls dyn root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let cli_leaf: Vec<u8> = mtls_client_leaf("dyn-cli", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_LEAF)?
+    let cli_cas = mtls_store([cli_ca])?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let c_cfg = mtls_client_cfg(srv_ca.view_of(), false, true)?
+
+    // send_identity
+    let (ok0, pc0, vc0) = mtls_run_dynamic_case(srv_leaf.view_of(), c_cfg, cli_cas, ClientAuth.VerifyClientCertIfGiven, cli_leaf.view_of(), 0u8)?
+    assert ok0 && pc0 == 1u64 && vc0 == 2u64
+
+    // send_shared
+    let (ok1, pc1, vc1) = mtls_run_dynamic_case(srv_leaf.view_of(), c_cfg, cli_cas, ClientAuth.VerifyClientCertIfGiven, cli_leaf.view_of(), 1u8)?
+    assert ok1 && pc1 == 1u64 && vc1 == 2u64
+
+    // send_empty overriding a static ClientSecrets identity
+    let (ok2, pc2, vc2) = mtls_run_dynamic_case(srv_leaf.view_of(), c_cfg, cli_cas, ClientAuth.VerifyClientCertIfGiven, cli_leaf.view_of(), 2u8)?
+    assert ok2 && pc2 == 0u64 && vc2 == 0u64
+
+    // abort wipes keys cleanly with zero leaks
+    let (ok3, _, _) = mtls_run_dynamic_case(srv_leaf.view_of(), c_cfg, cli_cas, ClientAuth.RequireAndVerifyClientCert, cli_leaf.view_of(), 3u8)?
+    assert ok3
+}
+
+test "custom_verify and dynamic_client_cert fire in strict MITM-privacy order" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls order root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let cli_leaf: Vec<u8> = mtls_client_leaf("order-cli", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_LEAF)?
+    let cli_cas = mtls_store([cli_ca])?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let c_cfg = mtls_client_cfg(srv_ca.view_of(), true, true)?
+    let listener = TlsServer.from_config(mtls_server_cfg(mtls_srv_id(srv_leaf.view_of())?, ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas)))?
+    let server_first = listener.handshake(hex32(MTLS_SERVER_SEED), MTLS_NOW)
+    listener.close()
+
+    let rx_c = std.bytes.Bytes.new(); let tx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new(); let tx_s = std.bytes.Bytes.new()
+    let c1 = try {
+        mtls_take_client_first(TlsHandshake.client(c_cfg.clone(), hex32(MTLS_CLIENT_SEED), MTLS_NOW).step(mut rx_c, mut tx_c)?)?
+    } catch {
+        err => { let _ = server_first.abort(); fail err }
+    }
+    let sw = try {
+        mtls_take_server_wait(sht_drive(move server_first, tx_c.view_of(), 100000, mut rx_s, mut tx_s)?)?
+    } catch {
+        err => { let _ = c1.abort(); fail err }
+    }
+    tx_c.clear()
+    rx_c.push_bytes(tx_s.view_of())
+
+    let events: Vec<u8> = []
+    let cli_id: ClientIdentity = try {
+        mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+    } catch {
+        err => { let _ = c1.abort(); let _ = sw.abort(); fail err }
+    }
+    let p1: Progress = try {
+        c1.step(mut rx_c, mut tx_c)?
+    } catch {
+        err => { cli_id.wipe(); let _ = sw.abort(); fail err }
+    }
+    let c2: TlsHandshake = match p1 {
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            events.push(1u8)
+            decision.accept()
+        }
+        other => { cli_id.wipe(); mtls_abort_progress(move other); let _ = sw.abort(); assert false; return }
+    }
+    let p2: Progress = try {
+        c2.step(mut rx_c, mut tx_c)?
+    } catch {
+        err => { cli_id.wipe(); let _ = sw.abort(); fail err }
+    }
+    let c3: TlsHandshake = match p2 {
+        Progress.VerifyConnection { decision, .. } => {
+            events.push(2u8)
+            decision.accept()
+        }
+        other => { cli_id.wipe(); mtls_abort_progress(move other); let _ = sw.abort(); assert false; return }
+    }
+    let p3: Progress = try {
+        c3.step(mut rx_c, mut tx_c)?
+    } catch {
+        err => { cli_id.wipe(); let _ = sw.abort(); fail err }
+    }
+    let c4: TlsHandshake = match p3 {
+        Progress.NeedClientCertificate { decision, .. } => {
+            events.push(3u8)
+            ClientCertDecision.send_identity(move decision, move cli_id)
+        }
+        other => { cli_id.wipe(); mtls_abort_progress(move other); let _ = sw.abort(); assert false; return }
+    }
+    let p4: Progress = try {
+        c4.step(mut rx_c, mut tx_c)?
+    } catch {
+        err => { let _ = sw.abort(); fail err }
+    }
+    let c_sess: Session = match p4 {
+        Progress.Established { session, .. } => {
+            events.push(4u8)
+            session
+        }
+        other => { mtls_abort_progress(move other); let _ = sw.abort(); assert false; return }
+    }
+    assert events.view_of().eq([1u8, 2u8, 3u8, 4u8])
+    let srv_res = try {
+        sht_drive(move sw, tx_c.view_of(), 100000, mut rx_s, mut tx_s)?
+    } catch {
+        err => { c_sess.abort(); fail err }
+    }
+    let s_sess = match srv_res {
+        ServerProgress.Established { session, .. } => session
+        other => { mtls_abort_server_progress(move other); c_sess.abort(); assert false; return }
+    }
+    let ok: bool = try {
+        mtls_ekm_agree(c_sess, s_sess)?
+    } catch {
+        err => { c_sess.abort(); s_sess.abort(); fail err }
+    }
+    c_sess.abort()
+    s_sess.abort()
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 5. Client-flight framing
+// ---------------------------------------------------------------------------
+
+test "client flight framing coalesced, 1-byte fragmented, and multi-record split all agree on EKM" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls framing root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let cli_leaf: Vec<u8> = mtls_client_leaf("frame-cli", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_LEAF)?
+    let cli_cas = mtls_store([cli_ca])?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let base_client_cfg = mtls_client_cfg(srv_ca.view_of(), false, false)?
+
+    // Multi-record split (Cert, CV, Fin emitted in separate records).
+    {
+        let cli_id = mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+        let s_id = try { mtls_srv_id(srv_leaf.view_of())? } catch { err => { cli_id.wipe(); fail err } }
+        let s_cfg = mtls_server_cfg(move s_id, ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas.clone()))
+        let secrets = ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id))
+        let (_, sp) = mtls_run_established(move s_cfg, base_client_cfg, move secrets, 100000)?
+        assert sp.verified_chain.len() == 2
+    }
+
+    // 1-byte fragmented delivery across every step.
+    {
+        let cli_id = mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+        let s_id = try { mtls_srv_id(srv_leaf.view_of())? } catch { err => { cli_id.wipe(); fail err } }
+        let s_cfg = mtls_server_cfg(move s_id, ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas.clone()))
+        let secrets = ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id))
+        let (_, sp) = mtls_run_established(move s_cfg, base_client_cfg, move secrets, 1)?
+        assert sp.verified_chain.len() == 2
+    }
+
+    // Coalesced single-record (Cert || CV || Fin in one TLS record).
+    {
+        let cli_id = mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+        let s_id = try { mtls_srv_id(srv_leaf.view_of())? } catch { err => { cli_id.wipe(); fail err } }
+        let s_cfg = mtls_server_cfg(move s_id, ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas))
+        let secrets = ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id))
+        let (client_sess, _cp, server_wait, client_flight) = mtls_stage_handshake(move s_cfg, base_client_cfg, move secrets, 100000)?
+        let (server_swapped, suite, cli_hs, _srv_app_w) = try {
+            mtls_unwrap_server_secrets(move server_wait)?
+        } catch {
+            err => { client_sess.abort(); fail err }
+        }
+        let plain: Vec<u8> = try {
+            mtls_decrypt_client_flight(suite, cli_hs, client_flight.view_of())?
+        } catch {
+            err => { client_sess.abort(); let _ = server_swapped.abort(); fail err }
+        }
+        let single_rec: Vec<u8> = mtls_seal_records(suite, cli_hs, [plain])
+        let rx_s = std.bytes.Bytes.new()
+        let tx_s = std.bytes.Bytes.new()
+        let srv_res = try {
+            sht_drive(move server_swapped, single_rec.view_of(), 100000, mut rx_s, mut tx_s)?
+        } catch {
+            err => { client_sess.abort(); fail err }
+        }
+        let server_sess = match srv_res {
+            ServerProgress.Established { session, peer } => {
+                assert peer.verified_chain.len() == 2
+                session
+            }
+            other => { mtls_abort_server_progress(move other); client_sess.abort(); assert false; return }
+        }
+        let ok: bool = try {
+            mtls_ekm_agree(client_sess, server_sess)?
+        } catch {
+            err => { client_sess.abort(); server_sess.abort(); fail err }
+        }
+        client_sess.abort()
+        server_sess.abort()
+        assert ok
+    }
+}
+
+test "server rejects Certificate with non-empty entry extensions or non-empty context" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls badcert root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let cli_leaf: Vec<u8> = mtls_client_leaf("badcert-cli", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_LEAF)?
+    let cli_cas = mtls_store([cli_ca])?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let c_cfg = mtls_client_cfg(srv_ca.view_of(), false, false)?
+
+    // Non-empty Certificate entry extensions -> Rule.IllegalParameter.
+    {
+        let s_cfg = mtls_server_cfg(mtls_srv_id(srv_leaf.view_of())?, ClientAuth.RequestClientCert, Option.Some(cli_cas.clone()))
+        let (client_sess, _cp, server_wait, _cf) = mtls_stage_handshake(move s_cfg, c_cfg, ClientSecrets.empty(), 100000)?
+        let (server_swapped, suite, cli_hs, srv_app_w) = try {
+            mtls_unwrap_server_secrets(move server_wait)?
+        } catch {
+            err => { client_sess.abort(); fail err }
+        }
+        let msg = std.bytes.Bytes.new()
+        msg.push_byte(HS_CERTIFICATE)
+        let body = hs_open_len(mut msg, 3)
+        msg.push_byte(0u8)
+        let list = hs_open_len(mut msg, 3)
+        let entry = hs_open_len(mut msg, 3)
+        msg.push_bytes(cli_leaf.view_of())
+        hs_close_len(mut msg, entry, 3)
+        msg.push_bytes([0x00, 0x04, 0xff, 0x01, 0x00, 0x00])
+        hs_close_len(mut msg, list, 3)
+        hs_close_len(mut msg, body, 3)
+        let wire = mtls_seal_records(suite, cli_hs, [msg.into_vec()])
+        let rx_s = std.bytes.Bytes.new()
+        let tx_s = std.bytes.Bytes.new()
+        let got: Error = try {
+            match sht_drive(move server_swapped, wire.view_of(), 100000, mut rx_s, mut tx_s)? {
+                ServerProgress.Established { session, .. } => { session.abort(); Error.Truncated { at: Phase.Connected } }
+                ServerProgress.NeedHelloDecision { decision, .. } => { decision.abort(); Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello } }
+                ServerProgress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            }
+        } catch {
+            err => err
+        }
+        client_sess.abort()
+        assert got == Error.Protocol { rule: Rule.IllegalParameter, at: Phase.Finished }
+        let (level, code) = mtls_decrypt_alert(suite, srv_app_w, tx_s.view_of())?
+        assert level == HS_ALERT_FATAL && code == Alert.IllegalParameter.code()
+    }
+
+    // Non-empty Certificate context -> Rule.IllegalParameter.
+    {
+        let s_cfg = mtls_server_cfg(mtls_srv_id(srv_leaf.view_of())?, ClientAuth.RequestClientCert, Option.Some(cli_cas))
+        let (client_sess, _cp, server_wait, _cf) = mtls_stage_handshake(move s_cfg, c_cfg, ClientSecrets.empty(), 100000)?
+        let (server_swapped, suite, cli_hs, srv_app_w) = try {
+            mtls_unwrap_server_secrets(move server_wait)?
+        } catch {
+            err => { client_sess.abort(); fail err }
+        }
+        let bad_ctx: Vec<u8> = [HS_CERTIFICATE, 0, 0, 5, 1, 0xaa, 0, 0, 0]
+        let wire = mtls_seal_records(suite, cli_hs, [bad_ctx])
+        let rx_s = std.bytes.Bytes.new()
+        let tx_s = std.bytes.Bytes.new()
+        let got: Error = try {
+            match sht_drive(move server_swapped, wire.view_of(), 100000, mut rx_s, mut tx_s)? {
+                ServerProgress.Established { session, .. } => { session.abort(); Error.Truncated { at: Phase.Connected } }
+                ServerProgress.NeedHelloDecision { decision, .. } => { decision.abort(); Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello } }
+                ServerProgress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+            }
+        } catch {
+            err => err
+        }
+        client_sess.abort()
+        assert got == Error.Protocol { rule: Rule.IllegalParameter, at: Phase.Finished }
+        let (level, code) = mtls_decrypt_alert(suite, srv_app_w, tx_s.view_of())?
+        assert level == HS_ALERT_FATAL && code == Alert.IllegalParameter.code()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. verify.check property test
+// ---------------------------------------------------------------------------
+
+priv fn mtls_try_stage(
+    srv_leaf: [u8],
+    policy: ClientAuth,
+    cli_cas: TrustStore,
+    client_cfg: ClientConfig,
+    cli_leaf: [u8],
+    send_cert: bool,
+) -> MtlsStaged {
+    let s_id = try {
+        mtls_srv_id(srv_leaf)?
+    } catch {
+        _ => return MtlsStaged.Err
+    }
+    let s_cfg = mtls_server_cfg(move s_id, policy, Option.Some(cli_cas.clone()))
+    let secrets: ClientSecrets = if send_cert {
+        let cli_id = try {
+            mtls_load_client_id(cli_leaf, MTLS_CLI_LEAF_KEY, true)?
+        } catch {
+            _ => { s_cfg.wipe(); return MtlsStaged.Err }
+        }
+        ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id))
+    } else {
+        ClientSecrets.empty()
+    }
+    try {
+        let (client, client_peer, server_wait, client_flight) = mtls_stage_handshake(move s_cfg, client_cfg, move secrets, 100000)?
+        MtlsStaged.Ok { client, client_peer, server_wait, client_flight }
+    } catch {
+        _ => MtlsStaged.Err
+    }
+}
+
+priv fn mtls_check_staged(
+    move staged: MtlsStaged,
+    policy: ClientAuth,
+    send_cert: bool,
+    chunk: u64,
+    cli_leaf: [u8],
+    cli_ca: [u8],
+) -> bool {
+    match move staged {
+        MtlsStaged.Err => false
+        MtlsStaged.Ok { client: client_sess, client_peer: _, server_wait, client_flight } => {
+            let ServerHandshake { state } = server_wait
+            match state {
+                ServerHandshakeState.WaitClientHello { hello } => {
+                    srv_end_hello(move hello)
+                    client_sess.abort()
+                    false
+                }
+                ServerHandshakeState.WaitClientFinished { flight } => {
+                    let suite: CipherSuite = flight.suite
+                    let srv_app_w: [u8; 48] = flight.write_secret
+                    let server_swapped = ServerHandshake { state: ServerHandshakeState.WaitClientFinished { flight } }
+                    let rx_s = std.bytes.Bytes.new()
+                    let tx_s = std.bytes.Bytes.new()
+                    let expect_reject: bool = !send_cert && (policy == ClientAuth.RequireAnyClientCert || policy == ClientAuth.RequireAndVerifyClientCert)
+                    let want_err: Error = Error.Protocol { rule: Rule.CertificateRequired, at: Phase.Finished }
+                    if expect_reject {
+                        let got_err: Error = try {
+                            match sht_drive(move server_swapped, client_flight.view_of(), chunk, mut rx_s, mut tx_s)? {
+                                ServerProgress.Established { session, .. } => { session.abort(); Error.Truncated { at: Phase.Connected } }
+                                ServerProgress.NeedHelloDecision { decision, .. } => { decision.abort(); Error.Protocol { rule: Rule.InternalError, at: Phase.ClientHello } }
+                                ServerProgress.NeedMore { hs } => Error.Truncated { at: hs.abort() }
+                            }
+                        } catch {
+                            err => err
+                        }
+                        client_sess.abort()
+                        if got_err != want_err { return false }
+                        let (level, code) = try {
+                            mtls_decrypt_alert(suite, srv_app_w, tx_s.view_of())?
+                        } catch {
+                            RuleBroken { .. } => return false
+                        }
+                        level == HS_ALERT_FATAL && code == 116u8
+                    } else {
+                        let srv_res = try {
+                            sht_drive(move server_swapped, client_flight.view_of(), chunk, mut rx_s, mut tx_s)?
+                        } catch {
+                            err => {
+                                let _ = err
+                                client_sess.abort()
+                                return false
+                            }
+                        }
+                        match srv_res {
+                            other => {
+                                match other {
+                                    ServerProgress.Established { session: server_sess, peer } => {
+                                        let ekm_ok: bool = try {
+                                            mtls_ekm_agree(client_sess, server_sess)?
+                                        } catch {
+                                            err => {
+                                                let _ = err
+                                                false
+                                            }
+                                        }
+                                        client_sess.abort()
+                                        server_sess.abort()
+                                        if !ekm_ok { return false }
+                                        let want_peer_len: u64 = if send_cert && policy != ClientAuth.NoClientCert { 1u64 } else { 0u64 }
+                                        let want_verified_len: u64 = if send_cert && (policy == ClientAuth.VerifyClientCertIfGiven || policy == ClientAuth.RequireAndVerifyClientCert) { 2u64 } else { 0u64 }
+                                        if peer.peer_certificates.len() != want_peer_len || peer.verified_chain.len() != want_verified_len {
+                                            return false
+                                        }
+                                        if want_peer_len == 1u64 && !peer.peer_certificates[0].view_of().eq(cli_leaf) {
+                                            return false
+                                        }
+                                        if want_verified_len == 2u64 {
+                                            if !peer.verified_chain[0].view_of().eq(cli_leaf) || !peer.verified_chain[1].view_of().eq(cli_ca) {
+                                                return false
+                                            }
+                                        }
+                                        true
+                                    }
+                                    rest => {
+                                        mtls_abort_server_progress(move rest)
+                                        client_sess.abort()
+                                        false
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "property: ClientAuth policy matrix across chunk sizes preserves outcomes, chains, and EKM" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls prop root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let cli_leaf: Vec<u8> = mtls_client_leaf("prop-cli", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_LEAF)?
+    let cli_cas = mtls_store([cli_ca.clone()])?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let base_client_cfg = mtls_client_cfg(srv_ca.view_of(), false, false)?
+
+    let policies: [ClientAuth; 5] = [
+        ClientAuth.NoClientCert,
+        ClientAuth.RequestClientCert,
+        ClientAuth.RequireAnyClientCert,
+        ClientAuth.VerifyClientCertIfGiven,
+        ClientAuth.RequireAndVerifyClientCert,
+    ]
+    let proof: verify.Proof<()> = verify.check(
+        name: "mtls_policy_matrix_chunk_invariance",
+        seed: 0x8446_0047_3a01_c7e1u64,
+        trials: 30u64,
+        shrink_replays: 64u64,
+    ) { mut t =>
+        let p_idx: u64 = t.pick(5u64)
+        let send_cert: bool = t.pick(2u64) == 1u64
+        let chunk: u64 = match t.pick(4u64) {
+            0u64 => 1u64
+            1u64 => t.uint_span(2u64, 17u64)
+            2u64 => t.uint_span(18u64, 128u64)
+            _ => 100000u64
+        }
+        let policy: ClientAuth = policies[p_idx]
+        let staged: MtlsStaged = mtls_try_stage(srv_leaf.view_of(), policy, cli_cas.clone(), base_client_cfg.clone(), cli_leaf.view_of(), send_cert)
+        let ok: bool = mtls_check_staged(move staged, policy, send_cert, chunk, cli_leaf.view_of(), cli_ca.view_of())
+        if !ok {
+            t.show("policy_idx", p_idx)
+            t.show("send_cert", send_cert)
+            t.show("chunk", chunk)
+        }
+        ok
+    }
+    proof.assert_ok()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Zero-allocation budget checks
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn mtls_budget_empty_subjects(store: TrustStore) -> u64 {
+    store.subjects().len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mtls_budget_rule_alert(r: Rule) -> u8 {
+    r.alert().code()
+}
+
+test "empty TrustStore.subjects and Rule.alert stay zero-allocation" {
+    let empty = TrustStore.new()
+    assert mtls_budget_empty_subjects(empty) == 0u64
+    assert mtls_budget_rule_alert(Rule.CertificateRequired) == 116u8
+    assert mtls_budget_rule_alert(Rule.BadCertificateVerify) == 51u8
+}
+
+test "Client.handshake_with_secrets balances Shared<TrustStore> across establish, hook-reject, and abort" {
+    let cli_ca: Vec<u8> = mtls_client_ca("mtls shared root", MTLS_CLI_CA_KEY, MTLS_SER_CLI_CA)?
+    let cli_leaf: Vec<u8> = mtls_client_leaf("alice", MTLS_VALIDITY, cli_ca.view_of(), MTLS_CLI_CA_KEY, MTLS_CLI_LEAF_KEY, MTLS_SER_CLI_LEAF)?
+    let cli_cas = mtls_store([cli_ca])?
+    let (srv_ca, srv_leaf) = mtls_srv_certs()?
+    let base_cfg = mtls_client_cfg(srv_ca.view_of(), true, false)?
+    let client = Client.from_config(move base_cfg)
+    defer client.close()
+    assert client.cfg.roots.strong_count() == 1
+
+    // 1. Abort at ClientHello.
+    let cli_id1 = mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+    let hs_abort0 = client.handshake_with_secrets(ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id1)), hex32(MTLS_CLIENT_SEED), MTLS_NOW)
+    assert client.cfg.roots.strong_count() == 2
+    assert hs_abort0.abort() == Phase.ClientHello
+    assert client.cfg.roots.strong_count() == 1
+
+    // 2. Hook reject at VerifyPeerCertificate.
+    let cli_id2 = mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+    let listener1 = try {
+        TlsServer.from_config(mtls_server_cfg(
+            mtls_srv_id(srv_leaf.view_of())?, ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas.clone()),
+        ))?
+    } catch { err => { cli_id2.wipe(); fail err } }
+    let srv1 = listener1.handshake(hex32(MTLS_SERVER_SEED), MTLS_NOW)
+    listener1.close()
+    let rx_c1 = std.bytes.Bytes.new(); let tx_c1 = std.bytes.Bytes.new()
+    let rx_s1 = std.bytes.Bytes.new(); let tx_s1 = std.bytes.Bytes.new()
+    let c1 = try {
+        mtls_take_client_first(client.handshake_with_secrets(ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id2)), hex32(MTLS_CLIENT_SEED), MTLS_NOW).step(mut rx_c1, mut tx_c1)?)?
+    } catch { err => { let _ = srv1.abort(); fail err } }
+    assert client.cfg.roots.strong_count() == 2
+    let sw1 = try {
+        mtls_take_server_wait(sht_drive(move srv1, tx_c1.view_of(), 100000, mut rx_s1, mut tx_s1)?)?
+    } catch { err => { let _ = c1.abort(); fail err } }
+    tx_c1.clear()
+    rx_c1.push_bytes(tx_s1.view_of())
+    tx_s1.clear()
+    let rej_p = try { c1.step(mut rx_c1, mut tx_c1)? } catch { err => { let _ = sw1.abort(); fail err } }
+    match rej_p {
+        Progress.VerifyPeerCertificate { decision, .. } => {
+            let err = decision.reject(Alert.BadCertificate.code(), mut tx_c1)
+            assert err == Error.Alert { code: Alert.BadCertificate.code(), at: Phase.Certificate }
+        }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
+        Progress.Established { session, .. } => { session.abort(); assert false }
+    }
+    let _ = sw1.abort()
+    assert client.cfg.roots.strong_count() == 1
+
+    // 3. Full establish (accepting both custom_verify hooks) with static ClientSecrets.
+    let cli_id3 = mtls_load_client_id(cli_leaf.view_of(), MTLS_CLI_LEAF_KEY, true)?
+    let listener2 = try {
+        TlsServer.from_config(mtls_server_cfg(
+            mtls_srv_id(srv_leaf.view_of())?, ClientAuth.RequireAndVerifyClientCert, Option.Some(cli_cas),
+        ))?
+    } catch { err => { cli_id3.wipe(); fail err } }
+    let srv2 = listener2.handshake(hex32(MTLS_SERVER_SEED), MTLS_NOW)
+    listener2.close()
+    let rx_c2 = std.bytes.Bytes.new(); let tx_c2 = std.bytes.Bytes.new()
+    let rx_s2 = std.bytes.Bytes.new(); let tx_s2 = std.bytes.Bytes.new()
+    let c2 = try {
+        mtls_take_client_first(client.handshake_with_secrets(ClientSecrets.with_client_identity(SharedClientIdentity.from_identity(move cli_id3)), hex32(MTLS_CLIENT_SEED), MTLS_NOW).step(mut rx_c2, mut tx_c2)?)?
+    } catch { err => { let _ = srv2.abort(); fail err } }
+    assert client.cfg.roots.strong_count() == 2
+    let sw2 = try {
+        mtls_take_server_wait(sht_drive(move srv2, tx_c2.view_of(), 100000, mut rx_s2, mut tx_s2)?)?
+    } catch { err => { let _ = c2.abort(); fail err } }
+    tx_c2.clear()
+    rx_c2.push_bytes(tx_s2.view_of())
+    tx_s2.clear()
+    let c2_p1 = try { c2.step(mut rx_c2, mut tx_c2)? } catch { err => { let _ = sw2.abort(); fail err } }
+    let c2_v = match c2_p1 {
+        Progress.VerifyPeerCertificate { decision, .. } => decision.accept()
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); let _ = sw2.abort(); assert false; fail Error.Truncated { at: Phase.Finished } }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); let _ = sw2.abort(); assert false; fail Error.Truncated { at: Phase.Finished } }
+        Progress.NeedMore { hs } => { let _ = hs.abort(); let _ = sw2.abort(); assert false; fail Error.Truncated { at: Phase.Certificate } }
+        Progress.Established { session, .. } => { session.abort(); let _ = sw2.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
+    }
+    let c2_p2 = try { c2_v.step(mut rx_c2, mut tx_c2)? } catch { err => { let _ = sw2.abort(); fail err } }
+    let c2_c = match c2_p2 {
+        Progress.VerifyConnection { decision, .. } => decision.accept()
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); let _ = sw2.abort(); assert false; fail Error.Truncated { at: Phase.Certificate } }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); let _ = sw2.abort(); assert false; fail Error.Truncated { at: Phase.Finished } }
+        Progress.NeedMore { hs } => { let _ = hs.abort(); let _ = sw2.abort(); assert false; fail Error.Truncated { at: Phase.Finished } }
+        Progress.Established { session, .. } => { session.abort(); let _ = sw2.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
+    }
+    let c2_p3 = try { c2_c.step(mut rx_c2, mut tx_c2)? } catch { err => { let _ = sw2.abort(); fail err } }
+    let c_sess = match c2_p3 {
+        Progress.Established { session, .. } => session
+        Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); let _ = sw2.abort(); assert false; fail Error.Truncated { at: Phase.Certificate } }
+        Progress.VerifyConnection { decision, .. } => { decision.abort(); let _ = sw2.abort(); assert false; fail Error.Truncated { at: Phase.Finished } }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); let _ = sw2.abort(); assert false; fail Error.Truncated { at: Phase.Finished } }
+        Progress.NeedMore { hs } => { let _ = hs.abort(); let _ = sw2.abort(); assert false; fail Error.Truncated { at: Phase.Finished } }
+    }
+    let sp = try { sht_drive(move sw2, tx_c2.view_of(), 100000, mut rx_s2, mut tx_s2)? } catch { err => { c_sess.abort(); fail err } }
+    let s_sess = match sp {
+        ServerProgress.Established { session, .. } => session
+        ServerProgress.NeedMore { hs } => { let _ = hs.abort(); c_sess.abort(); assert false; fail Error.Truncated { at: Phase.Finished } }
+        ServerProgress.NeedHelloDecision { decision, .. } => { decision.abort(); c_sess.abort(); assert false; fail Error.Truncated { at: Phase.ClientHello } }
+    }
+    let agree: bool = try { mtls_ekm_agree(c_sess, s_sess)? } catch { err => { c_sess.abort(); s_sess.abort(); fail err } }
+    c_sess.abort()
+    s_sess.abort()
+    assert agree
+    assert client.cfg.roots.strong_count() == 1
+}
