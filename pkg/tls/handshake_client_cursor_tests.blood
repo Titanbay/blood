@@ -20,6 +20,10 @@ priv fn hcc_peer_b() -> PeerInfo {
         group: Group.X25519,
         scheme: SigScheme.RsaPssRsaeSha256,
         alpn: Option.None,
+        did_hrr: false,
+        sni: Option.Some { value: "example.test" },
+        peer_certificates: [hex(X509_LEAF_RSA), hex(X509_INT)],
+        verified_chain: [hex(X509_LEAF_RSA), hex(X509_INT), hex(X509_ROOT_RSA)],
         chain_len: 2u8,
         not_after: 2051222400i64,
     }
@@ -31,6 +35,10 @@ priv fn hcc_peer_d() -> PeerInfo {
         group: Group.Secp256r1,
         scheme: SigScheme.Ed25519,
         alpn: Option.None,
+        did_hrr: true,
+        sni: Option.Some { value: "example.test" },
+        peer_certificates: [hex(X509_LEAF_ED)],
+        verified_chain: [hex(X509_LEAF_ED), hex(X509_ROOT_ED)],
         chain_len: 1u8,
         not_after: 2051222400i64,
     }

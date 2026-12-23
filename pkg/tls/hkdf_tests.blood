@@ -156,6 +156,12 @@ test "HKDF-Expand-Label at the limits of its lengths" {
     assert hk_label_is(HashAlg.Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", "wide", "030a11181f262d", "4e7e56c103405887d2544383fa89c3a4fc80956dda49e73ff43c7ff31bfbb548358c21c4f4531ee821b572c7cf667368e0022f65f86b3b6a33835a272aefb33b90e93ea3e8d78f066e6a33a0aa681c96fbf83b266d164a57baca7d721eb2aa3e139a6f58")
 }
 
+test "HKDF-Expand-Label accepts an empty label (RFC 8446 §7.1, 0..=249 bytes)" {
+    // An empty Label still carries the 6-byte "tls13 " prefix, so the opaque label length is 6.
+    // Expected value from Python hmac/hashlib over the RFC 8446 §7.1 HkdfLabel.
+    assert hk_label_is(HashAlg.Sha256, "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc", "", "0102030405060708090a0b0c0d0e0f10", "93eb7c074f9a2eb870410e94d57cb474bb279208a0f9dda5463d22afb8f314c2e148ed1dda3256e3c64d")
+}
+
 test "HKDF-SHA-512 extract and expand agree with Python and OpenSSL" {
     // OpenSSL kdf, EXTRACT_ONLY for the PRK, EXTRACT_AND_EXPAND for the OKM.
     // L = 82: two blocks, the second partial.

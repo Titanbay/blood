@@ -67,9 +67,20 @@ priv fn hs_answer_sealed(mut write: HalfConn, error: Error, mut tx: std.bytes.By
 priv fn hs_establish(mut flight: Flight, move peer: PeerInfo, mut tx: std.bytes.Bytes) -> Progress {
     let n = flight.suite.hash().len()
     flight.schedule.enter_master()
+    let exporter_secret: [u8; 48] = [0; 48]
+    let th: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut th)
+    flight.transcript.finish_into(mut th[0..n])
+    flight.schedule.derive("exp master", th[0..n], mut exporter_secret[0..n])
     let read_secret: [u8; 48] = [0; 48]
     let write_secret: [u8; 48] = [0; 48]
     hs_traffic(flight.schedule, flight.transcript, .Application, mut write_secret, mut read_secret)
+    let keylog = std.mem.replace<std.bytes.Bytes>(mut flight.keylog, std.bytes.Bytes.new())
+    if flight.cfg.keylog {
+        keylog_append(mut keylog, "CLIENT_TRAFFIC_SECRET_0", flight.client_random, write_secret[0..n])
+        keylog_append(mut keylog, "SERVER_TRAFFIC_SECRET_0", flight.client_random, read_secret[0..n])
+        keylog_append(mut keylog, "EXPORTER_SECRET", flight.client_random, exporter_secret[0..n])
+    }
     if !flight.ccs_sent { push_dummy_ccs(mut tx) }
     if flight.cert_request {
         // RFC 8446 §4.4.2: empty context and empty certificate list.
@@ -85,10 +96,12 @@ priv fn hs_establish(mut flight: Flight, move peer: PeerInfo, mut tx: std.bytes.
     let write = HalfConn.from_secret(flight.suite, write_secret[0..n])
     let state = TrafficState {
         suite: flight.suite, role: .Client, read, write, read_secret, write_secret,
+        exporter_secret, keylog,
         inbox: std.bytes.Bytes.new(), peer_closed: false, idle: 0,
     }
     zeroize_bytes(mut read_secret)
     zeroize_bytes(mut write_secret)
+    zeroize_bytes(mut exporter_secret)
     hs_wipe_flight(mut flight)
     Progress.Established { session: hs_established(move state), peer }
 }
@@ -317,6 +330,50 @@ pub fn TlsHandshake.abort(move hs: TlsHandshake) -> Phase {
     hs_abort(move hs)
 }
 
+/// Drains `flight.keylog` from an owned handshake and hands the handshake back unchanged.
+priv fn hs_take_keylog_move(move hs: TlsHandshake) -> (TlsHandshake, Vec<u8>) {
+    let TlsHandshake { state } = hs
+    match state {
+        HandshakeState.Start { plan } => (TlsHandshake { state: HandshakeState.Start { plan } }, [])
+        HandshakeState.WaitServerHello { sent } => (TlsHandshake { state: HandshakeState.WaitServerHello { sent } }, [])
+        HandshakeState.WaitEncryptedExtensions { flight } => {
+            let out = keylog_take(mut flight.keylog)
+            (TlsHandshake { state: HandshakeState.WaitEncryptedExtensions { flight } }, out)
+        }
+        HandshakeState.WaitCertificate { flight } => {
+            let out = keylog_take(mut flight.keylog)
+            (TlsHandshake { state: HandshakeState.WaitCertificate { flight } }, out)
+        }
+        HandshakeState.WaitCertificateVerify { flight, leaf } => {
+            let out = keylog_take(mut flight.keylog)
+            (TlsHandshake { state: HandshakeState.WaitCertificateVerify { flight, leaf } }, out)
+        }
+        HandshakeState.WaitFinished { flight, leaf } => {
+            let out = keylog_take(mut flight.keylog)
+            (TlsHandshake { state: HandshakeState.WaitFinished { flight, leaf } }, out)
+        }
+    }
+}
+
+/// A secret-free `Start` handshake used only to swap the caller's handshake out for in-place
+/// draining; the swapped-out placeholder is aborted before returning.
+priv fn hs_keylog_placeholder() -> TlsHandshake {
+    TlsHandshake { state: HandshakeState.Start { plan: HelloPlan {
+        cfg: hs_config(ClientConfig { server_name: ServerName.Dns { name: "" }, roots: TrustStore.new() }),
+        seed: [0; 32], now: std.time.Timestamp { ns: 0 },
+    } } }
+}
+
+/// Drains NSS SSLKEYLOGFILE lines captured so far, zeroizing the internal buffer. `Start` and
+/// `WaitServerHello` have none.
+pub fn TlsHandshake.take_keylog(mut hs: TlsHandshake) -> Vec<u8> {
+    let real: TlsHandshake = std.mem.replace<TlsHandshake>(mut hs, hs_keylog_placeholder())
+    let (back, out) = hs_take_keylog_move(move real)
+    let old: TlsHandshake = std.mem.replace<TlsHandshake>(mut hs, move back)
+    let _ = old.abort()
+    out
+}
+
 /// The `hs_end_*` functions consume a state that is over. Each wipes its incoming `%arg_0`
 /// slot in place via `hs_wipe_*`/`hs_kill`, then disarms the linear guards; callers holding a
 /// borrowed secret should wipe in place via `mut` (`hs_wipe_*` / `hs_kill`) before moving
@@ -373,6 +430,7 @@ priv fn hs_wipe_flight(mut f: Flight) {
     f.read.retire()
     f.write.retire()
     zeroize_buffer(mut f.inbox)
+    zeroize_buffer(mut f.keylog)
 }
 
 /// Ends both directions of a session that failed (§6.2). Each key and IV is overwritten and
@@ -385,7 +443,9 @@ priv fn hs_kill(mut t: TrafficState) {
     t.write.retire()
     zeroize_bytes(mut t.read_secret)
     zeroize_bytes(mut t.write_secret)
+    zeroize_bytes(mut t.exporter_secret)
     zeroize_buffer(mut t.inbox)
+    zeroize_buffer(mut t.keylog)
     t.key_update_tail = .None
 }
 
@@ -576,6 +636,48 @@ pub fn Session.is_alive(s: Session) -> bool {
 /// True once the peer's `close_notify` alert has been consumed by [[Session.open]].
 pub fn Session.peer_closed(s: Session) -> bool {
     s.state.peer_closed
+}
+
+/// Exports keying material (RFC 8446 §7.5) into `out`, with zero heap allocations.
+/// Fails closed with `IllegalParameter` when `label.len > 249` or `out.len > 255 * Hash.length`,
+/// and `SeqOverflow` once the session is dead. An empty `out` succeeds without deriving.
+@budget(max_heap_allocs: 0)
+pub fn Session.export_keying_material_into(s: Session, label: str, context: [u8], mut out: [u8]) fails { Error } {
+    if !s.is_alive() { fail Error.Protocol { rule: Rule.SeqOverflow, at: Phase.Connected } }
+    if label.len > 249 { fail Error.Protocol { rule: Rule.IllegalParameter, at: Phase.Connected } }
+    let alg: HashAlg = s.state.suite.hash()
+    let dlen: u64 = alg.len()
+    if out.len > 255 * dlen { fail Error.Protocol { rule: Rule.IllegalParameter, at: Phase.Connected } }
+    if out.len == 0 { return () }
+    let empty_hash: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut empty_hash)
+    hash_into(alg, [], mut empty_hash[0..dlen])
+    let derived: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut derived)
+    derive_secret(alg, s.state.exporter_secret[0..dlen], label, empty_hash[0..dlen], mut derived[0..dlen])
+    let ctx_hash: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut ctx_hash)
+    hash_into(alg, context, mut ctx_hash[0..dlen])
+    hkdf_expand_label(alg, derived[0..dlen], "exporter", ctx_hash[0..dlen], mut out)
+}
+
+/// Allocates and returns `out_len` bytes of exported keying material (RFC 8446 §7.5).
+pub fn Session.export_keying_material(s: Session, label: str, context: [u8], out_len: u64) -> Vec<u8> fails { Error } {
+    if !s.is_alive() { fail Error.Protocol { rule: Rule.SeqOverflow, at: Phase.Connected } }
+    if label.len > 249 { fail Error.Protocol { rule: Rule.IllegalParameter, at: Phase.Connected } }
+    let alg: HashAlg = s.state.suite.hash()
+    let dlen: u64 = alg.len()
+    if out_len > 255 * dlen { fail Error.Protocol { rule: Rule.IllegalParameter, at: Phase.Connected } }
+    if out_len == 0 { return [] }
+    let out: Vec<u8> = Vec.filled<u8>(out_len, 0u8)
+    let buf: [u8] = Vec.slice_mut<u8>(mut out, 0, out_len)
+    s.export_keying_material_into(label, context, mut buf)?
+    out
+}
+
+/// Drains NSS SSLKEYLOGFILE lines captured so far, zeroizing the internal buffer.
+pub fn Session.take_keylog(mut s: Session) -> Vec<u8> {
+    keylog_take(mut s.state.keylog)
 }
 
 /// Ends a session the transport failed under, in place: for a peer that vanished mid-stream, so

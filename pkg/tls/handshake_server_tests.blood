@@ -158,6 +158,10 @@ priv fn sht_exchange_groups_hrr(chunk: u64, move suites: Vec<CipherSuite>, move 
         ServerProgress.Established { session, peer } => {
             assert peer.suite == want_suite
             assert peer.group == want_group
+            assert peer.did_hrr == saw_hrr
+            assert peer.sni == Option.Some { value: "example.test" }
+            let want_local: Vec<Vec<u8>> = if identity == 1 { [hex(SHT_P256_LEAF)] } else { [hex(SHT_LEAF)] }
+            assert peer.local_certificate == want_local
             session
         }
         ServerProgress.NeedMore { hs } => {
@@ -1526,4 +1530,464 @@ test "srv_ee_len and srv_protected_cap match encoded EncryptedExtensions across 
     assert cap_p256 == 6 + 8 + 5 + 400 + 80 + 4 + 32
     let cap_p384 = srv_protected_cap(true, .None, .EcdsaP384Sha384, 48, 1, 400)
     assert cap_p384 == 10 + 8 + 5 + 400 + 112 + 4 + 48
+}
+
+priv fn sht_server_keylog(move suites: Vec<CipherSuite>, move groups: Vec<Group>, keylog: bool) -> TlsServer fails { ServerConfigError } {
+    TlsServer.from_config(ServerConfig {
+        identities: [ServerIdentity { chain: [hex(SHT_LEAF)], key: ServerKey.ed25519(hex32(SHT_KEY)), names: ["example.test"] }],
+        fallback: Option.Some(0), suites, groups, keylog,
+    })?
+}
+
+priv fn sht_keylog_exchange(suite: CipherSuite) -> bool fails { Error, ServerConfigError } {
+    let listener: TlsServer = sht_server_keylog([suite], [Group.X25519], true)?
+    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    let cfg: ClientConfig = hs_plain_cfg([SHT_ROOT])
+    cfg.keylog = true
+    cfg.suites = [suite]
+    cfg.groups = [Group.X25519]
+    let rx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let client_progress_first: Progress = try {
+        TlsHandshake.client(cfg, hex32(SHT_CLIENT_SEED), sht_now()).step(mut rx_c, mut tx_c)?
+    } catch {
+        err => { let _ = server_first.abort(); fail err }
+    }
+    let client_first: TlsHandshake = match client_progress_first {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            let _ = server_first.abort()
+            fail Error.Truncated { at: Phase.ServerHello }
+        }
+    }
+    let server_progress: ServerProgress = try {
+        sht_drive(move server_first, tx_c.view_of(), 100000, mut rx_s, mut tx_s)?
+    } catch {
+        err => { let _ = client_first.abort(); fail err }
+    }
+    let server_wait: ServerHandshake = match server_progress {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            let _ = client_first.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    tx_c.clear()
+    let client_progress: Progress = try {
+        hs_drive(move client_first, tx_s.view_of(), 100000, mut rx_c, mut tx_c)?
+    } catch {
+        err => { let _ = server_wait.abort(); fail err }
+    }
+    let client: Session = match client_progress {
+        Progress.Established { session, .. } => session
+        Progress.NeedMore { hs } => {
+            let at: Phase = hs.abort()
+            let _ = server_wait.abort()
+            fail Error.Truncated { at }
+        }
+    }
+    tx_s.clear()
+    let server_progress_final: ServerProgress = try {
+        sht_drive(move server_wait, tx_c.view_of(), 100000, mut rx_s, mut tx_s)?
+    } catch {
+        err => { client.abort(); fail err }
+    }
+    let server: Session = match server_progress_final {
+        ServerProgress.Established { session, .. } => session
+        ServerProgress.NeedMore { hs } => {
+            let at: Phase = hs.abort()
+            client.abort()
+            fail Error.Truncated { at }
+        }
+    }
+    let clog: Vec<u8> = client.take_keylog()
+    let slog: Vec<u8> = server.take_keylog()
+    let same_log = clog.len() > 0 && clog.view_of().eq(slog.view_of())
+    let drained = client.take_keylog().len() == 0 && server.take_keylog().len() == 0
+    let lines: u64 = 0
+    for b in clog.view_of() { if b == 10u8 { lines += 1 } }
+    let text = std.text.from_utf8_lossy(clog.view_of())
+    let labels: bool = text.contains("CLIENT_HANDSHAKE_TRAFFIC_SECRET ")
+        && text.contains("SERVER_HANDSHAKE_TRAFFIC_SECRET ")
+        && text.contains("CLIENT_TRAFFIC_SECRET_0 ")
+        && text.contains("SERVER_TRAFFIC_SECRET_0 ")
+        && text.contains("EXPORTER_SECRET ")
+    let ekm_c: Vec<u8> = hs_ekm_ok(client, "EXPORTER-test", "context", 32)
+    let ekm_s: Vec<u8> = hs_ekm_ok(server, "EXPORTER-test", "context", 32)
+    let ekm_into: [u8; 32] = [0; 32]
+    let into_ok = hs_ekm_into_ok(client, "EXPORTER-test", "context", mut ekm_into)
+    let agree = ekm_c.len() == 32 && ekm_c.view_of().eq(ekm_s.view_of()) && into_ok && ekm_c.view_of().eq(ekm_into)
+    let max_len: u64 = if suite.hash().len() == 32 { 255 * 32 } else { 255 * 48 }
+    let max_ok = hs_ekm_ok(client, "max", "", max_len).len() == max_len
+    client.abort()
+    server.abort()
+    same_log && drained && lines == 5 && labels && agree && max_ok
+}
+
+test "client and server log identical NSS keylog lines and export identical keying material" {
+    assert sht_keylog_exchange(CipherSuite.Aes128GcmSha256)?
+    assert sht_keylog_exchange(CipherSuite.Aes256GcmSha384)?
+    assert sht_keylog_exchange(CipherSuite.ChaCha20Poly1305Sha256)?
+}
+
+test "server take_keylog drains mid-flight and keeps the handshake usable" {
+    let listener: TlsServer = sht_server_keylog([], [], true)?
+    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    assert hs.take_keylog().len() == 0
+    let hello: Vec<u8> = hex(HS_B_CLIENT_HELLO)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(8192)
+    rx.push_bytes(hello.view_of())
+    let waiting: ServerHandshake = match hs.step(mut rx, mut tx)? {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.Established { session, .. } => { session.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
+    }
+    let log: Vec<u8> = waiting.take_keylog()
+    let lines: u64 = 0
+    for b in log.view_of() { if b == 10u8 { lines += 1 } }
+    let text = std.text.from_utf8_lossy(log.view_of())
+    let cr: str = "afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d"
+    let labels: bool = text.contains("CLIENT_HANDSHAKE_TRAFFIC_SECRET afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d ")
+        && text.contains("SERVER_HANDSHAKE_TRAFFIC_SECRET afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d ")
+        && text.contains("CLIENT_TRAFFIC_SECRET_0 afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d ")
+        && text.contains("SERVER_TRAFFIC_SECRET_0 afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d ")
+        && text.contains("EXPORTER_SECRET afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d ")
+    assert lines == 5 && labels && cr.len == 64
+    assert waiting.take_keylog().len() == 0
+    let rx2 = std.bytes.Bytes.new()
+    let tx2 = std.bytes.Bytes.new()
+    match waiting.step(mut rx2, mut tx2)? {
+        ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+        ServerProgress.Established { session, .. } => { session.abort(); assert false }
+    }
+
+    let off: TlsServer = sht_server_keylog([], [], false)?
+    let off_hs: ServerHandshake = off.handshake(hex32(SHT_SERVER_SEED))
+    off.close()
+    let rx_off = std.bytes.Bytes.new()
+    let tx_off = std.bytes.Bytes.with_capacity(8192)
+    rx_off.push_bytes(hello.view_of())
+    let off_waiting: ServerHandshake = match off_hs.step(mut rx_off, mut tx_off)? {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.Established { session, .. } => { session.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
+    }
+    assert off_waiting.take_keylog().len() == 0
+    let rx_off2 = std.bytes.Bytes.new()
+    let tx_off2 = std.bytes.Bytes.new()
+    match off_waiting.step(mut rx_off2, mut tx_off2)? {
+        ServerProgress.NeedMore { hs } => { let _ = hs.abort() }
+        ServerProgress.Established { session, .. } => { session.abort(); assert false }
+    }
+}
+
+priv fn sht_run_pair(
+    move client_cfg: ClientConfig,
+    move server_cfg: ServerConfig,
+    now: std.time.Timestamp,
+) -> (Session, PeerInfo, Session, ServerPeer, Vec<u8>) fails { Error, ServerConfigError } {
+    let listener: TlsServer = TlsServer.from_config(move server_cfg)?
+    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    listener.close()
+    let rx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let client_first: TlsHandshake = match (try {
+        TlsHandshake.client(client_cfg, hex32(SHT_CLIENT_SEED), now).step(mut rx_c, mut tx_c)?
+    } catch {
+        err => { let _ = server_first.abort(); fail err }
+    }) {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            let _ = server_first.abort()
+            fail Error.Truncated { at: Phase.ServerHello }
+        }
+    }
+    // RFC 8446 §4.1.2: record header (5) + handshake header (4) + legacy_version (2) + random (32).
+    let ch1_random: Vec<u8> = std.slice.to_vec(tx_c.view_of()[11..43])
+    let server_wait: ServerHandshake = match (try {
+        sht_drive(move server_first, tx_c.view_of(), 100000, mut rx_s, mut tx_s)?
+    } catch {
+        err => { let _ = client_first.abort(); fail err }
+    }) {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            let _ = client_first.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    tx_c.clear()
+    let client_step: Progress = try {
+        hs_drive(move client_first, tx_s.view_of(), 100000, mut rx_c, mut tx_c)?
+    } catch {
+        err => { let _ = server_wait.abort(); fail err }
+    }
+    let (client, client_peer): (Session, PeerInfo) = match client_step {
+        Progress.Established { session, peer } => (session, peer)
+        Progress.NeedMore { hs: client_retry } => {
+            tx_s.clear()
+            let retry_progress: ServerProgress = try {
+                sht_drive(move server_wait, tx_c.view_of(), 100000, mut rx_s, mut tx_s)?
+            } catch {
+                err => { let _ = client_retry.abort(); fail err }
+            }
+            server_wait = match retry_progress {
+                ServerProgress.NeedMore { hs } => hs
+                ServerProgress.Established { session, .. } => {
+                    session.abort()
+                    let _ = client_retry.abort()
+                    fail Error.Truncated { at: Phase.Connected }
+                }
+            }
+            tx_c.clear()
+            let second: Progress = try {
+                hs_drive(move client_retry, tx_s.view_of(), 100000, mut rx_c, mut tx_c)?
+            } catch {
+                err => { let _ = server_wait.abort(); fail err }
+            }
+            match second {
+                Progress.Established { session, peer } => (session, peer)
+                Progress.NeedMore { hs } => {
+                    let at: Phase = hs.abort()
+                    let _ = server_wait.abort()
+                    fail Error.Truncated { at }
+                }
+            }
+        }
+    }
+    tx_s.clear()
+    let server_final: ServerProgress = try {
+        sht_drive(move server_wait, tx_c.view_of(), 100000, mut rx_s, mut tx_s)?
+    } catch {
+        err => { client.abort(); fail err }
+    }
+    let (server, server_peer): (Session, ServerPeer) = match server_final {
+        ServerProgress.Established { session, peer } => (session, peer)
+        ServerProgress.NeedMore { hs } => {
+            let at: Phase = hs.abort()
+            client.abort()
+            fail Error.Truncated { at }
+        }
+    }
+    (client, client_peer, server, server_peer, ch1_random)
+}
+
+priv fn sht_gen_label(len: u64, seed: u64) -> str {
+    let out: str = ""
+    let s: u64 = seed ^ 0x9e37_79b9_7f4a_7c15u64
+    for _ in 0..len {
+        s = s.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let b: u8 = (33u64 + ((s >> 33) % 94u64)).to_u8()
+        out.push_byte(b)
+    }
+    out
+}
+
+priv fn sht_gen_bytes(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let s: u64 = seed ^ 0xd1b5_4a32_d192_ed03u64
+    for _ in 0..len {
+        s = s.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        out.push((s >> 56).to_u8())
+    }
+    out
+}
+
+priv fn sht_ekm_result(s: Session, label: str, context: [u8], out_len: u64) -> Result<Vec<u8>, Error> {
+    try {
+        Result.Ok(s.export_keying_material(label, context, out_len)?)
+    } catch { err => Result.Err(err) }
+}
+
+priv fn sht_ekm_into_result(s: Session, label: str, context: [u8], mut out: [u8]) -> Result<(), Error> {
+    try {
+        s.export_keying_material_into(label, context, mut out)?
+        Result.Ok(())
+    } catch { err => Result.Err(err) }
+}
+
+test "client and server agree on export_keying_material and export_keying_material_into across generated inputs" {
+    let server_cfg = ServerConfig {
+        identities: [ServerIdentity { chain: [hex(SHT_LEAF)], key: ServerKey.ed25519(hex32(SHT_KEY)), names: ["example.test"] }],
+        fallback: Option.Some(0),
+        suites: [CipherSuite.Aes128GcmSha256],
+        groups: [Group.X25519],
+    }
+    let client_cfg: ClientConfig = hs_plain_cfg([SHT_ROOT])
+    client_cfg.suites = [CipherSuite.Aes128GcmSha256]
+    client_cfg.groups = [Group.X25519]
+    let (client, _client_peer, server, _server_peer, _ch1_random) = sht_run_pair(move client_cfg, move server_cfg, sht_now())?
+    let proof: verify.Proof<()> = verify.check(
+        name: "ekm_client_server_agreement",
+        seed: 0x8446_0750_e401_a9f3u64,
+        trials: 64u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let label_mode: u64 = t.pick(4u64)
+        let label_len: u64 = match label_mode {
+            0u64 => 0u64,
+            1u64 => 249u64,
+            _ => t.uint_span(0u64, 249u64),
+        }
+        let ctx_mode: u64 = t.pick(4u64)
+        let ctx_len: u64 = match ctx_mode {
+            0u64 => 0u64,
+            1u64 => t.uint_span(256u64, 300u64),
+            _ => t.uint_span(0u64, 300u64),
+        }
+        let out_mode: u64 = t.pick(4u64)
+        let out_len: u64 = match out_mode {
+            0u64 => 0u64,
+            1u64 => 128u64,
+            _ => t.uint_span(0u64, 128u64),
+        }
+        let label_seed: u64 = t.uint_span(0u64, std.u64.MAX)
+        let ctx_seed: u64 = t.uint_span(0u64, std.u64.MAX)
+        let label: str = sht_gen_label(label_len, label_seed)
+        let ctx: Vec<u8> = sht_gen_bytes(ctx_len, ctx_seed)
+
+        let res_c: Result<Vec<u8>, Error> = sht_ekm_result(client, label, ctx.view_of(), out_len)
+        let res_s: Result<Vec<u8>, Error> = sht_ekm_result(server, label, ctx.view_of(), out_len)
+        let ekm_c: Vec<u8> = match res_c {
+            Result.Ok(v) => v,
+            Result.Err(_) => {
+                t.show("stage", "client_ekm_err")
+                t.show("label_len", label_len)
+                t.show("ctx_len", ctx_len)
+                t.show("out_len", out_len)
+                return false
+            }
+        }
+        let ekm_s: Vec<u8> = match res_s {
+            Result.Ok(v) => v,
+            Result.Err(_) => {
+                t.show("stage", "server_ekm_err")
+                t.show("label_len", label_len)
+                t.show("ctx_len", ctx_len)
+                t.show("out_len", out_len)
+                return false
+            }
+        }
+        if ekm_c.len() != out_len || ekm_s.len() != out_len || !ekm_c.view_of().eq(ekm_s.view_of()) {
+            t.show("stage", "ekm_mismatch")
+            t.show("label_len", label_len)
+            t.show("ctx_len", ctx_len)
+            t.show("out_len", out_len)
+            return false
+        }
+
+        let buf_c: Vec<u8> = Vec.filled<u8>(out_len, 0xaau8)
+        let buf_s: Vec<u8> = Vec.filled<u8>(out_len, 0x55u8)
+        let slice_c: [u8] = Vec.slice_mut<u8>(mut buf_c, 0, out_len)
+        let slice_s: [u8] = Vec.slice_mut<u8>(mut buf_s, 0, out_len)
+        let into_c: Result<(), Error> = sht_ekm_into_result(client, label, ctx.view_of(), mut slice_c)
+        let into_s: Result<(), Error> = sht_ekm_into_result(server, label, ctx.view_of(), mut slice_s)
+        if !(into_c is Result.Ok(_)) || !(into_s is Result.Ok(_)) {
+            t.show("stage", "ekm_into_err")
+            t.show("label_len", label_len)
+            t.show("ctx_len", ctx_len)
+            t.show("out_len", out_len)
+            return false
+        }
+        if !buf_c.view_of().eq(buf_s.view_of()) || !buf_c.view_of().eq(ekm_c.view_of()) {
+            t.show("stage", "ekm_into_mismatch")
+            t.show("label_len", label_len)
+            t.show("ctx_len", ctx_len)
+            t.show("out_len", out_len)
+            return false
+        }
+        true
+    }
+    client.abort()
+    server.abort()
+    proof.assert_ok()
+}
+
+test "HRR handshake preserves CH1 client_random in keylog and agrees on keying material" {
+    let server_cfg = ServerConfig {
+        identities: [ServerIdentity { chain: [hex(SHT_LEAF)], key: ServerKey.ed25519(hex32(SHT_KEY)), names: ["example.test"] }],
+        fallback: Option.Some(0),
+        suites: [CipherSuite.Aes128GcmSha256],
+        groups: [Group.Secp256r1],
+        keylog: true,
+    }
+    let client_cfg: ClientConfig = hs_plain_cfg([SHT_ROOT])
+    client_cfg.suites = [CipherSuite.Aes128GcmSha256]
+    client_cfg.groups = [Group.X25519, Group.Secp256r1]
+    client_cfg.keylog = true
+    let (client, client_peer, server, server_peer, ch1_random) = sht_run_pair(move client_cfg, move server_cfg, sht_now())?
+
+    assert client_peer.did_hrr
+    assert server_peer.did_hrr
+    assert client_peer.group == Group.Secp256r1
+    assert server_peer.group == Group.Secp256r1
+
+    let clog: Vec<u8> = client.take_keylog()
+    let slog: Vec<u8> = server.take_keylog()
+    assert clog.len() > 0 && clog.view_of().eq(slog.view_of())
+    assert client.take_keylog().len() == 0 && server.take_keylog().len() == 0
+
+    let lines: u64 = 0
+    for b in clog.view_of() { if b == 10u8 { lines += 1 } }
+    assert lines == 5
+
+    let cr_buf = std.bytes.Bytes.new()
+    keylog_push_hex(mut cr_buf, ch1_random.view_of())
+    let cr_hex: str = std.text.from_utf8_lossy(cr_buf.view_of())
+    assert cr_hex.len == 64
+
+    let text: str = std.text.from_utf8_lossy(clog.view_of())
+    let label_names: [str; 5] = [
+        "CLIENT_HANDSHAKE_TRAFFIC_SECRET ",
+        "SERVER_HANDSHAKE_TRAFFIC_SECRET ",
+        "CLIENT_TRAFFIC_SECRET_0 ",
+        "SERVER_TRAFFIC_SECRET_0 ",
+        "EXPORTER_SECRET ",
+    ]
+    for name in label_names {
+        let prefix: str = ""
+        prefix.push(name)
+        prefix.push(cr_hex)
+        prefix.push(" ")
+        assert text.contains(prefix)
+    }
+
+    let ekm_c: Vec<u8> = hs_ekm_ok(client, "EXPORTER-hrr", "after-hrr", 48)
+    let ekm_s: Vec<u8> = hs_ekm_ok(server, "EXPORTER-hrr", "after-hrr", 48)
+    assert ekm_c.len() == 48 && ekm_c.view_of().eq(ekm_s.view_of())
+    let ekm_into: [u8; 48] = [0; 48]
+    assert hs_ekm_into_ok(client, "EXPORTER-hrr", "after-hrr", mut ekm_into)
+    assert ekm_c.view_of().eq(ekm_into)
+
+    client.abort()
+    server.abort()
+}
+
+test "server fallback identity preserves raw DNS SNI in ServerPeer" {
+    let root: Vec<u8> = xwt_root()?
+    let leaf: Vec<u8> = xwt_leaf(root.view_of(), "other.test")?
+    let server_cfg = ServerConfig {
+        identities: [ServerIdentity { chain: [leaf], key: ServerKey.p256(XWT_LEAF_KEY)?, names: ["example.test"] }],
+        fallback: Option.Some(0),
+    }
+    let store: TrustStore = TrustStore.new()
+    let added: bool = try {
+        store.insert_der(root.view_of())?
+        true
+    } catch { CertRejected { .. } => false }
+    hs_anchor_added(added)
+    let client_cfg = ClientConfig { server_name: ServerName.Dns { name: "other.test" }, roots: store }
+    let (client, client_peer, server, server_peer, _ch1_random) = sht_run_pair(move client_cfg, move server_cfg, XWT_NOW)?
+    assert server_peer.sni == Option.Some { value: "other.test" }
+    assert client_peer.sni == Option.Some { value: "other.test" }
+    client.abort()
+    server.abort()
 }

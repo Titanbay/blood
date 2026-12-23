@@ -11,17 +11,21 @@ priv fn srv_identity_name(name: str) -> bool {
     x509_host_labels(name, 0) >= 1
 }
 
-priv fn srv_validate_config(cfg: ServerConfig) fails { ServerConfigError } {
-    let identities: [ServerIdentity] = cfg.identities.view_linear()
-    if identities.len == 0 { fail ServerConfigError.EmptyChain }
-    for i in 0..identities.len {
-        let key = cfg_chain_key(identities[i].chain)?
-        if !identities[i].key.matches(key, identities[i].chain[0].view_of()) { fail ServerConfigError.KeyMismatch }
-        for name in identities[i].names {
+priv fn srv_validate_config(mut cfg: ServerConfig) fails { ServerConfigError } {
+    let count: u64 = cfg.identities.len()
+    if count == 0 { fail ServerConfigError.EmptyChain }
+    for i in 0..count {
+        let key = cfg_chain_key(cfg.identities[i].chain)?
+        if !cfg.identities[i].key.matches(key, cfg.identities[i].chain[0].view_of()) { fail ServerConfigError.KeyMismatch }
+        if key is PublicKey.Rsa { form: cert_form, .. } {
+            let eff: RsaForm = rsa_form_narrow(cfg.identities[i].key.form, cert_form) ?? fail ServerConfigError.KeyMismatch
+            cfg.identities[i].key.form = eff
+        }
+        for name in cfg.identities[i].names {
             if !srv_identity_name(name) { fail ServerConfigError.BadName }
         }
     }
-    if cfg.fallback is .Some(index) && index >= identities.len { fail ServerConfigError.BadFallback }
+    if cfg.fallback is .Some(index) && index >= count { fail ServerConfigError.BadFallback }
     for proto in cfg.alpn {
         if proto.len == 0 || proto.len > 255 { fail ServerConfigError.BadName }
     }
@@ -39,7 +43,7 @@ priv fn srv_release_config(move cfg: std.sync.Shared<SharedServerConfig>) {
 
 /// Validates every identity, fallback and ALPN name before any handshake can encode them.
 pub fn TlsServer.from_config(move cfg: ServerConfig) -> TlsServer fails { ServerConfigError } {
-    try { srv_validate_config(cfg)? } catch {
+    try { srv_validate_config(mut cfg)? } catch {
         err => {
             srv_wipe_config(move cfg)
             fail err
@@ -78,7 +82,9 @@ priv fn srv_wipe_flight(mut f: ServerFlight) {
     zeroize_bytes(mut f.client_hs_secret)
     zeroize_bytes(mut f.read_secret)
     zeroize_bytes(mut f.write_secret)
+    zeroize_bytes(mut f.exporter_secret)
     zeroize_buffer(mut f.inbox)
+    zeroize_buffer(mut f.keylog)
 }
 
 priv fn srv_disarm_flight(move f: ServerFlight) {
@@ -94,6 +100,39 @@ priv fn srv_disarm_flight(move f: ServerFlight) {
 /// uses are private to the package (see `Secret32.wipe`).
 pub fn ServerHandshake.abort(move hs: ServerHandshake) -> Phase {
     srv_abort(move hs)
+}
+
+/// Drains `flight.keylog` from an owned server handshake and hands the handshake back unchanged.
+priv fn srv_take_keylog_move(move hs: ServerHandshake) -> (ServerHandshake, Vec<u8>) {
+    let ServerHandshake { state } = hs
+    match state {
+        ServerHandshakeState.WaitClientHello { hello } => (ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello } }, [])
+        ServerHandshakeState.WaitClientFinished { flight } => {
+            let out = keylog_take(mut flight.keylog)
+            (ServerHandshake { state: ServerHandshakeState.WaitClientFinished { flight } }, out)
+        }
+    }
+}
+
+/// A secret-free `WaitClientHello` handshake used only to swap the caller's handshake out for
+/// in-place draining; the swapped-out placeholder is aborted before returning.
+priv fn srv_keylog_placeholder() -> ServerHandshake {
+    let cfg: SharedServerConfig = srv_share_config(ServerConfig { identities: [], fallback: Option.None, alpn: [], suites: [], groups: [], keylog: false })
+    ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello: ServerHello {
+        cfg: std.sync.Shared.new<SharedServerConfig>(move cfg),
+        seed: [0; 32], inbox: std.bytes.Bytes.new(), retry: Option.None,
+        early_data: false, early_left: 0, idle: 0,
+    } } }
+}
+
+/// Drains NSS SSLKEYLOGFILE lines captured so far, zeroizing the internal buffer.
+/// `WaitClientHello` has none.
+pub fn ServerHandshake.take_keylog(mut hs: ServerHandshake) -> Vec<u8> {
+    let real: ServerHandshake = std.mem.replace<ServerHandshake>(mut hs, srv_keylog_placeholder())
+    let (back, out) = srv_take_keylog_move(move real)
+    let old: ServerHandshake = std.mem.replace<ServerHandshake>(mut hs, move back)
+    let _ = old.abort()
+    out
 }
 
 /// Wipes the active state's inline secrets in this frame before moving/disarming it. A free
@@ -155,7 +194,9 @@ priv fn srv_protected_cap(sni_matched: bool, alpn: Option<str>, scheme: SigSchem
 /// specifies; application secrets are fixed before the client's Finished joins the transcript.
 priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerClientHello, mut tx: std.bytes.Bytes) -> ServerFlight fails { RuleBroken } {
     let suite = ch.suite
+    let h: u64 = suite.hash().len()
     let group = ch.group
+    let client_random: [u8; 32] = ch.client_random
     let offered = ch.share ?? fail RuleBroken { rule: .BadKeyShare }
     let share = client_msg[offered.at..offered.end]
     let private: [u8; 66] = [0; 66]
@@ -200,9 +241,14 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     let ch_id: u64 = ch.identity
     let ch_scheme: SigScheme = ch.scheme
     let protected = std.bytes.Bytes.new()
+    let local_certificate: Vec<Vec<u8>> = []
     std.sync.Shared.with<SharedServerConfig, ()>(hello.cfg, |cfg: SharedServerConfig| -> () {
         let cert_bytes: u64 = 0
-        for cert in cfg.identities[ch_id].chain { cert_bytes += cert.len() }
+        local_certificate.reserve(cfg.identities[ch_id].chain.len())
+        for cert in cfg.identities[ch_id].chain {
+            cert_bytes += cert.len()
+            local_certificate.push(cert.clone())
+        }
         protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, ch_scheme, suite.hash().len(), cfg.identities[ch_id].chain.len(), cert_bytes))
         srv_push_encrypted_extensions(ch.sni_matched, ch.alpn, mut protected)
         srv_push_certificate(cfg, ch_id, mut protected)
@@ -247,6 +293,12 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     protected.push_bytes(finished[0..len])
     transcript.update(finished[0..len])
     zeroize_bytes(mut finished)
+    let keylog_on: bool = std.sync.Shared.with<SharedServerConfig, bool>(hello.cfg, |cfg: SharedServerConfig| -> bool { cfg.keylog })
+    let keylog = std.bytes.Bytes.new()
+    if keylog_on {
+        keylog_append(mut keylog, "CLIENT_HANDSHAKE_TRAFFIC_SECRET", client_random, client_hs_secret[0..h])
+        keylog_append(mut keylog, "SERVER_HANDSHAKE_TRAFFIC_SECRET", client_random, server_hs_secret[0..h])
+    }
     zeroize_bytes(mut server_hs_secret)
     let ccs_len: u64 = if hello.retry is .None && session_len > 0 { RECORD_HEADER_LEN + 1 } else { 0 }
     if protected.len() > 0 {
@@ -260,17 +312,31 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     tls.internal.disarm_half_conn(move write_hs)
 
     schedule.enter_master()
+    let exporter_secret: [u8; 48] = [0; 48]
+    let exp_th: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut exp_th)
+    transcript.finish_into(mut exp_th[0..h])
+    schedule.derive("exp master", exp_th[0..h], mut exporter_secret[0..h])
     let read_secret: [u8; 48] = [0; 48]
     let write_secret: [u8; 48] = [0; 48]
     hs_traffic(schedule, transcript, .Application, mut read_secret, mut write_secret)
+    if keylog_on {
+        keylog_append(mut keylog, "CLIENT_TRAFFIC_SECRET_0", client_random, read_secret[0..h])
+        keylog_append(mut keylog, "SERVER_TRAFFIC_SECRET_0", client_random, write_secret[0..h])
+        keylog_append(mut keylog, "EXPORTER_SECRET", client_random, exporter_secret[0..h])
+    }
     hs_wipe_schedule(mut schedule)
     hs_disarm_schedule(move schedule)
     let flight = ServerFlight {
         suite, group, transcript, read, client_hs_secret, read_secret, write_secret,
-        inbox: std.bytes.Bytes.new(), idle: 0, alpn: ch.alpn, early_data: ch.early_data, early_left: if ch.early_data { RECORD_MAX_PLAIN } else { 0 },
+        exporter_secret, keylog,
+        inbox: std.bytes.Bytes.new(), idle: 0, alpn: ch.alpn, did_hrr: hello.retry is .Some(_),
+        sni: ch.sni_name, local_certificate,
+        early_data: ch.early_data, early_left: if ch.early_data { RECORD_MAX_PLAIN } else { 0 },
     }
     zeroize_bytes(mut read_secret)
     zeroize_bytes(mut write_secret)
+    zeroize_bytes(mut exporter_secret)
     zeroize_bytes(mut client_hs_secret)
     flight
 }
@@ -496,12 +562,21 @@ priv fn srv_establish(mut flight: ServerFlight) -> ServerProgress {
     let n = flight.suite.hash().len()
     let read = HalfConn.from_secret(flight.suite, flight.read_secret[0..n])
     let write = HalfConn.from_secret(flight.suite, flight.write_secret[0..n])
+    let keylog = std.mem.replace<std.bytes.Bytes>(mut flight.keylog, std.bytes.Bytes.new())
     let state: TrafficState = TrafficState {
         suite: flight.suite, role: ConnectionRole.Server, read, write,
         read_secret: flight.read_secret, write_secret: flight.write_secret,
+        exporter_secret: flight.exporter_secret, keylog,
         inbox: std.bytes.Bytes.new(), peer_closed: false, idle: 0,
     }
-    let peer = ServerPeer { suite: flight.suite, group: flight.group, alpn: std.mem.replace<Option<str>>(mut flight.alpn, Option.None) }
+    let peer = ServerPeer {
+        suite: flight.suite,
+        group: flight.group,
+        alpn: std.mem.replace<Option<str>>(mut flight.alpn, Option.None),
+        did_hrr: flight.did_hrr,
+        sni: std.mem.replace<Option<str>>(mut flight.sni, Option.None),
+        local_certificate: std.mem.replace<Vec<Vec<u8>>>(mut flight.local_certificate, []),
+    }
     srv_wipe_flight(mut flight)
     ServerProgress.Established { session: hs_established(move state), peer }
 }

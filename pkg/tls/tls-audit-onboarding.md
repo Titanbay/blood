@@ -328,8 +328,9 @@ max ciphertext, 16,385-byte max inner plaintext); key exchange `X25519`, `Secp25
 most one `HelloRetryRequest`; ALPN; `KeyUpdate` (automatic write rotation at 2^23 records, read-side
 request at 2^23, `SeqOverflow` error at 2^24); X.509 v3 path validation (RFC 5280) with SAN DNS/IP
 matching; Ed25519, ECDSA P-256/P-384 (RFC 6979 deterministic signing), RSA-PSS
-(`rsa_pss_rsae_{sha256,sha384,sha512}` verify and CRT sign for 2048–4096-bit two-prime keys with
-seed-derived salt; `rsa_pss_pss_*` client verify only), and RSA PKCS#1 v1.5 (certificate signature
+(`rsa_pss_{rsae,pss}_{sha256,sha384,sha512}` verify and CRT sign for 2048–4096-bit two-prime keys
+with seed-derived salt, including `id-RSASSA-PSS` PKCS#8 keys and leaf certificates with
+plain-key promotion or fixed-hash narrowing), and RSA PKCS#1 v1.5 (certificate signature
 verification only).
 
 **Explicit non-goals (not implemented or out of scope):**
@@ -340,7 +341,6 @@ verification only).
 - Revocation checking via OCSP, OCSP stapling, or CRLs.
 - Post-quantum key exchange or signatures (`X25519MLKEM768`, ML-DSA) and `X448`.
 - Encrypted private key loading (`ServerIdentity.from_pem` rejects encrypted keys).
-- `rsa_pss_pss_*` server signing.
 - Common-name (CN) host matching (only SAN DNS/IP entries establish host identity).
 - Linux kTLS (`std/os/ktls.blood`, 448 raw / 312 code LOC; zero non-test callers, unused by
   `pkg/tls`).

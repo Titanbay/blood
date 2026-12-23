@@ -383,7 +383,18 @@ test "a recorded exchange with OpenSSL: AES-128-GCM, X25519, ECDSA P-256 and ALP
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_RSA], ["h2", "http/1.1"]), hex32(HS_A_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.Established { session, peer } => {
-            assert peer == PeerInfo { suite: CipherSuite.Aes128GcmSha256, group: Group.X25519, scheme: SigScheme.EcdsaP256Sha256, alpn: Option.Some { value: "h2" }, chain_len: 2, not_after: 2051222400 }
+            assert peer == PeerInfo {
+                suite: CipherSuite.Aes128GcmSha256,
+                group: Group.X25519,
+                scheme: SigScheme.EcdsaP256Sha256,
+                alpn: Option.Some { value: "h2" },
+                did_hrr: false,
+                sni: Option.Some { value: "example.test" },
+                peer_certificates: [hex(X509_LEAF), hex(X509_INT)],
+                verified_chain: [hex(X509_LEAF), hex(X509_INT), hex(X509_ROOT_RSA)],
+                chain_len: 2,
+                not_after: 2051222400,
+            }
             assert rx.len() == 0
             assert holds_hex(tx, HS_A_CLIENT_HANDSHAKE)
             // Two NewSessionTickets arrive together and are dropped: nothing is resumed.
@@ -413,7 +424,18 @@ test "a recorded exchange with OpenSSL: ChaCha20-Poly1305, X25519 and RSA-PSS" {
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_RSA], []), hex32(HS_B_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.Established { session, peer } => {
-            assert peer == PeerInfo { suite: CipherSuite.ChaCha20Poly1305Sha256, group: Group.X25519, scheme: SigScheme.RsaPssRsaeSha256, alpn: Option.None, chain_len: 2, not_after: 2051222400 }
+            assert peer == PeerInfo {
+                suite: CipherSuite.ChaCha20Poly1305Sha256,
+                group: Group.X25519,
+                scheme: SigScheme.RsaPssRsaeSha256,
+                alpn: Option.None,
+                did_hrr: false,
+                sni: Option.Some { value: "example.test" },
+                peer_certificates: [hex(X509_LEAF_RSA), hex(X509_INT)],
+                verified_chain: [hex(X509_LEAF_RSA), hex(X509_INT), hex(X509_ROOT_RSA)],
+                chain_len: 2,
+                not_after: 2051222400,
+            }
             assert rx.len() == 0
             assert holds_hex(tx, HS_B_CLIENT_HANDSHAKE)
             // Two NewSessionTickets arrive together and are dropped: nothing is resumed.
@@ -443,7 +465,18 @@ test "a recorded exchange with OpenSSL: AES-256-GCM, X25519 and ECDSA P-384" {
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_EC], []), hex32(HS_C_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.Established { session, peer } => {
-            assert peer == PeerInfo { suite: CipherSuite.Aes256GcmSha384, group: Group.X25519, scheme: SigScheme.EcdsaP384Sha384, alpn: Option.None, chain_len: 1, not_after: 2051222400 }
+            assert peer == PeerInfo {
+                suite: CipherSuite.Aes256GcmSha384,
+                group: Group.X25519,
+                scheme: SigScheme.EcdsaP384Sha384,
+                alpn: Option.None,
+                did_hrr: false,
+                sni: Option.Some { value: "example.test" },
+                peer_certificates: [hex(X509_LEAF_P384)],
+                verified_chain: [hex(X509_LEAF_P384), hex(X509_ROOT_EC)],
+                chain_len: 1,
+                not_after: 2051222400,
+            }
             assert rx.len() == 0
             assert holds_hex(tx, HS_C_CLIENT_HANDSHAKE)
             // Two NewSessionTickets arrive together and are dropped: nothing is resumed.
@@ -518,7 +551,18 @@ test "a recorded exchange with OpenSSL: a HelloRetryRequest to P-256, ChaCha20-P
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_ED], []), hex32(HS_D_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.Established { session, peer } => {
-            assert peer == PeerInfo { suite: CipherSuite.ChaCha20Poly1305Sha256, group: Group.Secp256r1, scheme: SigScheme.Ed25519, alpn: Option.None, chain_len: 1, not_after: 2051222400 }
+            assert peer == PeerInfo {
+                suite: CipherSuite.ChaCha20Poly1305Sha256,
+                group: Group.Secp256r1,
+                scheme: SigScheme.Ed25519,
+                alpn: Option.None,
+                did_hrr: true,
+                sni: Option.Some { value: "example.test" },
+                peer_certificates: [hex(X509_LEAF_ED)],
+                verified_chain: [hex(X509_LEAF_ED), hex(X509_ROOT_ED)],
+                chain_len: 1,
+                not_after: 2051222400,
+            }
             assert rx.len() == 0
             assert holds_hex(tx, HS_D_CLIENT_HANDSHAKE)
             // Two NewSessionTickets arrive together and are dropped: nothing is resumed.
@@ -548,7 +592,18 @@ test "a recorded exchange with OpenSSL: a client certificate asked for and decli
     match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_ROOT_RSA], []), hex32(HS_E_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.Established { session, peer } => {
-            assert peer == PeerInfo { suite: CipherSuite.Aes128GcmSha256, group: Group.X25519, scheme: SigScheme.EcdsaP256Sha256, alpn: Option.None, chain_len: 2, not_after: 2051222400 }
+            assert peer == PeerInfo {
+                suite: CipherSuite.Aes128GcmSha256,
+                group: Group.X25519,
+                scheme: SigScheme.EcdsaP256Sha256,
+                alpn: Option.None,
+                did_hrr: false,
+                sni: Option.Some { value: "example.test" },
+                peer_certificates: [hex(X509_LEAF), hex(X509_INT)],
+                verified_chain: [hex(X509_LEAF), hex(X509_INT), hex(X509_ROOT_RSA)],
+                chain_len: 2,
+                not_after: 2051222400,
+            }
             assert rx.len() == 0
             assert holds_hex(tx, HS_E_CLIENT_HANDSHAKE)
             // Two NewSessionTickets arrive together and are dropped: nothing is resumed.
@@ -2513,6 +2568,8 @@ priv fn hs_test_leaf() -> Leaf {
         key: PublicKey.Ed25519 { key: std.bytes.Span { off: 0, len: 0 } },
         not_after: 0,
         chain_len: 1,
+        peer_certificates: [],
+        verified_chain: [],
         scheme: Option.Some(SigScheme.Ed25519),
     }
 }
@@ -2722,4 +2779,358 @@ test "hs_flight_messages borrows leaf key on coalesced CertificateVerify and pre
 priv fn hs_end_flight(move f: Flight) {
     hs_wipe_flight(mut f)
     hs_disarm_flight(move f)
+}
+
+priv fn hs_exporter_fixture(suite: CipherSuite, exporter_secret: [u8; 48]) -> Session {
+    let kick: [u8; 48] = [0x11; 48]
+    hs_established(TrafficState {
+        suite, role: ConnectionRole.Client,
+        read: hs_peer(suite, kick, 0), write: hs_peer(suite, kick, 0),
+        read_secret: kick, write_secret: kick,
+        exporter_secret,
+        inbox: std.bytes.Bytes.new(), peer_closed: false, idle: 0,
+    })
+}
+
+priv fn hs_ekm_fails(s: Session, label: str, context: [u8], out_len: u64, want: Error) -> bool {
+    try {
+        let out: Vec<u8> = s.export_keying_material(label, context, out_len)?
+        let _ = out
+        false
+    } catch { err => err == want }
+}
+
+priv fn hs_ekm_into_fails(s: Session, label: str, context: [u8], mut out: [u8], want: Error) -> bool {
+    try {
+        s.export_keying_material_into(label, context, mut out)?
+        false
+    } catch { err => err == want }
+}
+
+priv fn hs_ekm_ok(s: Session, label: str, context: [u8], out_len: u64) -> Vec<u8> {
+    try {
+        s.export_keying_material(label, context, out_len)?
+    } catch {
+        Error.Cert { .. } | Error.Alert { .. } | Error.Protocol { .. } | Error.Truncated { .. } | Error.Io { .. } => []
+    }
+}
+
+priv fn hs_ekm_into_ok(s: Session, label: str, context: [u8], mut out: [u8]) -> bool {
+    try {
+        s.export_keying_material_into(label, context, mut out)?
+        true
+    } catch {
+        Error.Cert { .. } | Error.Alert { .. } | Error.Protocol { .. } | Error.Truncated { .. } | Error.Io { .. } => false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hs_ekm_into_zero_alloc(s: Session, label: str, context: [u8], mut out: [u8]) fails { Error } {
+    s.export_keying_material_into(label, context, mut out)?
+}
+
+test "Session.export_keying_material_into matches RFC 8446 §7.5 with zero heap allocations" {
+    let exp_master: Vec<u8> = hex("fe22f881176eda18eb8f44529e6792c50c9a3f89452f68d8ae311b4309d3cf50")
+    let sec: [u8; 48] = [0; 48]
+    for i in 0..32 { sec[i] = exp_master[i] }
+    let s: Session = hs_exporter_fixture(CipherSuite.Aes128GcmSha256, sec)
+    let out: [u8; 32] = [0; 32]
+    let long_label: str = hs_repeat_a(249)
+    let long_ctx: Vec<u8> = Vec.filled<u8>(300, 0x78u8)
+    let long_ctx_view: [u8] = long_ctx.view_of()
+
+    try {
+        let before_ctx: u64 = std.perf.heap_allocs()
+        hs_ekm_into_zero_alloc(s, "EXPORTER-test", "context", mut out)?
+        assert std.perf.heap_allocs() == before_ctx
+        assert is_hex(out, "d98f7eb35bae6789e22c04a84294d6f921d8807a878c9ed6f04d2a3d8c96d8d7")
+
+        let before_empty_ctx: u64 = std.perf.heap_allocs()
+        hs_ekm_into_zero_alloc(s, "EXPORTER-test", "", mut out)?
+        assert std.perf.heap_allocs() == before_empty_ctx
+        assert is_hex(out, "4451f6322284bad9d59028c38f3c1f0fc63b092726ce8223ee5cd645c6573fdf")
+
+        let before_empty_both: u64 = std.perf.heap_allocs()
+        hs_ekm_into_zero_alloc(s, "", "", mut out)?
+        assert std.perf.heap_allocs() == before_empty_both
+        assert is_hex(out, "1b76c2fd6e78a88678c6761743711c08e45d9481d8b674191ca929eddd8ad331")
+
+        let before_long: u64 = std.perf.heap_allocs()
+        hs_ekm_into_zero_alloc(s, long_label, long_ctx_view, mut out)?
+        assert std.perf.heap_allocs() == before_long
+        assert is_hex(out, "af6fd4e774fcde947e9f83f09e4d885ede69cf74270ea4464ea73fe4bef77220")
+    } catch {
+        err => {
+            s.abort()
+            fail err
+        }
+    }
+
+    s.abort()
+}
+
+priv fn hs_ip_peer_sni(move name: ServerName, san: str) -> Option<str> fails { Error, ServerConfigError, CertWriteError } {
+    let root: Vec<u8> = xwt_root()?
+    let leaf: Vec<u8> = xwt_leaf(root.view_of(), san)?
+    let listener: TlsServer = TlsServer.from_config(ServerConfig {
+        identities: [ServerIdentity { chain: [leaf], key: ServerKey.p256(XWT_LEAF_KEY)?, names: ["example.test"] }],
+        fallback: Option.Some(0),
+    })?
+    let server_hs: ServerHandshake = listener.handshake(hex32(HS_B_SEED))
+    listener.close()
+    let store: TrustStore = TrustStore.new()
+    let added: bool = try {
+        store.insert_der(root.view_of())?
+        true
+    } catch { CertRejected { .. } => false }
+    hs_anchor_added(added)
+    let cfg: ClientConfig = ClientConfig { server_name: name, roots: store }
+    let rx_c = std.bytes.Bytes.new()
+    let tx_c = std.bytes.Bytes.new()
+    let rx_s = std.bytes.Bytes.new()
+    let tx_s = std.bytes.Bytes.new()
+    let client_first: TlsHandshake = match (try {
+        TlsHandshake.client(cfg, hex32(HS_A_SEED), XWT_NOW).step(mut rx_c, mut tx_c)?
+    } catch {
+        err => { let _ = server_hs.abort(); fail err }
+    }) {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => {
+            session.abort()
+            let _ = server_hs.abort()
+            fail Error.Truncated { at: Phase.ServerHello }
+        }
+    }
+    let server_wait: ServerHandshake = match (try {
+        rx_s.push_bytes(tx_c.view_of())
+        server_hs.step(mut rx_s, mut tx_s)?
+    } catch {
+        err => { let _ = client_first.abort(); fail err }
+    }) {
+        ServerProgress.NeedMore { hs } => hs
+        ServerProgress.Established { session, .. } => {
+            session.abort()
+            let _ = client_first.abort()
+            fail Error.Truncated { at: Phase.Connected }
+        }
+    }
+    tx_c.clear()
+    let sni: Option<str> = match (try {
+        hs_drive(move client_first, tx_s.view_of(), 100000, mut rx_c, mut tx_c)?
+    } catch {
+        err => { let _ = server_wait.abort(); fail err }
+    }) {
+        Progress.Established { session, peer } => {
+            session.abort()
+            peer.sni
+        }
+        Progress.NeedMore { hs } => {
+            let at: Phase = hs.abort()
+            let _ = server_wait.abort()
+            fail Error.Truncated { at }
+        }
+    }
+    let _ = server_wait.abort()
+    sni
+}
+
+test "a client connecting to a pinned leaf does not duplicate the anchor in verified_chain" {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(8192)
+    let server: Vec<u8> = hex(HS_C_SERVER_HANDSHAKE)
+    match hs_drive(TlsHandshake.client(hs_cfg(ServerName.Dns { name: "example.test" }, [X509_LEAF_P384], []), hex32(HS_C_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
+        Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
+        Progress.Established { session, peer } => {
+            assert peer.chain_len == 1
+            assert peer.peer_certificates.len() == 1
+            assert peer.verified_chain.len() == 1
+            assert peer.verified_chain == [hex(X509_LEAF_P384)]
+            assert peer.peer_certificates == [hex(X509_LEAF_P384)]
+            assert peer.sni == Option.Some { value: "example.test" }
+            session.abort()
+        }
+    }
+}
+
+test "a client connecting with ServerName.Ip reports peer.sni == None" {
+    assert hs_ip_peer_sni(ServerName.Ip4 { addr: 0xc0000207 }, "192.0.2.7")? == Option.None
+    assert hs_ip_peer_sni(ServerName.Ip6 { hi: 0x20010db800000000, lo: 7 }, "2001:db8::7")? == Option.None
+}
+
+test "Session.export_keying_material matches RFC 8446 §7.5 over RFC 8448's exporter master secret" {
+    let exp_master: Vec<u8> = hex("fe22f881176eda18eb8f44529e6792c50c9a3f89452f68d8ae311b4309d3cf50")
+    let sec: [u8; 48] = [0; 48]
+    for i in 0..32 { sec[i] = exp_master[i] }
+    let s: Session = hs_exporter_fixture(CipherSuite.Aes128GcmSha256, sec)
+    assert s.is_alive()
+    let empty_ctx: Vec<u8> = []
+    let got_empty: Vec<u8> = hs_ekm_ok(s, "EXPORTER-test", empty_ctx.view_of(), 32)
+    assert is_hex(got_empty.view_of(), "4451f6322284bad9d59028c38f3c1f0fc63b092726ce8223ee5cd645c6573fdf")
+    let got_ctx: Vec<u8> = hs_ekm_ok(s, "EXPORTER-test", "context", 32)
+    assert is_hex(got_ctx.view_of(), "d98f7eb35bae6789e22c04a84294d6f921d8807a878c9ed6f04d2a3d8c96d8d7")
+    let got_zero: Vec<u8> = hs_ekm_ok(s, "", "", 32)
+    assert is_hex(got_zero.view_of(), "1b76c2fd6e78a88678c6761743711c08e45d9481d8b674191ca929eddd8ad331")
+    let long_label: str = hs_repeat_a(249)
+    let long_ctx: Vec<u8> = Vec.filled<u8>(300, 0x78u8)
+    let got_long: Vec<u8> = hs_ekm_ok(s, long_label, long_ctx.view_of(), 32)
+    assert is_hex(got_long.view_of(), "af6fd4e774fcde947e9f83f09e4d885ede69cf74270ea4464ea73fe4bef77220")
+    let out: [u8; 32] = [0; 32]
+    let before: u64 = std.perf.heap_allocs()
+    assert hs_ekm_into_ok(s, "EXPORTER-test", "context", mut out)
+    assert std.perf.heap_allocs() == before
+    assert is_hex(out, "d98f7eb35bae6789e22c04a84294d6f921d8807a878c9ed6f04d2a3d8c96d8d7")
+    let z: [u8; 1] = [9u8]
+    assert hs_ekm_into_ok(s, "EXPORTER-test", "context", mut z[0..0])
+    assert z[0] == 9u8
+    let empty_len: Vec<u8> = hs_ekm_ok(s, "EXPORTER-test", "context", 0)
+    assert empty_len.len() == 0
+    assert hs_ekm_fails(s, hs_repeat_a(250), "", 32, Error.Protocol { rule: Rule.IllegalParameter, at: Phase.Connected })
+    assert hs_ekm_fails(s, hs_repeat_a(250), "", 0, Error.Protocol { rule: Rule.IllegalParameter, at: Phase.Connected })
+    assert hs_ekm_fails(s, "l", "", 255 * 32 + 1, Error.Protocol { rule: Rule.IllegalParameter, at: Phase.Connected })
+    let o1: [u8; 1] = [0]
+    assert hs_ekm_into_fails(s, hs_repeat_a(250), "", mut o1, Error.Protocol { rule: Rule.IllegalParameter, at: Phase.Connected })
+    let over: Vec<u8> = Vec.filled<u8>(255 * 32 + 1, 0u8)
+    let over_s: [u8] = Vec.slice_mut<u8>(mut over, 0, 255 * 32 + 1)
+    assert hs_ekm_into_fails(s, "l", "", mut over_s, Error.Protocol { rule: Rule.IllegalParameter, at: Phase.Connected })
+    let max_out: Vec<u8> = Vec.filled<u8>(255 * 32, 0u8)
+    let max_s: [u8] = Vec.slice_mut<u8>(mut max_out, 0, 255 * 32)
+    assert hs_ekm_into_ok(s, "max", "", mut max_s)
+    let nz: bool = false
+    for b in max_out.view_of() { if b != 0 { nz = true } }
+    assert nz
+    let max_vec: Vec<u8> = hs_ekm_ok(s, "max", "", 255 * 32)
+    assert max_vec.len() == 255 * 32 && max_vec.view_of().eq(max_out.view_of())
+    s.abort()
+
+    // SHA-384's 48-byte hash bounds output at 255 * 48 = 12240.
+    let s384: Session = hs_exporter_fixture(CipherSuite.Aes256GcmSha384, sec)
+    let big: Vec<u8> = Vec.filled<u8>(255 * 48, 0u8)
+    let big_s: [u8] = Vec.slice_mut<u8>(mut big, 0, 255 * 48)
+    assert hs_ekm_into_ok(s384, "max", "", mut big_s)
+    let max384: Vec<u8> = hs_ekm_ok(s384, "max", "", 255 * 48)
+    assert max384.view_of().eq(big.view_of())
+    assert hs_ekm_fails(s384, "max", "", 255 * 48 + 1, Error.Protocol { rule: Rule.IllegalParameter, at: Phase.Connected })
+    s384.abort()
+
+    let dead: Session = hs_exporter_fixture(CipherSuite.Aes128GcmSha256, sec)
+    dead.mark_failed()
+    assert !dead.is_alive()
+    let dead_out: [u8; 32] = [0; 32]
+    assert hs_ekm_into_fails(dead, "l", "", mut dead_out, Error.Protocol { rule: Rule.SeqOverflow, at: Phase.Connected })
+    assert hs_ekm_fails(dead, "l", "", 0, Error.Protocol { rule: Rule.SeqOverflow, at: Phase.Connected })
+    assert hs_ekm_fails(dead, hs_repeat_a(250), "", 32, Error.Protocol { rule: Rule.SeqOverflow, at: Phase.Connected })
+    dead.abort()
+}
+
+test "client NSS keylog lines match RFC 8446 secrets, drain once, and wipe with the session" {
+    let cfg: ClientConfig = hs_plain_cfg([X509_ROOT_RSA])
+    cfg.keylog = true
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(8192)
+    let server: Vec<u8> = hex(HS_B_SERVER_HANDSHAKE)
+    let cr: str = "afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d"
+    let expected: str = "CLIENT_HANDSHAKE_TRAFFIC_SECRET afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d 60ec9c45cdf8f90d81773d6f70b1fc9bb4fdf45a8083dae55e7128ee3f9a0776\nSERVER_HANDSHAKE_TRAFFIC_SECRET afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d 86d58840cab49fe2e8d0505ca5fb1b0fc16d81d2ffdb21863d85eb8c538c3e5d\nCLIENT_TRAFFIC_SECRET_0 afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d bc4ec715588bb49361d5eefb3cb476fd2cfdab56834eb6eed2e2da8e846597d9\nSERVER_TRAFFIC_SECRET_0 afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d a0f866dc97f5420f76efe07749b84a8003648f5e0ce12f85033e4fea49acc3df\nEXPORTER_SECRET afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d 4ee0d1750b2a550ebd250963fa8dd0ab9404685b217f2d597aa32f0256292481\n"
+    match hs_drive(TlsHandshake.client(cfg, hex32(HS_B_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
+        Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
+        Progress.Established { session, peer } => {
+            let log: Vec<u8> = session.take_keylog()
+            let want: [u8] = expected
+            assert log.view_of().eq(want)
+            assert session.take_keylog().len() == 0 && session.state.keylog.len() == 0
+            assert is_hex(session.state.exporter_secret[0..32], "4ee0d1750b2a550ebd250963fa8dd0ab9404685b217f2d597aa32f0256292481")
+            let ekm: Vec<u8> = hs_ekm_ok(session, "EXPORTER-test", "context", 32)
+            assert is_hex(ekm.view_of(), "1c02ae30dc2fec122a0977a68a5a2d29e9c189daaa41adfe54b3474522ea6d01")
+            let ekm_into: [u8; 32] = [0; 32]
+            assert hs_ekm_into_ok(session, "EXPORTER-test", "context", mut ekm_into)
+            assert is_hex(ekm_into, "1c02ae30dc2fec122a0977a68a5a2d29e9c189daaa41adfe54b3474522ea6d01")
+            assert cr.len == 64
+            session.mark_failed()
+            assert session.state.keylog.len() == 0 && hs_same48(session.state.exporter_secret, [0; 48])
+            session.abort()
+        }
+    }
+}
+
+test "client take_keylog drains handshake lines mid-flight and preserves the handshake" {
+    let cfg: ClientConfig = hs_plain_cfg([X509_ROOT_RSA])
+    cfg.keylog = true
+    let init: TlsHandshake = TlsHandshake.client(cfg, hex32(HS_B_SEED), hs_now())
+    assert init.take_keylog().len() == 0
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(8192)
+    let wait_sh: TlsHandshake = match init.step(mut rx, mut tx)? {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => { session.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
+    }
+    assert wait_sh.take_keylog().len() == 0
+    let sh: Vec<u8> = hex(HS_B_SERVER_HELLO)
+    rx.push_bytes(sh.view_of())
+    let wait_ee: TlsHandshake = match wait_sh.step(mut rx, mut tx)? {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => { session.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
+    }
+    let first: Vec<u8> = wait_ee.take_keylog()
+    let want_first: str = "CLIENT_HANDSHAKE_TRAFFIC_SECRET afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d 60ec9c45cdf8f90d81773d6f70b1fc9bb4fdf45a8083dae55e7128ee3f9a0776\nSERVER_HANDSHAKE_TRAFFIC_SECRET afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d 86d58840cab49fe2e8d0505ca5fb1b0fc16d81d2ffdb21863d85eb8c538c3e5d\n"
+    let wf: [u8] = want_first
+    assert first.view_of().eq(wf)
+    assert wait_ee.take_keylog().len() == 0
+    let full: Vec<u8> = hex(HS_B_SERVER_HANDSHAKE)
+    rx.push_bytes(full[sh.len()..full.len()])
+    match wait_ee.step(mut rx, mut tx)? {
+        Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
+        Progress.Established { session, peer } => {
+            let rest: Vec<u8> = session.take_keylog()
+            let want_rest: str = "CLIENT_TRAFFIC_SECRET_0 afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d bc4ec715588bb49361d5eefb3cb476fd2cfdab56834eb6eed2e2da8e846597d9\nSERVER_TRAFFIC_SECRET_0 afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d a0f866dc97f5420f76efe07749b84a8003648f5e0ce12f85033e4fea49acc3df\nEXPORTER_SECRET afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d 4ee0d1750b2a550ebd250963fa8dd0ab9404685b217f2d597aa32f0256292481\n"
+            let wr: [u8] = want_rest
+            assert rest.view_of().eq(wr)
+            assert session.take_keylog().len() == 0
+            session.abort()
+        }
+    }
+}
+
+test "aborting a flight and marking a session failed zeroize undrained keylog buffers" {
+    let cfg: ClientConfig = hs_plain_cfg([X509_ROOT_RSA])
+    cfg.keylog = true
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(8192)
+    let sh: Vec<u8> = hex(HS_B_SERVER_HELLO)
+    rx.push_bytes(sh.view_of())
+    let waiting: TlsHandshake = match TlsHandshake.client(cfg, hex32(HS_B_SEED), hs_now()).step(mut rx, mut tx)? {
+        Progress.NeedMore { hs } => hs
+        Progress.Established { session, .. } => { session.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
+    }
+    let fl: Flight = hs_flight_of(move waiting)?
+    assert fl.keylog.len() > 0
+    hs_wipe_flight(mut fl)
+    assert fl.keylog.len() == 0 && hs_same48(fl.client_secret, [0; 48]) && hs_same48(fl.server_secret, [0; 48])
+    hs_disarm_flight(move fl)
+
+    let cfg2: ClientConfig = hs_plain_cfg([X509_ROOT_RSA])
+    cfg2.keylog = true
+    let rx2 = std.bytes.Bytes.new()
+    let tx2 = std.bytes.Bytes.with_capacity(8192)
+    let full: Vec<u8> = hex(HS_B_SERVER_HANDSHAKE)
+    match hs_drive(TlsHandshake.client(cfg2, hex32(HS_B_SEED), hs_now()), full.view_of(), 100000, mut rx2, mut tx2)? {
+        Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
+        Progress.Established { session, peer } => {
+            assert session.state.keylog.len() > 0
+            session.mark_failed()
+            assert session.state.keylog.len() == 0
+            session.abort()
+        }
+    }
+}
+
+test "key logging disabled captures nothing on a client handshake" {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(8192)
+    let full: Vec<u8> = hex(HS_B_SERVER_HANDSHAKE)
+    match hs_drive(TlsHandshake.client(hs_plain_cfg([X509_ROOT_RSA]), hex32(HS_B_SEED), hs_now()), full.view_of(), 100000, mut rx, mut tx)? {
+        Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
+        Progress.Established { session, peer } => {
+            assert session.state.keylog.len() == 0 && session.take_keylog().len() == 0
+            session.abort()
+        }
+    }
 }

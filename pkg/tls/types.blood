@@ -255,6 +255,26 @@ pub fn SigScheme.takes(s: SigScheme, key: PublicKey) -> bool {
 @derive(Eq, Show, Copy)
 pub enum RsaForm { Rsae, Pss, PssFixed { hash: HashAlg } }
 
+/// The narrowest form a private key and leaf certificate may agree on (RFC 8446 §4.2.3). A plain
+/// RSA key paired with an `id-RSASSA-PSS` leaf promotes to the certificate's form; a restricted
+/// key keeps its own form; a PSS key and plain RSA certificate, or two different fixed hashes,
+/// never pair.
+priv fn rsa_form_narrow(key_form: RsaForm, cert_form: RsaForm) -> Option<RsaForm> {
+    match key_form {
+        RsaForm.Rsae => Option.Some(cert_form)
+        RsaForm.Pss => match cert_form {
+            RsaForm.Pss => Option.Some(RsaForm.Pss)
+            RsaForm.PssFixed { hash } => Option.Some(RsaForm.PssFixed { hash })
+            RsaForm.Rsae => Option.None
+        }
+        RsaForm.PssFixed { hash: hk } => match cert_form {
+            RsaForm.Pss => Option.Some(RsaForm.PssFixed { hash: hk })
+            RsaForm.PssFixed { hash: hc } => if hk == hc { Option.Some(RsaForm.PssFixed { hash: hk }) } else { Option.None }
+            RsaForm.Rsae => Option.None
+        }
+    }
+}
+
 /// A subject public key (RFC 5280 §4.1.2.7), each part a range of the DER it was read from.
 @derive(Copy)
 pub enum PublicKey {
@@ -591,11 +611,12 @@ pub enum ServerName {
 /// cannot inspect raw key bytes or forge an unvalidated key, and `WipeGuard` forces `wipe` (or,
 /// internally/in harnesses, `zeroize` + `tls.internal.disarm_server_key`) on every path.
 /// `secret` is one caller-owned buffer, so wipe reaches the real slot rather than an
-/// enum-payload copy.
+/// enum-payload copy. For RSA keys, `form` records `rsaEncryption` versus unrestricted or
+/// hash-parameterized `id-RSASSA-PSS` and drives scheme selection and signing.
 @derive(Eq, Show, Copy)
 pub enum ServerKeyKind { Ed25519, P256, P384, P521, Rsa }
 
-pub struct ServerKey { priv guard: WipeGuard, priv kind: ServerKeyKind, priv secret: std.bytes.Bytes }
+pub struct ServerKey { priv guard: WipeGuard, priv kind: ServerKeyKind, priv form: RsaForm = RsaForm.Rsae, priv secret: std.bytes.Bytes }
 
 impl std.Show for ServerKey {
     fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
@@ -648,7 +669,7 @@ pub fn ServerKey.rsa(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: 
 
 pub fn ServerKey.kind(k: ServerKey) -> ServerKeyKind { k.kind }
 
-pub fn ServerKey.duplicate(k: ServerKey) -> ServerKey { ServerKey { guard: WipeGuard.new(), kind: k.kind, secret: k.secret.clone() } }
+pub fn ServerKey.duplicate(k: ServerKey) -> ServerKey { ServerKey { guard: WipeGuard.new(), kind: k.kind, form: k.form, secret: k.secret.clone() } }
 
 /// Zeroes `k`'s private key buffer in place while keeping its linear `WipeGuard` armed.
 pub fn ServerKey.zeroize(mut k: ServerKey) { zeroize_buffer(mut k.secret) }
@@ -691,7 +712,13 @@ pub fn ServerKey.scheme(k: ServerKey) -> SigScheme {
         ServerKeyKind.P256 => SigScheme.EcdsaP256Sha256
         ServerKeyKind.P384 => SigScheme.EcdsaP384Sha384
         ServerKeyKind.P521 => SigScheme.EcdsaP521Sha512
-        ServerKeyKind.Rsa => SigScheme.RsaPssRsaeSha256
+        ServerKeyKind.Rsa => match k.form {
+            RsaForm.Rsae => SigScheme.RsaPssRsaeSha256
+            RsaForm.Pss => SigScheme.RsaPssPssSha256
+            RsaForm.PssFixed { hash: HashAlg.Sha256 } => SigScheme.RsaPssPssSha256
+            RsaForm.PssFixed { hash: HashAlg.Sha384 } => SigScheme.RsaPssPssSha384
+            RsaForm.PssFixed { hash: HashAlg.Sha512 } => SigScheme.RsaPssPssSha512
+        }
     }
 }
 
@@ -746,7 +773,8 @@ pub fn ServerKey.matches(k: ServerKey, key: PublicKey, key_src: [u8]) -> bool {
         ServerKeyKind.Rsa => {
             let secret: [u8] = k.secret.view_of()
             if !rsa_secret_wellformed(secret) { return false }
-            let PublicKey.Rsa { n, e, form: RsaForm.Rsae } = key else { return false }
+            let PublicKey.Rsa { n, e, form: cert_form } = key else { return false }
+            if rsa_form_narrow(k.form, cert_form) is .None { return false }
             std.crypto.ct_eq(rsa_secret_n(secret), span_bytes(key_src, n)) && std.crypto.ct_eq(rsa_secret_e(secret), span_bytes(key_src, e))
         }
     }
@@ -769,32 +797,35 @@ pub fn ServerKey.sign_seeded(k: ServerKey, msg: [u8], seed: [u8; 32]) -> Vec<u8>
     ServerKey.sign_scheme(k, k.scheme(), msg, seed)?
 }
 
-priv fn sign_scheme_fits(kind: ServerKeyKind, scheme: SigScheme) -> bool {
-    match scheme {
-        SigScheme.Ed25519 => kind is ServerKeyKind.Ed25519
-        SigScheme.EcdsaP256Sha256 => kind is ServerKeyKind.P256
-        SigScheme.EcdsaP384Sha384 => kind is ServerKeyKind.P384
-        SigScheme.EcdsaP521Sha512 => kind is ServerKeyKind.P521
-        SigScheme.RsaPssRsaeSha256 => kind is ServerKeyKind.Rsa
-        SigScheme.RsaPssRsaeSha384 => kind is ServerKeyKind.Rsa
-        SigScheme.RsaPssRsaeSha512 => kind is ServerKeyKind.Rsa
-        _ => false
+priv fn sign_scheme_fits(kind: ServerKeyKind, form: RsaForm, scheme: SigScheme) -> bool {
+    match kind {
+        ServerKeyKind.Ed25519 => scheme is SigScheme.Ed25519
+        ServerKeyKind.P256 => scheme is SigScheme.EcdsaP256Sha256
+        ServerKeyKind.P384 => scheme is SigScheme.EcdsaP384Sha384
+        ServerKeyKind.P521 => scheme is SigScheme.EcdsaP521Sha512
+        ServerKeyKind.Rsa => match form {
+            RsaForm.Rsae => scheme is (SigScheme.RsaPssRsaeSha256 | SigScheme.RsaPssRsaeSha384 | SigScheme.RsaPssRsaeSha512)
+            RsaForm.Pss => scheme is (SigScheme.RsaPssPssSha256 | SigScheme.RsaPssPssSha384 | SigScheme.RsaPssPssSha512)
+            RsaForm.PssFixed { hash: HashAlg.Sha256 } => scheme == SigScheme.RsaPssPssSha256
+            RsaForm.PssFixed { hash: HashAlg.Sha384 } => scheme == SigScheme.RsaPssPssSha384
+            RsaForm.PssFixed { hash: HashAlg.Sha512 } => scheme == SigScheme.RsaPssPssSha512
+        }
     }
 }
 
 priv fn sign_rsa_hash(scheme: SigScheme) -> HashAlg {
     match scheme {
-        SigScheme.RsaPssRsaeSha384 => HashAlg.Sha384
-        SigScheme.RsaPssRsaeSha512 => HashAlg.Sha512
+        SigScheme.RsaPssRsaeSha384 | SigScheme.RsaPssPssSha384 => HashAlg.Sha384
+        SigScheme.RsaPssRsaeSha512 | SigScheme.RsaPssPssSha512 => HashAlg.Sha512
         _ => HashAlg.Sha256
     }
 }
 
-/// Appends the raw signature for `(kind, secret, scheme)` over `msg` directly into `out`.
+/// Appends the raw signature for `(kind, form, secret, scheme)` over `msg` directly into `out`.
 /// Ed25519, P-256, P-384, and P-521 write straight into `out` without an intermediate `Vec<u8>`;
 /// RSA-PSS still delegates to `rsa_pss_sign_message_secret`.
-priv fn sign_scheme_raw_into(kind: ServerKeyKind, secret: [u8], scheme: SigScheme, msg: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { BadSignature } {
-    if !sign_scheme_fits(kind, scheme) { fail BadSignature {} }
+priv fn sign_scheme_raw_into(kind: ServerKeyKind, form: RsaForm, secret: [u8], scheme: SigScheme, msg: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { BadSignature } {
+    if !sign_scheme_fits(kind, form, scheme) { fail BadSignature {} }
     match kind {
         ServerKeyKind.Ed25519 => {
             if secret.len != 32 { fail BadSignature {} }
@@ -837,9 +868,9 @@ priv fn sign_scheme_raw_into(kind: ServerKeyKind, secret: [u8], scheme: SigSchem
     }
 }
 
-priv fn sign_scheme_raw(kind: ServerKeyKind, secret: [u8], scheme: SigScheme, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
+priv fn sign_scheme_raw(kind: ServerKeyKind, form: RsaForm, secret: [u8], scheme: SigScheme, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
     if kind is ServerKeyKind.Rsa {
-        if !sign_scheme_fits(kind, scheme) { fail BadSignature {} }
+        if !sign_scheme_fits(kind, form, scheme) { fail BadSignature {} }
         return rsa_pss_sign_message_secret(secret, sign_rsa_hash(scheme), msg, seed)?
     }
     let cap: u64 = match kind {
@@ -850,12 +881,12 @@ priv fn sign_scheme_raw(kind: ServerKeyKind, secret: [u8], scheme: SigScheme, ms
         ServerKeyKind.Rsa => 0
     }
     let out = std.bytes.Bytes.with_capacity(cap)
-    sign_scheme_raw_into(kind, secret, scheme, msg, seed, mut out)?
+    sign_scheme_raw_into(kind, form, secret, scheme, msg, seed, mut out)?
     out.into_vec()
 }
 
 pub fn ServerKey.sign_scheme(k: ServerKey, scheme: SigScheme, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
-    sign_scheme_raw(k.kind, k.secret.view_of(), scheme, msg, seed)?
+    sign_scheme_raw(k.kind, k.form, k.secret.view_of(), scheme, msg, seed)?
 }
 pub struct ServerIdentity {
     pub chain: Vec<Vec<u8>>
@@ -876,6 +907,8 @@ pub struct ServerConfig {
     pub suites: Vec<CipherSuite> = []
     /// Empty means GROUPS in server-preference order; one non-default group can require HRR.
     pub groups: Vec<Group> = []
+    /// Capture handshake and application secrets as NSS SSLKEYLOGFILE lines for `take_keylog`.
+    pub keylog: bool = false
 }
 
 @derive(Eq, Show, Copy)
@@ -908,7 +941,7 @@ pub fn ServerConfig.wipe(move cfg: ServerConfig) {
 /// `Portable` and `!Shareable`, so `TlsServer.from_config` moves validated keys here once by
 /// disarming `WipeGuard`. The `Shared` handle itself stays `linear`, and `srv_release_config`
 /// wipes every `secret` in `Shared.release_with` when the last reference drops.
-priv struct SharedServerKey { priv kind: ServerKeyKind, priv secret: std.bytes.Bytes }
+priv struct SharedServerKey { priv kind: ServerKeyKind, priv form: RsaForm = RsaForm.Rsae, priv secret: std.bytes.Bytes }
 
 priv struct SharedServerIdentity { priv chain: Vec<Vec<u8>>, priv key: SharedServerKey, priv names: Vec<str> }
 
@@ -918,12 +951,13 @@ priv struct SharedServerConfig {
     priv alpn: Vec<str>
     priv suites: Vec<CipherSuite>
     priv groups: Vec<Group>
+    priv keylog: bool
 }
 
 priv fn srv_share_key(move k: ServerKey) -> SharedServerKey {
-    let ServerKey { guard, kind, secret } = k
+    let ServerKey { guard, kind, form, secret } = k
     tls.internal.disarm_wipe_guard(move guard)
-    SharedServerKey { kind, secret }
+    SharedServerKey { kind, form, secret }
 }
 
 priv fn srv_wipe_shared_key(move k: SharedServerKey) {
@@ -931,13 +965,13 @@ priv fn srv_wipe_shared_key(move k: SharedServerKey) {
 }
 
 priv fn srv_share_config(move cfg: ServerConfig) -> SharedServerConfig {
-    let ServerConfig { identities, fallback, alpn, suites, groups } = cfg
+    let ServerConfig { identities, fallback, alpn, suites, groups, keylog } = cfg
     let shared: Vec<SharedServerIdentity> = []
     for identity in move identities {
         let ServerIdentity { chain, key, names } = identity
         shared.push(SharedServerIdentity { chain, key: srv_share_key(move key), names })
     }
-    SharedServerConfig { identities: shared, fallback, alpn, suites, groups }
+    SharedServerConfig { identities: shared, fallback, alpn, suites, groups, keylog }
 }
 
 priv fn srv_wipe_shared_config(move cfg: SharedServerConfig) {
@@ -980,7 +1014,14 @@ priv struct ServerFlight {
     priv client_hs_secret: [u8; 48]
     priv read_secret: [u8; 48]
     priv write_secret: [u8; 48]
+    /// exporter_master_secret (§7.5), in the first `suite.hash().len()` bytes.
+    priv exporter_secret: [u8; 48] = [0; 48]
+    /// Undrained NSS SSLKEYLOGFILE lines when key logging was enabled.
+    priv keylog: std.bytes.Bytes = std.bytes.Bytes.new()
     priv alpn: Option<str>
+    priv did_hrr: bool
+    priv sni: Option<str>
+    priv local_certificate: Vec<Vec<u8>>
     priv early_data: bool
     priv early_left: u64
     priv inbox: std.bytes.Bytes
@@ -1009,6 +1050,12 @@ pub struct ServerPeer {
     pub suite: CipherSuite
     pub group: Group
     pub alpn: Option<str>
+    /// Whether a HelloRetryRequest preceded this handshake.
+    pub did_hrr: bool
+    /// The host_name offered in ClientHello SNI, even when a fallback identity served it.
+    pub sni: Option<str>
+    /// The selected identity's certificate chain, leaf first, as configured on the server.
+    pub local_certificate: Vec<Vec<u8>>
 }
 
 /// What a client asks of one connection.
@@ -1026,6 +1073,8 @@ pub struct ClientConfig {
     /// Groups offered in `supported_groups`, most preferred first; the first is the group that gets
     /// the key share. Empty offers `GROUPS` in order.
     pub groups: Vec<Group> = []
+    /// Capture handshake and application secrets as NSS SSLKEYLOGFILE lines for `take_keylog`.
+    pub keylog: bool = false
 }
 
 /// The per-handshake client configuration. Roots are shared; the other fields are cloned when a
@@ -1037,6 +1086,7 @@ priv struct ClientHandshakeConfig {
     priv sig_schemes: Vec<SigScheme>
     priv suites: Vec<CipherSuite>
     priv groups: Vec<Group>
+    priv keylog: bool
 }
 
 /// A reusable client configuration. Each handshake shares its trust store instead of copying
@@ -1066,6 +1116,14 @@ pub struct PeerInfo {
     pub scheme: SigScheme
     /// The protocol the server chose among `ClientConfig.alpn`, when it chose one.
     pub alpn: Option<str>
+    /// Whether a HelloRetryRequest preceded this handshake.
+    pub did_hrr: bool
+    /// The DNS name the client offered in `server_name` (SNI); absent for an IP literal.
+    pub sni: Option<str>
+    /// Certificates the server sent in its Certificate message, in wire order.
+    pub peer_certificates: Vec<Vec<u8>>
+    /// The verified path, leaf to the matched trust anchor; the anchor is absent when pinned.
+    pub verified_chain: Vec<Vec<u8>>
     /// Certificates in the validated path, leaf to the one an anchor signed.
     pub chain_len: u8
     /// The leaf's notAfter, in Unix seconds.

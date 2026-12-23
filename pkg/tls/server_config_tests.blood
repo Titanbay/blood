@@ -766,7 +766,7 @@ test "PKCS8 validates RFC 5958 Attribute SEQUENCE structure" {
     assert sct_pkcs8_attr_rejected([1], "a023302106092a864886f70d010915311430123010300e300c300a30083006300430020500")?
 }
 
-test "srv_read_server_name validates SNI in place and ServerSchemes preserves first RSA preference" {
+test "srv_read_server_name validates SNI in place and ServerSchemes preserves first RSA preference per form" {
     // Mixed-case valid DNS name "Ex.Test" -> returns span pointing directly at "Ex.Test".
     let mixed: Vec<u8> = [0, 10, 0, 0, 7, 0x45, 0x78, 0x2e, 0x54, 0x65, 0x73, 0x74]
     let ok = srv_read_server_name(mixed.view_of(), HsReader { at: 0, end: mixed.len() })?
@@ -792,11 +792,75 @@ test "srv_read_server_name validates SNI in place and ServerSchemes preserves fi
     // Non-ASCII byte 0x80 rejected.
     let bad: Vec<u8> = [0, 6, 0, 0, 3, 'a', 0x80, 'b']
     assert (try { let _ = srv_read_server_name(bad.view_of(), HsReader { at: 0, end: bad.len() })?; 0u8 }) is .Err(RuleBroken { rule: Rule.IllegalParameter })
-    // ServerSchemes keeps the first matching RSA-PSS-RSAE scheme and marks `any` even for cert-only PSS.
+    // ServerSchemes records rsae, first pss_any, and each pss hash flag independently.
     let sc = ServerSchemes {}
     srv_record_scheme(mut sc, SigScheme.RsaPssPssSha256)
-    assert sc.any && srv_pick_scheme(ServerKeyKind.Rsa, sc) is .None
+    assert sc.any && sc.pss_256 && !sc.pss_384 && !sc.pss_512 && sc.pss_any == .Some(SigScheme.RsaPssPssSha256)
+    assert srv_pick_scheme(ServerKeyKind.Rsa, RsaForm.Rsae, sc) is .None
+    assert srv_pick_scheme(ServerKeyKind.Rsa, RsaForm.Pss, sc) == .Some(SigScheme.RsaPssPssSha256)
+    assert srv_pick_scheme(ServerKeyKind.Rsa, RsaForm.PssFixed { hash: HashAlg.Sha256 }, sc) == .Some(SigScheme.RsaPssPssSha256)
+    assert srv_pick_scheme(ServerKeyKind.Rsa, RsaForm.PssFixed { hash: HashAlg.Sha384 }, sc) is .None
     srv_record_scheme(mut sc, SigScheme.RsaPssRsaeSha384)
     srv_record_scheme(mut sc, SigScheme.RsaPssRsaeSha256)
-    assert srv_pick_scheme(ServerKeyKind.Rsa, sc) == .Some(SigScheme.RsaPssRsaeSha384)
+    assert srv_pick_scheme(ServerKeyKind.Rsa, RsaForm.Rsae, sc) == .Some(SigScheme.RsaPssRsaeSha384)
+    // pss_any keeps the first PSS scheme offered even when rsae schemes interleave.
+    assert srv_pick_scheme(ServerKeyKind.Rsa, RsaForm.Pss, sc) == .Some(SigScheme.RsaPssPssSha256)
+    let sc2 = ServerSchemes {}
+    srv_record_scheme(mut sc2, SigScheme.RsaPssPssSha256)
+    srv_record_scheme(mut sc2, SigScheme.RsaPssPssSha384)
+    assert sc2.pss_any == .Some(SigScheme.RsaPssPssSha256) && sc2.pss_256 && sc2.pss_384 && !sc2.pss_512
+    assert srv_pick_scheme(ServerKeyKind.Rsa, RsaForm.PssFixed { hash: HashAlg.Sha384 }, sc2) == .Some(SigScheme.RsaPssPssSha384)
+    assert srv_pick_scheme(ServerKeyKind.Rsa, RsaForm.Pss, sc2) == .Some(SigScheme.RsaPssPssSha256)
+    assert srv_pick_scheme(ServerKeyKind.Rsa, RsaForm.Rsae, sc2) is .None
+    assert srv_pick_scheme(ServerKeyKind.Rsa, RsaForm.PssFixed { hash: HashAlg.Sha512 }, sc2) is .None
+}
+
+test "rsa_form_narrow promotes narrows and rejects mismatched RSA forms" {
+    let forms: [RsaForm; 5] = [
+        RsaForm.Rsae,
+        RsaForm.Pss,
+        RsaForm.PssFixed { hash: HashAlg.Sha256 },
+        RsaForm.PssFixed { hash: HashAlg.Sha384 },
+        RsaForm.PssFixed { hash: HashAlg.Sha512 },
+    ]
+    let want: [Option<RsaForm>; 25] = [
+        // Rsae key promotes to any certificate form.
+        Option.Some(RsaForm.Rsae), Option.Some(RsaForm.Pss),
+        Option.Some(RsaForm.PssFixed { hash: HashAlg.Sha256 }),
+        Option.Some(RsaForm.PssFixed { hash: HashAlg.Sha384 }),
+        Option.Some(RsaForm.PssFixed { hash: HashAlg.Sha512 }),
+        // Unrestricted Pss key never pairs with Rsae; it narrows to a fixed certificate hash.
+        Option.None, Option.Some(RsaForm.Pss),
+        Option.Some(RsaForm.PssFixed { hash: HashAlg.Sha256 }),
+        Option.Some(RsaForm.PssFixed { hash: HashAlg.Sha384 }),
+        Option.Some(RsaForm.PssFixed { hash: HashAlg.Sha512 }),
+        // Fixed-hash key keeps its hash and only pairs with Pss, the same hash, or Rsae->None.
+        Option.None, Option.Some(RsaForm.PssFixed { hash: HashAlg.Sha256 }),
+        Option.Some(RsaForm.PssFixed { hash: HashAlg.Sha256 }), Option.None, Option.None,
+        Option.None, Option.Some(RsaForm.PssFixed { hash: HashAlg.Sha384 }),
+        Option.None, Option.Some(RsaForm.PssFixed { hash: HashAlg.Sha384 }), Option.None,
+        Option.None, Option.Some(RsaForm.PssFixed { hash: HashAlg.Sha512 }),
+        Option.None, Option.None, Option.Some(RsaForm.PssFixed { hash: HashAlg.Sha512 }),
+    ]
+    for k in 0..5 {
+        for c in 0..5 {
+            assert rsa_form_narrow(forms[k], forms[c]) == want[k * 5 + c]
+        }
+    }
+    let proof: verify.Proof<()> = verify.check(
+        name: "rsa_form_narrow_matrix",
+        seed: 0x51a7_2f10_9c3e_4b61u64,
+        trials: 32u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let k: u64 = t.uint_span(0u64, 4u64)
+        let c: u64 = t.uint_span(0u64, 4u64)
+        if rsa_form_narrow(forms[k], forms[c]) != want[k * 5u64 + c] {
+            t.show("k", k)
+            t.show("c", c)
+            return false
+        }
+        true
+    }
+    proof.assert_ok()
 }

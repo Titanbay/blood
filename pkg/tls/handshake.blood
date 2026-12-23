@@ -21,6 +21,9 @@ priv struct HelloSent {
     priv plan: HelloPlan
     /// The group the hello carries its one share for.
     priv group: Group
+    /// ClientHello.random, captured from the first ClientHello and preserved across a
+    /// HelloRetryRequest for NSS key log lines.
+    priv client_random: [u8; 32] = [0; 32]
     /// The transcript so far as bytes, since ServerHello picks its hash: the ClientHello, or
     /// after a HelloRetryRequest the synthetic `message_hash` message (§4.4.1), the request and
     /// the second ClientHello.
@@ -45,6 +48,8 @@ priv struct Flight {
     priv now: std.time.Timestamp
     priv suite: CipherSuite
     priv group: Group
+    /// ClientHello.random, used as the client random column of NSS key log lines.
+    priv client_random: [u8; 32] = [0; 32]
     /// Transcript-Hash over every handshake message so far (§4.4.1).
     priv transcript: Sha2
     /// The key schedule, at the Handshake Secret.
@@ -60,11 +65,15 @@ priv struct Flight {
     priv inbox: std.bytes.Bytes
     /// Index into `cfg.alpn` for the ALPN protocol EncryptedExtensions chose.
     priv alpn: Option<u64>
+    /// Whether a HelloRetryRequest preceded this flight.
+    priv did_hrr: bool
     /// Whether the server sent a CertificateRequest (§4.3.2), answered with an empty Certificate
     /// (§4.4.2): this client has no certificate, and handshake requests carry an empty context.
     priv cert_request: bool
     priv ccs_sent: bool
     priv idle: u8
+    /// Undrained NSS SSLKEYLOGFILE lines captured so far when `cfg.keylog` is set.
+    priv keylog: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// The verified leaf that CertificateVerify is checked under.
@@ -75,6 +84,10 @@ priv struct Leaf {
     priv key: PublicKey
     priv not_after: i64
     priv chain_len: u8
+    /// Certificates the server sent in its Certificate message, in wire order.
+    priv peer_certificates: Vec<Vec<u8>>
+    /// The verified path, leaf to the matched trust anchor; the anchor is absent when pinned.
+    priv verified_chain: Vec<Vec<u8>>
     /// The scheme CertificateVerify verified under, once it has.
     priv scheme: Option<SigScheme>
 }
@@ -98,6 +111,10 @@ priv struct TrafficState {
     /// `suite.hash().len()` bytes: what a KeyUpdate ratchets (§7.2).
     priv read_secret: [u8; 48]
     priv write_secret: [u8; 48]
+    /// exporter_master_secret (§7.5), in the first `suite.hash().len()` bytes.
+    priv exporter_secret: [u8; 48] = [0; 48]
+    /// Undrained NSS SSLKEYLOGFILE lines when key logging was enabled.
+    priv keylog: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Post-handshake content that is not yet a whole message: a NewSessionTicket may span records.
     priv inbox: std.bytes.Bytes
     /// Set by the peer's close_notify: nothing it sends afterwards is read.
@@ -157,6 +174,39 @@ priv const HS_DOWNGRADE: [u8; 7] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44]
 /// AlertLevel (§6).
 priv const HS_ALERT_WARNING: u8 = 1
 priv const HS_ALERT_FATAL: u8 = 2
+
+/// Lowercase hexadecimal digit for `n` in `0..=15` (`0`..`9`, `a`..`f`).
+priv fn keylog_hex_nibble(n: u8) -> u8 {
+    if n < 10 { n + 48u8 } else { n + 87u8 }
+}
+
+/// Appends `bytes` to `buf` as lowercase hexadecimal.
+priv fn keylog_push_hex(mut buf: std.bytes.Bytes, bytes: [u8]) {
+    for b in bytes {
+        buf.push_byte(keylog_hex_nibble(b >> 4))
+        buf.push_byte(keylog_hex_nibble(b & 0x0f))
+    }
+}
+
+/// Appends one NSS SSLKEYLOGFILE line: `<LABEL> <hex client_random> <hex secret>\n`.
+priv fn keylog_append(mut buf: std.bytes.Bytes, label: str, client_random: [u8; 32], secret: [u8]) {
+    buf.reserve(label.len + 1 + 64 + 1 + secret.len * 2 + 1)
+    buf.push_str(label)
+    buf.push_byte(32)
+    keylog_push_hex(mut buf, client_random)
+    buf.push_byte(32)
+    keylog_push_hex(mut buf, secret)
+    buf.push_byte(10)
+}
+
+/// Drains `buf`, zeroizing the backing block, and answers an exact-sized copy of the
+/// undrained key log lines (`[]` when empty).
+priv fn keylog_take(mut buf: std.bytes.Bytes) -> Vec<u8> {
+    if buf.len() == 0 { return [] }
+    let out: Vec<u8> = std.slice.to_vec(buf.view_of())
+    zeroize_buffer(mut buf)
+    out
+}
 
 /// One extension registry for both roles and post-handshake messages (§4.2).
 @derive(std.Eq, Copy)
@@ -961,9 +1011,9 @@ priv fn hs_close_guard(move g: SessionGuard) { let SessionGuard { live } = g }
 priv fn hs_established(move state: TrafficState) -> Session { Session { guard: SessionGuard.open(), state } }
 
 priv fn hs_config(move cfg: ClientConfig) -> ClientHandshakeConfig {
-    let ClientConfig { server_name, roots, alpn, sig_schemes, suites, groups } = cfg
+    let ClientConfig { server_name, roots, alpn, sig_schemes, suites, groups, keylog } = cfg
     ClientHandshakeConfig {
-        server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, suites, groups,
+        server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, suites, groups, keylog,
     }
 }
 
@@ -975,6 +1025,7 @@ priv fn hs_share_config(cfg: ClientHandshakeConfig) -> ClientHandshakeConfig {
         sig_schemes: cfg.sig_schemes.clone(),
         suites: cfg.suites.clone(),
         groups: cfg.groups.clone(),
+        keylog: cfg.keylog,
     }
 }
 
@@ -997,7 +1048,7 @@ pub fn Client.from_shared(
     move alpn: Vec<str>,
     move sig_schemes: Vec<SigScheme>,
 ) -> Client {
-    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes, suites: [], groups: [] } }
+    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes, suites: [], groups: [], keylog: false } }
 }
 
 /// Takes ownership of a reusable client configuration without cloning its trust store.

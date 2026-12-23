@@ -101,8 +101,9 @@ priv fn hs_start(move plan: HelloPlan, mut tx: std.bytes.Bytes) -> HelloSent fai
     }
     let transcript = std.bytes.Bytes.with_capacity(384)
     client_hello(plan, first, "", mut transcript)
+    let client_random: [u8; 32] = array32(transcript.view_of()[6..38])
     push_plain_record(RecordKind.Handshake, HS_FIRST_RECORD_VERSION, transcript.view_of(), mut tx)
-    HelloSent { plan, group: first, transcript, retry: Option.None, inbox: std.bytes.Bytes.new(), ccs_sent: false, idle: 0 }
+    HelloSent { plan, group: first, client_random, transcript, retry: Option.None, inbox: std.bytes.Bytes.new(), ccs_sent: false, idle: 0 }
 }
 
 /// A ServerHello or HelloRetryRequest that parsed and passed the checks the two share (§4.1.3).
@@ -387,7 +388,7 @@ priv fn hs_hello_record(mut st: HelloSent, rx: [u8], mut tx: std.bytes.Bytes) ->
 /// secrets and their keys, over ClientHello..ServerHello (§7.1, §7.3).
 priv fn hs_flight(move st: HelloSent, move keyed: HsKeyed) -> Flight {
     hs_wipe_sent(mut st)
-    let HelloSent { plan, group, transcript: sent, ccs_sent, .. } = st
+    let HelloSent { plan, group, client_random, transcript: sent, retry, ccs_sent, .. } = st
     defer sent.zeroize()
     let HelloPlan { cfg, now, .. } = plan
     let HsKeyed { suite, schedule } = keyed
@@ -397,11 +398,17 @@ priv fn hs_flight(move st: HelloSent, move keyed: HsKeyed) -> Flight {
     let client_secret: [u8; 48] = [0; 48]
     let server_secret: [u8; 48] = [0; 48]
     hs_traffic(schedule, transcript, .Handshake, mut client_secret, mut server_secret)
+    let keylog = std.bytes.Bytes.new()
+    if cfg.keylog {
+        keylog_append(mut keylog, "CLIENT_HANDSHAKE_TRAFFIC_SECRET", client_random, client_secret[0..hash.len()])
+        keylog_append(mut keylog, "SERVER_HANDSHAKE_TRAFFIC_SECRET", client_random, server_secret[0..hash.len()])
+    }
     let read = HalfConn.from_secret(suite, server_secret[0..hash.len()])
     let write = HalfConn.from_secret(suite, client_secret[0..hash.len()])
     let fl = Flight {
-        cfg, now, suite, group, transcript, schedule, client_secret, server_secret, read, write,
-        inbox: std.bytes.Bytes.new(), alpn: .None, cert_request: false, ccs_sent, idle: 0,
+        cfg, now, suite, group, client_random, transcript, schedule, client_secret, server_secret, read, write,
+        inbox: std.bytes.Bytes.new(), alpn: .None, did_hrr: retry is .Some(_), cert_request: false, ccs_sent, idle: 0,
+        keylog,
     }
     zeroize_bytes(mut client_secret)
     zeroize_bytes(mut server_secret)
@@ -516,9 +523,10 @@ priv fn hs_copy_leaf_key(leaf_der: [u8], key: PublicKey) -> (Vec<u8>, PublicKey)
 }
 
 /// Parses and validates Certificate (§4.4.2) and updates `fl.transcript`, returning the leaf span
-/// inside `msg` plus its verified key and metadata so a coalesced CertificateVerify can verify
-/// straight out of `inbox` without copying the public key.
-priv fn hs_verify_certificate(mut fl: Flight, msg: [u8]) -> (std.bytes.Span, PublicKey, i64, u8) fails { RuleBroken, CertRejected } {
+/// inside `msg`, its verified key and metadata, the exact wire certificates, and the validated
+/// chain (leaf to matched root anchor), so a coalesced CertificateVerify can verify straight out
+/// of `inbox` without copying the public key.
+priv fn hs_verify_certificate(mut fl: Flight, msg: [u8]) -> (std.bytes.Span, PublicKey, i64, u8, Vec<Vec<u8>>, Vec<Vec<u8>>) fails { RuleBroken, CertRejected } {
     let r: HsReader = hs_body(msg)
     let context: HsReader = hs_vec(mut r, msg, 1)?
     if hs_left(context) != 0 { fail RuleBroken { rule: Rule.IllegalParameter } }
@@ -537,17 +545,34 @@ priv fn hs_verify_certificate(mut fl: Flight, msg: [u8]) -> (std.bytes.Span, Pub
     }
     if certs.len() == 0 { fail RuleBroken { rule: Rule.Decode } }
     let leaf_span: std.bytes.Span = certs[0]
-    let verified_res: Result<Verified, CertRejected> = std.sync.Shared.with<TrustStore, Result<Verified, CertRejected>>(fl.cfg.roots, |roots: TrustStore| -> Result<Verified, CertRejected> {
-        try { Result<Verified, CertRejected>.Ok { value: verify_server_chain(roots, msg, certs, fl.cfg.server_name, fl.now)? } }
-        catch { err => Result<Verified, CertRejected>.Err { error: err } }
+    let verified_res: Result<(Verified, Option<Vec<u8>>), CertRejected> = std.sync.Shared.with<TrustStore, Result<(Verified, Option<Vec<u8>>), CertRejected>>(fl.cfg.roots, |roots: TrustStore| -> Result<(Verified, Option<Vec<u8>>), CertRejected> {
+        try {
+            let v: Verified = verify_server_chain(roots, msg, certs, fl.cfg.server_name, fl.now)?
+            let anchor_der: Option<Vec<u8>> = match v.anchor_index {
+                .Some(idx) => trust_anchor_der(roots, idx),
+                .None => .None,
+            }
+            Result<(Verified, Option<Vec<u8>>), CertRejected>.Ok { value: (v, anchor_der) }
+        } catch {
+            err => Result<(Verified, Option<Vec<u8>>), CertRejected>.Err { error: err }
+        }
     })
-    let verified: Verified = match verified_res {
+    let (verified, anchor_der): (Verified, Option<Vec<u8>>) = match verified_res {
         .Ok(value) => value
         .Err(error) => fail error
     }
     if !x509_key_in_bounds(verified.leaf.key, leaf_span.len.to_u64()) { fail RuleBroken { rule: Rule.InternalError } }
+    let peer_certificates: Vec<Vec<u8>> = Vec.with_capacity(certs.len())
+    for i in 0..certs.len() { peer_certificates.push(std.slice.to_vec(span_bytes(msg, certs[i]))) }
+    let verified_chain: Vec<Vec<u8>> = Vec.with_capacity(verified.chain_len.to_u64() + 1)
+    for i in 0..verified.chain_len.to_u64() {
+        verified_chain.push(std.slice.to_vec(span_bytes(msg, verified.path_spans[i])))
+    }
+    if anchor_der is .Some(der) {
+        verified_chain.push(der)
+    }
     fl.transcript.update(msg)
-    (leaf_span, verified.leaf.key, verified.leaf.not_after, verified.chain_len)
+    (leaf_span, verified.leaf.key, verified.leaf.not_after, verified.chain_len, peer_certificates, verified_chain)
 }
 
 /// Appends the RFC 8446 §4.4.1 `message_hash || u24(digest.len) || digest || retry` transcript prefix.
@@ -610,7 +635,17 @@ priv fn hs_on_finished_inner(mut fl: Flight, leaf: Leaf, msg: [u8], trailing: bo
         .None => Option.None
     }
     fl.alpn = Option.None
-    PeerInfo { suite: fl.suite, group: fl.group, scheme, alpn, chain_len: leaf.chain_len, not_after: leaf.not_after }
+    let sni: Option<str> = match fl.cfg.server_name {
+        ServerName.Dns { name } => Option.Some(name.clone()),
+        ServerName.Ip4 { .. } => Option.None,
+        ServerName.Ip6 { .. } => Option.None,
+    }
+    PeerInfo {
+        suite: fl.suite, group: fl.group, scheme, alpn,
+        did_hrr: fl.did_hrr, sni,
+        peer_certificates: leaf.peer_certificates.clone(), verified_chain: leaf.verified_chain.clone(),
+        chain_len: leaf.chain_len, not_after: leaf.not_after,
+    }
 }
 
 /// Takes one whole message of the server's flight and moves `wait` on: the one place the
@@ -665,7 +700,7 @@ priv fn hs_flight_messages(mut fl: Flight, mut wait: HsWait) -> Option<PeerInfo>
             fl.idle = 0
             let end: u64 = at + total
             if (wait is HsWait.Certificate) && rem[0] == HS_CERTIFICATE {
-                let (leaf_span, raw_key, not_after, chain_len) = hs_verify_certificate(mut fl, inbox.view_of()[at..end])?
+                let (leaf_span, raw_key, not_after, chain_len, peer_certificates, verified_chain) = hs_verify_certificate(mut fl, inbox.view_of()[at..end])?
                 // `hs_flight_message` on CertificateVerify only calls `hs_on_certificate_verify`
                 // and `hs_verified`, `fl.idle` is already 0, and `HsWait.Finished` reads only
                 // `scheme`, `chain_len`, and `not_after`. When a
@@ -681,17 +716,17 @@ priv fn hs_flight_messages(mut fl: Flight, mut wait: HsWait) -> Option<PeerInfo>
                         } catch {
                             err => {
                                 let (key_buf, key) = hs_copy_leaf_key(leaf_der, raw_key)?
-                                wait = HsWait.CertificateVerify { leaf: Leaf { key_buf, key, not_after, chain_len, scheme: Option.None } }
+                                wait = HsWait.CertificateVerify { leaf: Leaf { key_buf, key, not_after, chain_len, peer_certificates, verified_chain, scheme: Option.None } }
                                 fail err
                             }
                         }
-                        wait = HsWait.Finished { leaf: Leaf { key_buf: [], key: raw_key, not_after, chain_len, scheme: Option.Some(scheme) } }
+                        wait = HsWait.Finished { leaf: Leaf { key_buf: [], key: raw_key, not_after, chain_len, peer_certificates, verified_chain, scheme: Option.Some(scheme) } }
                         at = end + cv_len
                         continue
                     }
                 }
                 let (key_buf, key) = hs_copy_leaf_key(span_bytes(inbox.view_of()[at..end], leaf_span), raw_key)?
-                wait = HsWait.CertificateVerify { leaf: Leaf { key_buf, key, not_after, chain_len, scheme: Option.None } }
+                wait = HsWait.CertificateVerify { leaf: Leaf { key_buf, key, not_after, chain_len, peer_certificates, verified_chain, scheme: Option.None } }
                 at = end
                 continue
             }

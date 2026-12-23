@@ -8,6 +8,8 @@ namespace tls
 priv struct ServerClientHello {
     /// Range in this ClientHello (`0..=32` bytes), avoiding a per-ClientHello heap copy.
     priv session_id: HsReader
+    /// ClientHello.random, the client random column of NSS key log lines.
+    priv client_random: [u8; 32]
     priv suite: CipherSuite
     priv group: Group
     /// Range in this ClientHello, or absent when this group needs a HelloRetryRequest.
@@ -18,6 +20,7 @@ priv struct ServerClientHello {
     priv identity: u64
     priv scheme: SigScheme
     priv sni_matched: bool
+    priv sni_name: Option<str>
     priv alpn: Option<str>
     priv early_data: bool
 }
@@ -205,7 +208,7 @@ priv fn srv_retry_psks_match(first: [u8], src: [u8], psk_body: Option<HsReader>,
     ok
 }
 
-/// First client-offered scheme matching each supported key kind, avoiding a heap `Vec`.
+/// First client-offered scheme matching each supported key kind and RSA form, avoiding a heap `Vec`.
 @derive(Copy)
 priv struct ServerSchemes {
     priv any: bool = false
@@ -213,7 +216,11 @@ priv struct ServerSchemes {
     priv p256: Option<SigScheme> = .None
     priv p384: Option<SigScheme> = .None
     priv p521: Option<SigScheme> = .None
-    priv rsa: Option<SigScheme> = .None
+    priv rsae: Option<SigScheme> = .None
+    priv pss_any: Option<SigScheme> = .None
+    priv pss_256: bool = false
+    priv pss_384: bool = false
+    priv pss_512: bool = false
 }
 
 priv fn srv_record_scheme(mut schemes: ServerSchemes, scheme: SigScheme) {
@@ -224,19 +231,36 @@ priv fn srv_record_scheme(mut schemes: ServerSchemes, scheme: SigScheme) {
         SigScheme.EcdsaP384Sha384 => if schemes.p384 is .None { schemes.p384 = .Some(scheme) }
         SigScheme.EcdsaP521Sha512 => if schemes.p521 is .None { schemes.p521 = .Some(scheme) }
         SigScheme.RsaPssRsaeSha256 | SigScheme.RsaPssRsaeSha384 | SigScheme.RsaPssRsaeSha512 => {
-            if schemes.rsa is .None { schemes.rsa = .Some(scheme) }
+            if schemes.rsae is .None { schemes.rsae = .Some(scheme) }
         }
-        _ => ()
+        SigScheme.RsaPssPssSha256 => {
+            if schemes.pss_any is .None { schemes.pss_any = .Some(scheme) }
+            schemes.pss_256 = true
+        }
+        SigScheme.RsaPssPssSha384 => {
+            if schemes.pss_any is .None { schemes.pss_any = .Some(scheme) }
+            schemes.pss_384 = true
+        }
+        SigScheme.RsaPssPssSha512 => {
+            if schemes.pss_any is .None { schemes.pss_any = .Some(scheme) }
+            schemes.pss_512 = true
+        }
     }
 }
 
-priv fn srv_pick_scheme(kind: ServerKeyKind, schemes: ServerSchemes) -> Option<SigScheme> {
+priv fn srv_pick_scheme(kind: ServerKeyKind, form: RsaForm, schemes: ServerSchemes) -> Option<SigScheme> {
     match kind {
         ServerKeyKind.Ed25519 => schemes.ed25519
         ServerKeyKind.P256 => schemes.p256
         ServerKeyKind.P384 => schemes.p384
         ServerKeyKind.P521 => schemes.p521
-        ServerKeyKind.Rsa => schemes.rsa
+        ServerKeyKind.Rsa => match form {
+            RsaForm.Rsae => schemes.rsae
+            RsaForm.Pss => schemes.pss_any
+            RsaForm.PssFixed { hash: HashAlg.Sha256 } => if schemes.pss_256 { Option.Some(SigScheme.RsaPssPssSha256) } else { Option.None }
+            RsaForm.PssFixed { hash: HashAlg.Sha384 } => if schemes.pss_384 { Option.Some(SigScheme.RsaPssPssSha384) } else { Option.None }
+            RsaForm.PssFixed { hash: HashAlg.Sha512 } => if schemes.pss_512 { Option.Some(SigScheme.RsaPssPssSha512) } else { Option.None }
+        }
     }
 }
 
@@ -252,7 +276,7 @@ priv fn srv_choose_identity_scheme(cfg: SharedServerConfig, src: [u8], sni: Opti
                     if pattern.starts_with("*.") != wildcard { continue }
                     if !dns_name_matches(pattern, name) { continue }
                     matched = true
-                    if srv_pick_scheme(cfg.identities[i].key.kind, schemes) is .Some(scheme) {
+                    if srv_pick_scheme(cfg.identities[i].key.kind, cfg.identities[i].key.form, schemes) is .Some(scheme) {
                         return (i, scheme, true)
                     }
                 }
@@ -260,13 +284,13 @@ priv fn srv_choose_identity_scheme(cfg: SharedServerConfig, src: [u8], sni: Opti
         }
         if matched { fail RuleBroken { rule: Rule.NoCommonSignature } }
         let fallback: u64 = cfg.fallback ?? fail RuleBroken { rule: Rule.UnrecognizedName }
-        if srv_pick_scheme(cfg.identities[fallback].key.kind, schemes) is .Some(scheme) {
+        if srv_pick_scheme(cfg.identities[fallback].key.kind, cfg.identities[fallback].key.form, schemes) is .Some(scheme) {
             return (fallback, scheme, false)
         }
         fail RuleBroken { rule: Rule.NoCommonSignature }
     }
     let selected: u64 = cfg.fallback ?? 0
-    if srv_pick_scheme(cfg.identities[selected].key.kind, schemes) is .Some(scheme) {
+    if srv_pick_scheme(cfg.identities[selected].key.kind, cfg.identities[selected].key.form, schemes) is .Some(scheme) {
         return (selected, scheme, false)
     }
     fail RuleBroken { rule: Rule.NoCommonSignature }
@@ -377,6 +401,7 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
     let r: HsReader = hs_body(msg)
     let legacy_version: u16 = hs_u16(mut r, msg)?
     let _random: u64 = hs_take(mut r, 32)?
+    let client_random: [u8; 32] = array32(msg[6..38])
     let session: HsReader = hs_vec(mut r, msg, 1)?
     if hs_left(session) > 32 { fail RuleBroken { rule: Rule.Decode } }
     let suites: HsReader = hs_vec(mut r, msg, 2)?
@@ -524,9 +549,13 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
     }
     let (identity, scheme, sni_matched) = srv_choose_identity_scheme(cfg, msg, sni, schemes)?
     let alpn = srv_choose_alpn(cfg, msg, alpn_offer)?
+    let sni_name: Option<str> = match sni {
+        .Some(span) => Option.Some(std.text.from_utf8_lossy(msg[span.at..span.end])),
+        .None => Option.None,
+    }
     ServerClientHello {
-        session_id: session, suite, group, share,
-        fingerprint, psk_fingerprint, identity, scheme, sni_matched, alpn, early_data,
+        session_id: session, client_random, suite, group, share,
+        fingerprint, psk_fingerprint, identity, scheme, sni_matched, sni_name, alpn, early_data,
     }
 }
 
@@ -618,7 +647,7 @@ priv fn srv_push_certificate_verify_signed(cfg: SharedServerConfig, identity: u6
     push_be16(mut out, scheme.code())
     let sig: u64 = hs_open_len(mut out, 2)
     let ok: bool = try {
-        sign_scheme_raw_into(cfg.identities[identity].key.kind, cfg.identities[identity].key.secret.view_of(), scheme, signed, seed, mut out)?
+        sign_scheme_raw_into(cfg.identities[identity].key.kind, cfg.identities[identity].key.form, cfg.identities[identity].key.secret.view_of(), scheme, signed, seed, mut out)?
         out.len() - sig <= 0xffff && out.len() - body <= 0xffffff
     } catch {
         BadSignature {} => false
