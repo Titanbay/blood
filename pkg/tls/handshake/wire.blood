@@ -101,21 +101,24 @@ priv enum HsRead {
     Stop { error: Error }
 }
 
-/// Writes the first ClientHello, with a share for the first of `cfg.groups` (`GROUPS[0]` when none
-/// is configured), as one record. Refuses an invalid configuration (`hs_cfg_valid`) before writing
-/// anything to `tx`, wiping `plan`'s seed.
+/// Writes the first ClientHello with shares for `hs_initial_groups(plan.cfg)` (a dual-share PQ
+/// hybrid hello when the first group's classical fallback is also listed), as one record. Refuses
+/// an invalid configuration (`hs_cfg_valid`) before writing anything to `tx`, wiping `plan`'s seed.
 priv fn hs_start(move plan: HelloPlan, mut tx: std.bytes.Bytes) -> HelloSent fails { Error } {
-    let first: Group = if plan.cfg.groups.len() > 0 { plan.cfg.groups[0] } else { GROUPS[0] }
-    if !hs_cfg_valid(plan.cfg, first) {
+    let (init_groups, group_count) = hs_initial_groups(plan.cfg)
+    let active: [Group] = init_groups[0..group_count.to_u64()]
+    if !hs_cfg_valid(plan.cfg, active) {
         hs_wipe_plan(mut plan)
         hs_end_plan(move plan)
         fail Error.Protocol { rule: Rule.IllegalParameter, at: Phase.ClientHello }
     }
-    let transcript = std.bytes.Bytes.with_capacity(384)
-    client_hello(plan, first, "", mut transcript)
+    let total_shares_len: u64 = 0
+    for i in 0..group_count.to_u64() { total_shares_len += 4 + init_groups[i].client_share_len() }
+    let transcript = std.bytes.Bytes.with_capacity(384 + total_shares_len)
+    client_hello(plan, active, "", mut transcript)
     let client_random: [u8; 32] = array32(transcript.view_of()[6..38])
     push_plain_record(RecordKind.Handshake, HS_FIRST_RECORD_VERSION, transcript.view_of(), mut tx)
-    HelloSent { plan, group: first, client_random, transcript, retry: Option.None, inbox: std.bytes.Bytes.new(), ccs_sent: false, idle: 0 }
+    HelloSent { plan, groups: init_groups, group_count, client_random, transcript, retry: Option.None, inbox: std.bytes.Bytes.new(), ccs_sent: false, idle: 0 }
 }
 
 /// A ServerHello or HelloRetryRequest that parsed and passed the checks the two share (§4.1.3).
@@ -224,11 +227,16 @@ priv fn hs_retry(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRead
             // KeyShareHelloRetryRequest: the selected group and nothing else (§4.2.8).
             if hs_left(body) != 2 { fail RuleBroken { rule: Rule.Decode } }
             let asked: Group = Group.from_code(be16(msg, body.at)) ?? fail RuleBroken { rule: Rule.IllegalParameter }
-            // A group `cfg` does not offer, or the one this hello already shares, changes nothing (§4.1.4).
-            if asked == st.group || !hs_group_offered(st.plan.cfg, asked) { fail RuleBroken { rule: Rule.IllegalParameter } }
+            // A group `cfg` does not offer, or any group this hello already sent a share for,
+            // changes nothing in a useful way (§4.1.4).
+            let already_sent: bool = false
+            for i in 0..st.group_count.to_u64() {
+                if st.groups[i] == asked { already_sent = true }
+            }
+            if already_sent || !hs_group_offered(st.plan.cfg, asked) { fail RuleBroken { rule: Rule.IllegalParameter } }
             asked
         }
-        .None => st.group
+        .None => st.groups[0]
     }
     let cookie: HsReader = match cookie_ext {
         .Some(body) => {
@@ -244,21 +252,27 @@ priv fn hs_retry(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRead
     if key_share is .None && cookie_ext is .None { fail RuleBroken { rule: Rule.IllegalParameter } }
     // The server waits for the second ClientHello: nothing of its own can follow the request.
     if trailing { fail RuleBroken { rule: Rule.UnexpectedMessage } }
-    // The second ClientHello is the first with its share changed and the cookie added (§4.1.2).
-    // One that has no room for them cannot be written, so the request is refused here, where
-    // `client_hello` would trap: the transcript is still the first ClientHello and nothing else.
+    // The second ClientHello replaces all first-hello shares with the one requested group and
+    // adds the cookie (§4.1.2). One that has no room for them cannot be written, so the request
+    // is refused here, where `client_hello` would trap: the transcript is still the first
+    // ClientHello and nothing else.
+    let old_entries_len: u64 = 0
+    for i in 0..st.group_count.to_u64() { old_entries_len += 4 + st.groups[i].client_share_len() }
+    let new_entry_len: u64 = 4 + group.client_share_len()
     let cookie_ext_len: u64 = if hs_left(cookie) > 0 { 6 + hs_left(cookie) } else { 0 }
-    let room: u64 = st.group.share_len() + hs_hello_room(st.transcript.view_of())?
-    if group.share_len() + cookie_ext_len > room { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let room: u64 = old_entries_len + hs_hello_room(st.transcript.view_of())?
+    if new_entry_len + cookie_ext_len > room { fail RuleBroken { rule: Rule.IllegalParameter } }
     hs_retry_prefix(suite.hash(), mut st.transcript, msg)
     let ch2_mark: u64 = st.transcript.len()
-    client_hello(st.plan, group, msg[cookie.at..cookie.end], mut st.transcript)
+    let only: [Group; 1] = [group]
+    client_hello(st.plan, only, msg[cookie.at..cookie.end], mut st.transcript)
     if !st.ccs_sent {
         push_dummy_ccs(mut tx)
         st.ccs_sent = true
     }
     push_plain_record(RecordKind.Handshake, HS_LEGACY_VERSION, st.transcript.view_of()[ch2_mark..st.transcript.len()], mut tx)
-    st.group = group
+    st.groups = [group, group]
+    st.group_count = 1
     st.retry = Option.Some(suite)
 }
 
@@ -271,15 +285,17 @@ priv fn hs_accept(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRea
     let code: u16 = hs_u16(mut entry, msg)?
     let share: HsReader = hs_vec(mut entry, msg, 2)?
     hs_done(entry)?
-    if code != st.group.code() { fail RuleBroken { rule: Rule.IllegalParameter } }
+    let selected: Option<Group> = Option.None
+    for i in 0..st.group_count.to_u64() {
+        if st.groups[i].code() == code { selected = Option.Some(st.groups[i]) }
+    }
+    let selected_group: Group = selected ?? fail RuleBroken { rule: Rule.IllegalParameter }
     if st.retry is .Some(chosen) && chosen != suite { fail RuleBroken { rule: Rule.IllegalParameter } }
     // The keys change after ServerHello, so nothing may follow it in its record (§5.1).
     if trailing { fail RuleBroken { rule: Rule.KeyBoundary } }
-    let scalar: [u8; 66] = [0; 66]
-    hs_private_into(st.plan.seed, st.group, .Client, mut scalar)
     let shared = SharedSecret.from_slice([])
     try {
-        hs_shared_into(mut scalar, st.group, msg[share.at..share.end], mut shared)?
+        hs_client_finish_kex(st.plan.seed, selected_group, msg[share.at..share.end], mut shared)?
     } catch {
         err => {
             shared.wipe()
@@ -292,6 +308,9 @@ priv fn hs_accept(mut st: HelloSent, suite: CipherSuite, key_share: Option<HsRea
     let schedule = KeySchedule.early(suite.hash())
     hs_enter_handshake_shared(mut schedule, mut shared)
     shared.wipe()
+    // Record the exact negotiated group for Flight.group and PeerInfo.group.
+    st.groups = [selected_group, selected_group]
+    st.group_count = 1
     HsKeyed { suite, schedule }
 }
 
@@ -400,7 +419,8 @@ priv fn hs_hello_record(mut st: HelloSent, rx: [u8], mut tx: std.bytes.Bytes) ->
 /// secrets and their keys, over ClientHello..ServerHello (§7.1, §7.3).
 priv fn hs_flight(move st: HelloSent, move keyed: HsKeyed) -> Flight {
     hs_wipe_sent(mut st)
-    let HelloSent { plan, group, client_random, transcript: sent, retry, ccs_sent, .. } = st
+    let HelloSent { plan, groups, client_random, transcript: sent, retry, ccs_sent, .. } = st
+    let group: Group = groups[0]
     defer sent.zeroize()
     let HelloPlan { cfg, now, .. } = plan
     let HsKeyed { suite, schedule } = keyed

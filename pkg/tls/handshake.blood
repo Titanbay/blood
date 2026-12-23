@@ -19,8 +19,11 @@ priv struct HelloPlan {
 /// A ClientHello that is out and unanswered.
 priv struct HelloSent {
     priv plan: HelloPlan
-    /// The group the hello carries its one share for.
-    priv group: Group
+    /// The groups the hello carries key shares for, in wire order: one for a single-share hello
+    /// (including CH2 after HRR), two for a dual-share PQ hybrid ClientHello.
+    priv groups: [Group; 2]
+    /// How many entries of `groups` are live (`1` or `2`). Unused slots repeat `groups[0]`.
+    priv group_count: u8
     /// ClientHello.random, captured from the first ClientHello and preserved across a
     /// HelloRetryRequest for NSS key log lines.
     priv client_random: [u8; 32] = [0; 32]
@@ -385,11 +388,39 @@ priv fn seed_bytes(seed: [u8; 32], label: str) -> [u8; 32] {
     out
 }
 
+/// Writes `prefix` followed by the decimal digits of `n` into the stack buffer `out` and answers
+/// its length (`prefix` is at most 12 bytes, so every realistic retry index fits in 24 bytes).
+priv fn hs_private_label(prefix: str, n: u64, mut out: [u8; 24]) -> u64 {
+    let plen: u64 = prefix.len
+    for i: u64 in 0..plen { out[i] = prefix.byte(i) }
+    let digits: [u8; 20] = [0; 20]
+    let count: u64 = 0
+    let v: u64 = n
+    if v == 0 {
+        digits[0] = 48u8
+        count = 1
+    } else {
+        while v > 0 {
+            digits[count] = 48u8 + (v % 10u64).to_u8()
+            count += 1
+            v = v / 10u64
+        }
+    }
+    assert plen + count <= 24
+    let k: u64 = 0
+    while k < count {
+        out[plen + k] = digits[count - 1 - k]
+        k += 1
+    }
+    plen + count
+}
+
 /// Writes the ephemeral X25519 (32B), P-256 (32B), P-384 (48B), or P-521 (66B) private scalar
 /// directly into the prefix of the caller's 66-byte `out` slot (zeroing unused tail bytes; the
 /// caller wipes `out`), avoiding unwiped return-slot or loop-local copies. Both roles use the
 /// same rejection sampling for P-256, P-384, and P-521 with distinct labels, zeroizing rejected
-/// candidates in place. The client can derive its scalar again on receipt of ServerHello.
+/// candidates in place. A PQ or hybrid group's ML-KEM key material comes from its own label and
+/// leaves `out` zeroed. Zero heap allocations: labels are built in a stack `[u8; 24]`.
 priv fn hs_private_into(seed: [u8; 32], group: Group, role: ConnectionRole, mut out: [u8; 66]) {
     zeroize_bytes(mut out)
     match group {
@@ -397,9 +428,11 @@ priv fn hs_private_into(seed: [u8; 32], group: Group, role: ConnectionRole, mut 
         .Secp256r1 => {
             let tmp: [u8; 32] = [0; 32]
             defer zeroize_bytes(mut tmp)
+            let label: [u8; 24] = [0; 24]
+            let base: str = if role is .Client { "p256 " } else { "server p256 " }
             loop (i: u64 = 0) {
-                let label = if role is .Client { "p256 $i" } else { "server p256 $i" }
-                hkdf_expand(HashAlg.Sha256, seed, label, mut out[0..32])
+                let n: u64 = hs_private_label(base, i, mut label)
+                hkdf_expand(HashAlg.Sha256, seed, label[0..n], mut out[0..32])
                 copy_array_exact(mut tmp, out[0..32])
                 if p256_scalar_valid(tmp) { break }
                 zeroize_bytes(mut out[0..32])
@@ -409,9 +442,11 @@ priv fn hs_private_into(seed: [u8; 32], group: Group, role: ConnectionRole, mut 
         .Secp384r1 => {
             let tmp: [u8; 48] = [0; 48]
             defer zeroize_bytes(mut tmp)
+            let label: [u8; 24] = [0; 24]
+            let base: str = if role is .Client { "p384 " } else { "server p384 " }
             loop (i: u64 = 0) {
-                let label = if role is .Client { "p384 $i" } else { "server p384 $i" }
-                hkdf_expand(HashAlg.Sha256, seed, label, mut out[0..48])
+                let n: u64 = hs_private_label(base, i, mut label)
+                hkdf_expand(HashAlg.Sha256, seed, label[0..n], mut out[0..48])
                 copy_array_exact(mut tmp, out[0..48])
                 if p384_scalar_valid(tmp) { break }
                 zeroize_bytes(mut out[0..48])
@@ -421,9 +456,11 @@ priv fn hs_private_into(seed: [u8; 32], group: Group, role: ConnectionRole, mut 
         .Secp521r1 => {
             let tmp: [u8; 66] = [0; 66]
             defer zeroize_bytes(mut tmp)
+            let label: [u8; 24] = [0; 24]
+            let base: str = if role is .Client { "p521 " } else { "server p521 " }
             loop (i: u64 = 0) {
-                let label = if role is .Client { "p521 $i" } else { "server p521 $i" }
-                hkdf_expand(HashAlg.Sha256, seed, label, mut out[0..66])
+                let n: u64 = hs_private_label(base, i, mut label)
+                hkdf_expand(HashAlg.Sha256, seed, label[0..n], mut out[0..66])
                 out[0] = out[0] & 0x01u8
                 copy_array_exact(mut tmp, out[0..66])
                 if p521_scalar_valid(tmp) { break }
@@ -431,10 +468,12 @@ priv fn hs_private_into(seed: [u8; 32], group: Group, role: ConnectionRole, mut 
                 continue(i + 1)
             }
         }
+        .X25519MLKEM768 | .SecP256r1MLKEM768 | .SecP384r1MLKEM1024 | .MLKEM1024 => ()
     }
 }
 
-/// Writes the public key_exchange (§4.2.8.2) into `out` and returns its length (32, 65, 97, or 133).
+/// Writes a classical public key_exchange (§4.2.8.2) into `out` and returns its length (32, 65,
+/// 97, or 133). PQ and hybrid groups write no classical-only share here and answer 0.
 priv fn hs_share_into(k: [u8; 66], group: Group, mut out: [u8; 133]) -> u64 {
     match group {
         .X25519 => {
@@ -466,6 +505,7 @@ priv fn hs_share_into(k: [u8; 66], group: Group, mut out: [u8; 133]) -> u64 {
             p521_public_into(tmp, mut out[0..133])
             133u64
         }
+        .X25519MLKEM768 | .SecP256r1MLKEM768 | .SecP384r1MLKEM1024 | .MLKEM1024 => 0u64
     }
 }
 
@@ -476,11 +516,12 @@ priv fn hs_push_share(k: [u8; 66], group: Group, mut out: std.bytes.Bytes) {
     out.push_bytes(buf[0..n])
 }
 
-/// Check the peer's share (§7.4), write the secret directly into `out`, and retire the scalar
-/// in the caller's slot on both exits. `out` is wiped on every failure path.
+/// Check the peer's classical share (§7.4), write the secret directly into `out`, and retire the
+/// scalar in the caller's slot on both exits. `out` is wiped on every failure path. PQ and hybrid
+/// groups refuse here: they use `hs_server_respond` / `hs_client_finish_kex`.
 priv fn hs_shared_into(mut k: [u8; 66], group: Group, peer: [u8], mut out: SharedSecret) fails { RuleBroken } {
     defer zeroize_bytes(mut k)
-    if peer.len != group.share_len() {
+    if peer.len != group.client_share_len() {
         out.zeroize()
         fail RuleBroken { rule: .BadKeyShare }
     }
@@ -558,18 +599,411 @@ priv fn hs_shared_into(mut k: [u8; 66], group: Group, peer: [u8], mut out: Share
                 secret.zeroize()
                 secret.wipe()
             }
+            .X25519MLKEM768 | .SecP256r1MLKEM768 | .SecP384r1MLKEM1024 | .MLKEM1024 => {
+                out.zeroize()
+                fail RuleBroken { rule: .BadKeyShare }
+            }
         }
     } catch {
         BadKeyShare { .. } => {
             out.zeroize()
             fail RuleBroken { rule: .BadKeyShare }
         }
+        RuleBroken { rule } => {
+            out.zeroize()
+            fail RuleBroken { rule }
+        }
     }
 }
 
-/// Appends the ClientHello handshake message (§4.1.2), header included, with a share for `group`
-/// and, in a second hello, the `cookie` a HelloRetryRequest carried (empty for none). The bytes
-/// are fixed by the plan, so both hellos agree in everything else, as §4.1.2 requires:
+/// The one or two groups the first ClientHello carries shares for: `cfg.groups[0]` (or
+/// `GROUPS[0]` when none is configured) and, when its classical fallback is also listed, that
+/// fallback's group. The second slot repeats the first when only one share is sent.
+priv fn hs_initial_groups(cfg: ClientHandshakeConfig) -> ([Group; 2], u8) {
+    let listed: [Group] = if cfg.groups.len() == 0 { GROUPS } else { cfg.groups }
+    let first: Group = listed[0]
+    match first.classical_fallback() {
+        .Some(fb) => {
+            for g in listed {
+                if g == fb { return ([first, fb], 2u8) }
+            }
+            ([first, first], 1u8)
+        }
+        .None => ([first, first], 1u8)
+    }
+}
+
+/// Writes `first || second` into `out` after zeroizing it, setting `out.len`.
+priv fn hs_shared_parts(mut out: SharedSecret, first: [u8], second: [u8])
+    requires first.len + second.len <= 80 {
+    out.zeroize()
+    let _ = std.slice.copy_bytes(mut out.bytes[0..first.len], first)
+    if second.len > 0 {
+        let _ = std.slice.copy_bytes(mut out.bytes[first.len..first.len + second.len], second)
+    }
+    out.len = (first.len + second.len).to_u8()
+}
+
+/// Appends the client KeyShareEntry `key_exchange` bytes (§4.2.8.2) for `group` from `seed`:
+/// a classical public key, a hybrid classical share plus ML-KEM encapsulation key, or a bare
+/// ML-KEM-1024 encapsulation key. Out of line so the expanded decapsulation keys stay in its
+/// own stack frame; seeds, scalars, and decapsulation keys are zeroized before returning.
+@inline(never)
+priv fn hs_push_client_share(seed: [u8; 32], group: Group, mut out: std.bytes.Bytes) {
+    match group {
+        .X25519 => {
+            let scalar: [u8; 66] = [0; 66]
+            defer zeroize_bytes(mut scalar)
+            hs_private_into(seed, .X25519, .Client, mut scalar)
+            let pub_buf: [u8; 133] = [0; 133]
+            let n: u64 = hs_share_into(scalar, .X25519, mut pub_buf)
+            out.push_bytes(pub_buf[0..n])
+        }
+        .Secp256r1 => {
+            let scalar: [u8; 66] = [0; 66]
+            defer zeroize_bytes(mut scalar)
+            hs_private_into(seed, .Secp256r1, .Client, mut scalar)
+            let pub_buf: [u8; 133] = [0; 133]
+            let n: u64 = hs_share_into(scalar, .Secp256r1, mut pub_buf)
+            out.push_bytes(pub_buf[0..n])
+        }
+        .Secp384r1 => {
+            let scalar: [u8; 66] = [0; 66]
+            defer zeroize_bytes(mut scalar)
+            hs_private_into(seed, .Secp384r1, .Client, mut scalar)
+            let pub_buf: [u8; 133] = [0; 133]
+            let n: u64 = hs_share_into(scalar, .Secp384r1, mut pub_buf)
+            out.push_bytes(pub_buf[0..n])
+        }
+        .Secp521r1 => {
+            let scalar: [u8; 66] = [0; 66]
+            defer zeroize_bytes(mut scalar)
+            hs_private_into(seed, .Secp521r1, .Client, mut scalar)
+            let pub_buf: [u8; 133] = [0; 133]
+            let n: u64 = hs_share_into(scalar, .Secp521r1, mut pub_buf)
+            out.push_bytes(pub_buf[0..n])
+        }
+        .X25519MLKEM768 => {
+            let mlkem_seed: [u8; 64] = [0; 64]
+            defer zeroize_bytes(mut mlkem_seed)
+            hkdf_expand(HashAlg.Sha256, seed, "mlkem768-seed", mut mlkem_seed)
+            let ek: [u8; 1184] = [0; 1184]
+            let dk: [u8; 2400] = [0; 2400]
+            defer zeroize_bytes(mut dk)
+            std.crypto.mlkem768_keygen_from_seed_into(mlkem_seed, mut ek, mut dk)
+            out.push_bytes(ek)
+            let scalar: [u8; 66] = [0; 66]
+            defer zeroize_bytes(mut scalar)
+            hs_private_into(seed, .X25519, .Client, mut scalar)
+            let pub_buf: [u8; 133] = [0; 133]
+            let n: u64 = hs_share_into(scalar, .X25519, mut pub_buf)
+            out.push_bytes(pub_buf[0..n])
+        }
+        .SecP256r1MLKEM768 => {
+            let scalar: [u8; 66] = [0; 66]
+            defer zeroize_bytes(mut scalar)
+            hs_private_into(seed, .Secp256r1, .Client, mut scalar)
+            let pub_buf: [u8; 133] = [0; 133]
+            let n: u64 = hs_share_into(scalar, .Secp256r1, mut pub_buf)
+            out.push_bytes(pub_buf[0..n])
+            let mlkem_seed: [u8; 64] = [0; 64]
+            defer zeroize_bytes(mut mlkem_seed)
+            hkdf_expand(HashAlg.Sha256, seed, "mlkem768-seed", mut mlkem_seed)
+            let ek: [u8; 1184] = [0; 1184]
+            let dk: [u8; 2400] = [0; 2400]
+            defer zeroize_bytes(mut dk)
+            std.crypto.mlkem768_keygen_from_seed_into(mlkem_seed, mut ek, mut dk)
+            out.push_bytes(ek)
+        }
+        .SecP384r1MLKEM1024 => {
+            let scalar: [u8; 66] = [0; 66]
+            defer zeroize_bytes(mut scalar)
+            hs_private_into(seed, .Secp384r1, .Client, mut scalar)
+            let pub_buf: [u8; 133] = [0; 133]
+            let n: u64 = hs_share_into(scalar, .Secp384r1, mut pub_buf)
+            out.push_bytes(pub_buf[0..n])
+            let mlkem_seed: [u8; 64] = [0; 64]
+            defer zeroize_bytes(mut mlkem_seed)
+            hkdf_expand(HashAlg.Sha256, seed, "mlkem1024-seed", mut mlkem_seed)
+            let ek: [u8; 1568] = [0; 1568]
+            let dk: [u8; 3168] = [0; 3168]
+            defer zeroize_bytes(mut dk)
+            std.crypto.mlkem1024_keygen_from_seed_into(mlkem_seed, mut ek, mut dk)
+            out.push_bytes(ek)
+        }
+        .MLKEM1024 => {
+            let mlkem_seed: [u8; 64] = [0; 64]
+            defer zeroize_bytes(mut mlkem_seed)
+            hkdf_expand(HashAlg.Sha256, seed, "mlkem1024-seed", mut mlkem_seed)
+            let ek: [u8; 1568] = [0; 1568]
+            let dk: [u8; 3168] = [0; 3168]
+            defer zeroize_bytes(mut dk)
+            std.crypto.mlkem1024_keygen_from_seed_into(mlkem_seed, mut ek, mut dk)
+            out.push_bytes(ek)
+        }
+    }
+}
+
+/// Answers a client's `client_share` for `group` from the server `seed`: writes the server
+/// KeyShareEntry body into `server_share` and the ordered (EC)DHE or PQ hybrid input keying
+/// material into `shared`. On any failure `server_share` is cleared and `shared` is zeroized.
+/// Hybrid IKM order is ML-KEM first for X25519MLKEM768 and ECDH first for the P-256/P-384
+/// hybrids. Out of line so ML-KEM ciphertext and shared-secret stacks stay off the caller frame.
+@inline(never)
+priv fn hs_server_respond(seed: [u8; 32], group: Group, client_share: [u8], mut server_share: std.bytes.Bytes, mut shared: SharedSecret) fails { RuleBroken } {
+    try {
+        if client_share.len != group.client_share_len() { fail RuleBroken { rule: .BadKeyShare } }
+        match group {
+            .X25519 => {
+                let scalar: [u8; 66] = [0; 66]
+                defer zeroize_bytes(mut scalar)
+                hs_private_into(seed, .X25519, .Server, mut scalar)
+                let pub_buf: [u8; 133] = [0; 133]
+                let n: u64 = hs_share_into(scalar, .X25519, mut pub_buf)
+                hs_shared_into(mut scalar, .X25519, client_share, mut shared)?
+                server_share.push_bytes(pub_buf[0..n])
+            }
+            .Secp256r1 => {
+                let scalar: [u8; 66] = [0; 66]
+                defer zeroize_bytes(mut scalar)
+                hs_private_into(seed, .Secp256r1, .Server, mut scalar)
+                let pub_buf: [u8; 133] = [0; 133]
+                let n: u64 = hs_share_into(scalar, .Secp256r1, mut pub_buf)
+                hs_shared_into(mut scalar, .Secp256r1, client_share, mut shared)?
+                server_share.push_bytes(pub_buf[0..n])
+            }
+            .Secp384r1 => {
+                let scalar: [u8; 66] = [0; 66]
+                defer zeroize_bytes(mut scalar)
+                hs_private_into(seed, .Secp384r1, .Server, mut scalar)
+                let pub_buf: [u8; 133] = [0; 133]
+                let n: u64 = hs_share_into(scalar, .Secp384r1, mut pub_buf)
+                hs_shared_into(mut scalar, .Secp384r1, client_share, mut shared)?
+                server_share.push_bytes(pub_buf[0..n])
+            }
+            .Secp521r1 => {
+                let scalar: [u8; 66] = [0; 66]
+                defer zeroize_bytes(mut scalar)
+                hs_private_into(seed, .Secp521r1, .Server, mut scalar)
+                let pub_buf: [u8; 133] = [0; 133]
+                let n: u64 = hs_share_into(scalar, .Secp521r1, mut pub_buf)
+                hs_shared_into(mut scalar, .Secp521r1, client_share, mut shared)?
+                server_share.push_bytes(pub_buf[0..n])
+            }
+            .X25519MLKEM768 => {
+                let m: [u8; 32] = [0; 32]
+                defer zeroize_bytes(mut m)
+                hkdf_expand(HashAlg.Sha256, seed, "mlkem768-encaps", mut m)
+                let mlkem_ss: [u8; 32] = [0; 32]
+                defer zeroize_bytes(mut mlkem_ss)
+                let ct: [u8; 1088] = [0; 1088]
+                try {
+                    std.crypto.mlkem768_encaps_deterministic_into(client_share[0..1184], m, mut ct, mut mlkem_ss)?
+                } catch {
+                    _ => fail RuleBroken { rule: .BadKeyShare }
+                }
+                let scalar: [u8; 66] = [0; 66]
+                defer zeroize_bytes(mut scalar)
+                hs_private_into(seed, .X25519, .Server, mut scalar)
+                let pub_buf: [u8; 133] = [0; 133]
+                let pub_len: u64 = hs_share_into(scalar, .X25519, mut pub_buf)
+                let ecdh = SharedSecret.from_slice([])
+                defer ecdh.wipe()
+                hs_shared_into(mut scalar, .X25519, client_share[1184..1216], mut ecdh)?
+                server_share.push_bytes(ct)
+                server_share.push_bytes(pub_buf[0..pub_len])
+                hs_shared_parts(mut shared, mlkem_ss, ecdh.slice())
+            }
+            .SecP256r1MLKEM768 => {
+                let m: [u8; 32] = [0; 32]
+                defer zeroize_bytes(mut m)
+                hkdf_expand(HashAlg.Sha256, seed, "mlkem768-encaps", mut m)
+                let mlkem_ss: [u8; 32] = [0; 32]
+                defer zeroize_bytes(mut mlkem_ss)
+                let ct: [u8; 1088] = [0; 1088]
+                try {
+                    std.crypto.mlkem768_encaps_deterministic_into(client_share[65..1249], m, mut ct, mut mlkem_ss)?
+                } catch {
+                    _ => fail RuleBroken { rule: .BadKeyShare }
+                }
+                let scalar: [u8; 66] = [0; 66]
+                defer zeroize_bytes(mut scalar)
+                hs_private_into(seed, .Secp256r1, .Server, mut scalar)
+                let pub_buf: [u8; 133] = [0; 133]
+                let pub_len: u64 = hs_share_into(scalar, .Secp256r1, mut pub_buf)
+                let ecdh = SharedSecret.from_slice([])
+                defer ecdh.wipe()
+                hs_shared_into(mut scalar, .Secp256r1, client_share[0..65], mut ecdh)?
+                server_share.push_bytes(pub_buf[0..pub_len])
+                server_share.push_bytes(ct)
+                hs_shared_parts(mut shared, ecdh.slice(), mlkem_ss)
+            }
+            .SecP384r1MLKEM1024 => {
+                let m: [u8; 32] = [0; 32]
+                defer zeroize_bytes(mut m)
+                hkdf_expand(HashAlg.Sha256, seed, "mlkem1024-encaps", mut m)
+                let mlkem_ss: [u8; 32] = [0; 32]
+                defer zeroize_bytes(mut mlkem_ss)
+                let ct: [u8; 1568] = [0; 1568]
+                try {
+                    std.crypto.mlkem1024_encaps_deterministic_into(client_share[97..1665], m, mut ct, mut mlkem_ss)?
+                } catch {
+                    _ => fail RuleBroken { rule: .BadKeyShare }
+                }
+                let scalar: [u8; 66] = [0; 66]
+                defer zeroize_bytes(mut scalar)
+                hs_private_into(seed, .Secp384r1, .Server, mut scalar)
+                let pub_buf: [u8; 133] = [0; 133]
+                let pub_len: u64 = hs_share_into(scalar, .Secp384r1, mut pub_buf)
+                let ecdh = SharedSecret.from_slice([])
+                defer ecdh.wipe()
+                hs_shared_into(mut scalar, .Secp384r1, client_share[0..97], mut ecdh)?
+                server_share.push_bytes(pub_buf[0..pub_len])
+                server_share.push_bytes(ct)
+                hs_shared_parts(mut shared, ecdh.slice(), mlkem_ss)
+            }
+            .MLKEM1024 => {
+                let m: [u8; 32] = [0; 32]
+                defer zeroize_bytes(mut m)
+                hkdf_expand(HashAlg.Sha256, seed, "mlkem1024-encaps", mut m)
+                let mlkem_ss: [u8; 32] = [0; 32]
+                defer zeroize_bytes(mut mlkem_ss)
+                let ct: [u8; 1568] = [0; 1568]
+                try {
+                    std.crypto.mlkem1024_encaps_deterministic_into(client_share, m, mut ct, mut mlkem_ss)?
+                } catch {
+                    _ => fail RuleBroken { rule: .BadKeyShare }
+                }
+                server_share.push_bytes(ct)
+                hs_shared_parts(mut shared, mlkem_ss, [])
+            }
+        }
+    } catch {
+        err => {
+            server_share.clear()
+            shared.zeroize()
+            fail err
+        }
+    }
+}
+
+/// Consumes the server's `server_share` for `group` with the client `seed`: writes the client's
+/// ordered (EC)DHE or PQ hybrid input keying material into `shared`. On any failure `shared` is
+/// zeroized. Zero heap allocations: ML-KEM decapsulation re-expands the keypair from the seed on
+/// the stack and all seeds, scalars, and intermediate secrets are zeroized before returning.
+@inline(never)
+@budget(max_heap_allocs: 0)
+priv fn hs_client_finish_kex(seed: [u8; 32], group: Group, server_share: [u8], mut shared: SharedSecret) fails { RuleBroken } {
+    try {
+        if server_share.len != group.server_share_len() { fail RuleBroken { rule: .BadKeyShare } }
+        match group {
+            .X25519 => {
+                let scalar: [u8; 66] = [0; 66]
+                defer zeroize_bytes(mut scalar)
+                hs_private_into(seed, .X25519, .Client, mut scalar)
+                hs_shared_into(mut scalar, .X25519, server_share, mut shared)?
+            }
+            .Secp256r1 => {
+                let scalar: [u8; 66] = [0; 66]
+                defer zeroize_bytes(mut scalar)
+                hs_private_into(seed, .Secp256r1, .Client, mut scalar)
+                hs_shared_into(mut scalar, .Secp256r1, server_share, mut shared)?
+            }
+            .Secp384r1 => {
+                let scalar: [u8; 66] = [0; 66]
+                defer zeroize_bytes(mut scalar)
+                hs_private_into(seed, .Secp384r1, .Client, mut scalar)
+                hs_shared_into(mut scalar, .Secp384r1, server_share, mut shared)?
+            }
+            .Secp521r1 => {
+                let scalar: [u8; 66] = [0; 66]
+                defer zeroize_bytes(mut scalar)
+                hs_private_into(seed, .Secp521r1, .Client, mut scalar)
+                hs_shared_into(mut scalar, .Secp521r1, server_share, mut shared)?
+            }
+            .X25519MLKEM768 => {
+                let mlkem_seed: [u8; 64] = [0; 64]
+                defer zeroize_bytes(mut mlkem_seed)
+                hkdf_expand(HashAlg.Sha256, seed, "mlkem768-seed", mut mlkem_seed)
+                let mlkem_ss: [u8; 32] = [0; 32]
+                defer zeroize_bytes(mut mlkem_ss)
+                try {
+                    std.crypto.mlkem768_decaps_from_seed_into(mlkem_seed, server_share[0..1088], mut mlkem_ss)?
+                } catch {
+                    _ => fail RuleBroken { rule: .BadKeyShare }
+                }
+                let scalar: [u8; 66] = [0; 66]
+                defer zeroize_bytes(mut scalar)
+                hs_private_into(seed, .X25519, .Client, mut scalar)
+                let ecdh = SharedSecret.from_slice([])
+                defer ecdh.wipe()
+                hs_shared_into(mut scalar, .X25519, server_share[1088..1120], mut ecdh)?
+                hs_shared_parts(mut shared, mlkem_ss, ecdh.slice())
+            }
+            .SecP256r1MLKEM768 => {
+                let mlkem_seed: [u8; 64] = [0; 64]
+                defer zeroize_bytes(mut mlkem_seed)
+                hkdf_expand(HashAlg.Sha256, seed, "mlkem768-seed", mut mlkem_seed)
+                let mlkem_ss: [u8; 32] = [0; 32]
+                defer zeroize_bytes(mut mlkem_ss)
+                try {
+                    std.crypto.mlkem768_decaps_from_seed_into(mlkem_seed, server_share[65..1153], mut mlkem_ss)?
+                } catch {
+                    _ => fail RuleBroken { rule: .BadKeyShare }
+                }
+                let scalar: [u8; 66] = [0; 66]
+                defer zeroize_bytes(mut scalar)
+                hs_private_into(seed, .Secp256r1, .Client, mut scalar)
+                let ecdh = SharedSecret.from_slice([])
+                defer ecdh.wipe()
+                hs_shared_into(mut scalar, .Secp256r1, server_share[0..65], mut ecdh)?
+                hs_shared_parts(mut shared, ecdh.slice(), mlkem_ss)
+            }
+            .SecP384r1MLKEM1024 => {
+                let mlkem_seed: [u8; 64] = [0; 64]
+                defer zeroize_bytes(mut mlkem_seed)
+                hkdf_expand(HashAlg.Sha256, seed, "mlkem1024-seed", mut mlkem_seed)
+                let mlkem_ss: [u8; 32] = [0; 32]
+                defer zeroize_bytes(mut mlkem_ss)
+                try {
+                    std.crypto.mlkem1024_decaps_from_seed_into(mlkem_seed, server_share[97..1665], mut mlkem_ss)?
+                } catch {
+                    _ => fail RuleBroken { rule: .BadKeyShare }
+                }
+                let scalar: [u8; 66] = [0; 66]
+                defer zeroize_bytes(mut scalar)
+                hs_private_into(seed, .Secp384r1, .Client, mut scalar)
+                let ecdh = SharedSecret.from_slice([])
+                defer ecdh.wipe()
+                hs_shared_into(mut scalar, .Secp384r1, server_share[0..97], mut ecdh)?
+                hs_shared_parts(mut shared, ecdh.slice(), mlkem_ss)
+            }
+            .MLKEM1024 => {
+                let mlkem_seed: [u8; 64] = [0; 64]
+                defer zeroize_bytes(mut mlkem_seed)
+                hkdf_expand(HashAlg.Sha256, seed, "mlkem1024-seed", mut mlkem_seed)
+                let mlkem_ss: [u8; 32] = [0; 32]
+                defer zeroize_bytes(mut mlkem_ss)
+                try {
+                    std.crypto.mlkem1024_decaps_from_seed_into(mlkem_seed, server_share, mut mlkem_ss)?
+                } catch {
+                    _ => fail RuleBroken { rule: .BadKeyShare }
+                }
+                hs_shared_parts(mut shared, mlkem_ss, [])
+            }
+        }
+    } catch {
+        err => {
+            shared.zeroize()
+            fail err
+        }
+    }
+}
+
+/// Appends the ClientHello handshake message (§4.1.2), header included, with key shares for
+/// every group in `groups` (in order) and, in a second hello, the `cookie` a HelloRetryRequest
+/// carried (empty for none). The bytes are fixed by the plan, so both hellos agree in
+/// everything else, as §4.1.2 requires:
 ///
 ///   01, uint24 length
 ///   legacy_version 03 03
@@ -583,13 +1017,13 @@ priv fn hs_shared_into(mut k: [u8; 66], group: Group, peer: [u8], mut out: Share
 ///     supported_groups (10): uint16 list length, `cfg.groups` in order (`GROUPS` when none)
 ///     signature_algorithms (13): uint16 list length, `cfg.sig_schemes` when non-empty else
 ///       `SIG_SCHEMES` in order, then `SIG_CERT_ONLY`
-///     key_share (51): uint16 list length, `group.code()`, uint16 length, the share:
-///       `x25519_public(seed_bytes(seed, "x25519"))`, `p256_public` of the P-256 scalar, or
-///       `p384_public` of the P-384 scalar
+///     key_share (51): uint16 list length, then each of `groups` as `group.code()`, uint16
+///       length, and its share: a classical public key, a hybrid classical public key plus
+///       ML-KEM encapsulation key in the group's wire order, or an ML-KEM-1024 encapsulation key
 ///     application_layer_protocol_negotiation (16), only when `cfg.alpn` is not empty:
 ///       uint16 list length, then each name led by its one-byte length (RFC 7301 §3.1)
 ///     cookie (44), only when `cookie` is not empty: uint16 length, `cookie` (§4.2.2)
-priv fn client_hello(plan: HelloPlan, group: Group, cookie: [u8], mut out: std.bytes.Bytes) {
+priv fn client_hello(plan: HelloPlan, groups: [Group], cookie: [u8], mut out: std.bytes.Bytes) {
     out.push_byte(HS_CLIENT_HELLO)
     let body: u64 = hs_open_len(mut out, 3)
     push_be16(mut out, HS_LEGACY_VERSION)
@@ -609,14 +1043,15 @@ priv fn client_hello(plan: HelloPlan, group: Group, cookie: [u8], mut out: std.b
     out.push_byte(1)
     out.push_byte(0)
     let exts: u64 = hs_open_len(mut out, 2)
-    hs_push_extensions(plan, group, cookie, mut out)
+    hs_push_extensions(plan, groups, cookie, mut out)
     hs_close_len(mut out, exts, 2)
     hs_close_len(mut out, body, 3)
 }
 
 /// Appends the extensions of a ClientHello in the order `client_hello` gives, each as its type, a
-/// 16-bit length and its body (§4.2).
-priv fn hs_push_extensions(plan: HelloPlan, group: Group, cookie: [u8], mut out: std.bytes.Bytes) {
+/// 16-bit length and its body (§4.2). A dual-share PQ hybrid hello reuses the first share's
+/// already-computed classical public key for its second entry, doing no extra scalar work.
+priv fn hs_push_extensions(plan: HelloPlan, share_groups: [Group], cookie: [u8], mut out: std.bytes.Bytes) {
     match plan.cfg.server_name {
         ServerName.Dns { name } => {
             let ext: u64 = hs_open_ext(mut out, HsExt.ServerName)
@@ -637,7 +1072,7 @@ priv fn hs_push_extensions(plan: HelloPlan, group: Group, cookie: [u8], mut out:
     push_be16(mut out, HS_TLS13)
     hs_close_len(mut out, offered, 1)
     hs_close_len(mut out, versions, 2)
-    let groups: u64 = hs_open_ext(mut out, HsExt.SupportedGroups)
+    let groups_ext: u64 = hs_open_ext(mut out, HsExt.SupportedGroups)
     let named: u64 = hs_open_len(mut out, 2)
     if plan.cfg.groups.len() == 0 {
         for g in GROUPS { push_be16(mut out, g.code()) }
@@ -645,7 +1080,7 @@ priv fn hs_push_extensions(plan: HelloPlan, group: Group, cookie: [u8], mut out:
         for g in plan.cfg.groups { push_be16(mut out, g.code()) }
     }
     hs_close_len(mut out, named, 2)
-    hs_close_len(mut out, groups, 2)
+    hs_close_len(mut out, groups_ext, 2)
     let sigs: u64 = hs_open_ext(mut out, HsExt.SignatureAlgorithms)
     let schemes: u64 = hs_open_len(mut out, 2)
     if plan.cfg.sig_schemes.len() == 0 {
@@ -658,13 +1093,43 @@ priv fn hs_push_extensions(plan: HelloPlan, group: Group, cookie: [u8], mut out:
     hs_close_len(mut out, sigs, 2)
     let key_share: u64 = hs_open_ext(mut out, HsExt.KeyShare)
     let shares: u64 = hs_open_len(mut out, 2)
-    push_be16(mut out, group.code())
-    let share: u64 = hs_open_len(mut out, 2)
-    let scalar: [u8; 66] = [0; 66]
-    hs_private_into(plan.seed, group, .Client, mut scalar)
-    hs_push_share(scalar, group, mut out)
-    zeroize_bytes(mut scalar)
-    hs_close_len(mut out, share, 2)
+    if share_groups.len > 0 {
+        push_be16(mut out, share_groups[0].code())
+        let share: u64 = hs_open_len(mut out, 2)
+        hs_push_client_share(plan.seed, share_groups[0], mut out)
+        hs_close_len(mut out, share, 2)
+        if share_groups.len > 1 {
+            let reuse: bool = match share_groups[0].classical_fallback() {
+                .Some(fb) => share_groups[1] == fb,
+                .None => false,
+            }
+            if reuse {
+                let pub_buf: [u8; 97] = [0; 97]
+                let off: u64 = match share_groups[0] {
+                    .X25519MLKEM768 => share + 1184u64,
+                    .SecP256r1MLKEM768 => share,
+                    .SecP384r1MLKEM1024 => share,
+                    _ => share,
+                }
+                let n: u64 = match share_groups[0] {
+                    .X25519MLKEM768 => 32u64,
+                    .SecP256r1MLKEM768 => 65u64,
+                    .SecP384r1MLKEM1024 => 97u64,
+                    _ => 0u64,
+                }
+                if n > 0 { copy_array_exact(mut pub_buf[0..n], out.view_of()[off..off + n]) }
+                push_be16(mut out, share_groups[1].code())
+                let share2: u64 = hs_open_len(mut out, 2)
+                out.push_bytes(pub_buf[0..n])
+                hs_close_len(mut out, share2, 2)
+            } else {
+                push_be16(mut out, share_groups[1].code())
+                let share2: u64 = hs_open_len(mut out, 2)
+                hs_push_client_share(plan.seed, share_groups[1], mut out)
+                hs_close_len(mut out, share2, 2)
+            }
+        }
+    }
     hs_close_len(mut out, shares, 2)
     hs_close_len(mut out, key_share, 2)
     if plan.cfg.alpn.len() > 0 {
@@ -703,11 +1168,12 @@ priv fn hs_group_offered(cfg: ClientHandshakeConfig, group: Group) -> bool {
     false
 }
 
-/// Whether `cfg` yields a valid ClientHello for `group`: a `ServerName.Dns` is a non-empty DNS
-/// host of at most 253 bytes with no trailing dot (RFC 6066 §3, not an IP literal), every ALPN
-/// protocol is 1..=255 bytes (RFC 7301 §3.1), the total extensions fit in 16 bits (§4.1.2), and
-/// the suite and group lists name nothing twice and fit their 16-bit lengths.
-priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, group: Group) -> bool {
+/// Whether `cfg` yields a valid ClientHello carrying shares for `groups`: a `ServerName.Dns` is
+/// a non-empty DNS host of at most 253 bytes with no trailing dot (RFC 6066 §3, not an IP
+/// literal), every ALPN protocol is 1..=255 bytes (RFC 7301 §3.1), the total extensions fit in
+/// 16 bits (§4.1.2, budgeting the exact `key_share` size across `groups`), and the suite and
+/// group lists name nothing twice and fit their 16-bit lengths.
+priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, groups: [Group]) -> bool {
     let suite_count: u64 = if cfg.suites.len() == 0 { SUITES.len } else { cfg.suites.len() }
     if suite_count > 0x7fff { return false }
     for i in 0..cfg.suites.len() {
@@ -717,6 +1183,12 @@ priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, group: Group) -> bool {
     if group_count > 0x7fff { return false }
     for i in 0..cfg.groups.len() {
         for j in 0..i { if cfg.groups[i] == cfg.groups[j] { return false } }
+    }
+    let key_share_len: u64 = 6
+    for g in groups {
+        let entry: u64 = 4 + g.client_share_len()
+        if entry > 0xffff - key_share_len { return false }
+        key_share_len += entry
     }
     let sni_ext: u64 = match cfg.server_name {
         ServerName.Dns { name } => {
@@ -747,7 +1219,7 @@ priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, group: Group) -> bool {
     let scheme_count: u64 = if cfg.sig_schemes.len() == 0 { SIG_SCHEMES.len } else { cfg.sig_schemes.len() }
     let cert_only_bytes: u64 = 2 * SIG_CERT_ONLY.len
     if scheme_count > (0xfff9 - cert_only_bytes) / 2 { return false }
-    let fixed: u64 = 7 + (6 + 2 * group_count) + (6 + 2 * (scheme_count + SIG_CERT_ONLY.len)) + (10 + group.share_len())
+    let fixed: u64 = 7 + (6 + 2 * group_count) + (6 + 2 * (scheme_count + SIG_CERT_ONLY.len)) + key_share_len
     sni_ext + fixed + alpn_ext <= 0xffff
 }
 

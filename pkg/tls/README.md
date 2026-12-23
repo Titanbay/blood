@@ -14,8 +14,10 @@ widens from `.Fs` because manifests have no dedicated `.TlsRoots` word; the mani
 permits `.Fs`, though no non-test function in `pkg/tls` requests `std.sys.Fs` or any other host
 service).
 
-Both roles support all three RFC 8446 §B.4 suites, X25519/P-256, at most one HelloRetryRequest and
-ALPN. The server selects an SNI identity with optional fallback and signs CertificateVerify with
+Both roles support all three RFC 8446 §B.4 suites, post-quantum hybrid groups by default
+(`X25519MLKEM768` first, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) with dual-share CH1 classical
+fallback and PQ-priority server selection, classical `X25519`/`P-256`/`P-384`/`P-521`, opt-in
+`MLKEM1024` (`0x0202`), at most one HelloRetryRequest, and ALPN. The server selects an SNI identity with optional fallback and signs CertificateVerify with
 Ed25519, ECDSA P-256/P-384 (RFC 6979), or RSA-PSS (`rsa_pss_rsae_sha256/384/512` for
 `rsaEncryption` leaves and `rsa_pss_pss_sha256/384/512` for `id-RSASSA-PSS` leaves) for
 2048–4096-bit two-prime keys. An `id-RSASSA-PSS` leaf (unrestricted or hash-parameterized)

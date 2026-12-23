@@ -283,26 +283,24 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     let client_random: [u8; 32] = ch.client_random
     let offered = ch.share ?? fail RuleBroken { rule: .BadKeyShare }
     let share = client_msg[offered.at..offered.end]
-    let private: [u8; 66] = [0; 66]
-    hs_private_into(hello.seed, group, .Server, mut private)
-    let public_buf: [u8; 133] = [0; 133]
-    let public_len: u64 = hs_share_into(private, group, mut public_buf)
+    let server_share = std.bytes.Bytes.with_capacity(group.server_share_len())
     let shared = SharedSecret.from_slice([])
     try {
-        hs_shared_into(mut private, group, share, mut shared)?
+        hs_server_respond(hello.seed, group, share, mut server_share, mut shared)?
     } catch {
         err => {
+            server_share.clear()
             shared.wipe()
             fail err
         }
     }
     let tx_mark: u64 = tx.len()
     let session_len: u64 = hs_left(ch.session_id)
-    tx.reserve(RECORD_HEADER_LEN + 96 + session_len + group.share_len())
+    tx.reserve(RECORD_HEADER_LEN + 96 + session_len + group.server_share_len())
     tx.push_byte(RecordKind.Handshake.code())
     push_be16(mut tx, HS_LEGACY_VERSION)
     let sh_body: u64 = hs_open_len(mut tx, 2)
-    srv_push_server_hello(ch, client_msg[ch.session_id.at..ch.session_id.end], srv_random(hello.seed), public_buf[0..public_len], mut tx)
+    srv_push_server_hello(ch, client_msg[ch.session_id.at..ch.session_id.end], srv_random(hello.seed), server_share.view_of(), mut tx)
     if tx.len() - sh_body > RECORD_MAX_PLAIN {
         tx.truncate(tx_mark)
         shared.wipe()
