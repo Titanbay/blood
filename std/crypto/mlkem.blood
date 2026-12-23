@@ -1,0 +1,1242 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// FIPS 203 Module-Lattice-Based Key-Encapsulation Mechanism (`ML-KEM-768` and `ML-KEM-1024`).
+///
+/// Pure Blood, zero heap allocations across all key generation, encapsulation, decapsulation, and
+/// decomposed arithmetic kernels. Field operations stay canonical unsigned `u16` in `[0, 3329)`
+/// using Barrett reduction, branchless `black_box`-guarded conditional masks, and `@overflow(wrap)`
+/// arithmetic with zero integer divisions or remainders. Public matrix `A` is streamed one
+/// `[u16; 256]` (512-byte) cell at a time during key generation and encryption so large matrix
+/// buffers never touch the stack.
+///
+/// Parsed decapsulation keys ([[Mlkem768DecapKey]], [[Mlkem1024DecapKey]]) are `linear` structs
+/// whose [[std.Show]] implementation emits `"<REDACTED>"` and whose storage must be explicitly
+/// consumed and zeroized via `wipe`. All temporary secret stack buffers, polynomials, and SHAKE
+/// sponges are cleared via `defer std.mem.volatile_zero` / `std.mem.volatile_zero_slice` and
+/// `.wipe()` / `.finish_into_wipe()`. Clearing CPU registers, backend spill slots, and
+/// unoptimized (`--dev` / `-O0`) copy temporaries is best-effort.
+///
+/// Tests: `mlkem_tests.blood`.
+namespace std.crypto;
+
+/// ML-KEM key generation seed length in bytes (`d || z`, FIPS 203 §7.1).
+pub const MLKEM_SEED_LEN: u64 = 64
+
+/// ML-KEM shared secret length in bytes (FIPS 203 Table 2).
+pub const MLKEM_SHARED_LEN: u64 = 32
+
+/// ML-KEM encapsulation randomness `m` length in bytes (FIPS 203 Algorithm 17).
+pub const MLKEM_ENCAPS_SEED_LEN: u64 = 32
+
+/// ML-KEM-768 encapsulation key length in bytes (`3 * 384 + 32`, FIPS 203 Table 2).
+pub const MLKEM768_EK_LEN: u64 = 1184
+
+/// ML-KEM-768 ciphertext length in bytes (`3 * 320 + 128`, FIPS 203 Table 2).
+pub const MLKEM768_CT_LEN: u64 = 1088
+
+/// ML-KEM-768 expanded decapsulation key length in bytes (FIPS 203 Table 2).
+pub const MLKEM768_DK_LEN: u64 = 2400
+
+/// ML-KEM-1024 encapsulation key length in bytes (`4 * 384 + 32`, FIPS 203 Table 2).
+pub const MLKEM1024_EK_LEN: u64 = 1568
+
+/// ML-KEM-1024 ciphertext length in bytes (`4 * 352 + 160`, FIPS 203 Table 2).
+pub const MLKEM1024_CT_LEN: u64 = 1568
+
+/// ML-KEM-1024 expanded decapsulation key length in bytes (FIPS 203 Table 2).
+pub const MLKEM1024_DK_LEN: u64 = 3168
+
+/// Field prime `q = 3329` (FIPS 203 §2.3).
+priv const MLKEM_Q: u16 = 3329u16
+priv const MLKEM_Q_U32: u32 = 3329u32
+priv const MLKEM_Q_MINUS_1_U32: u32 = 3328u32
+priv const MLKEM_HALF_Q: u16 = 1665u16
+priv const MLKEM_BARRETT_MUL: u64 = 5039u64
+priv const MLKEM_COMPRESS_MUL: u64 = 10321340u64
+priv const MLKEM_INV_NTT_SCALE: u16 = 3303u16
+
+/// FIPS 203 Appendix A `zeta^BitRev7(k) mod q` for `k in 0..128`.
+priv const MLKEM_ZETAS: [u16; 128] = [
+    1u16, 1729u16, 2580u16, 3289u16, 2642u16, 630u16, 1897u16, 848u16,
+    1062u16, 1919u16, 193u16, 797u16, 2786u16, 3260u16, 569u16, 1746u16,
+    296u16, 2447u16, 1339u16, 1476u16, 3046u16, 56u16, 2240u16, 1333u16,
+    1426u16, 2094u16, 535u16, 2882u16, 2393u16, 2879u16, 1974u16, 821u16,
+    289u16, 331u16, 3253u16, 1756u16, 1197u16, 2304u16, 2277u16, 2055u16,
+    650u16, 1977u16, 2513u16, 632u16, 2865u16, 33u16, 1320u16, 1915u16,
+    2319u16, 1435u16, 807u16, 452u16, 1438u16, 2868u16, 1534u16, 2402u16,
+    2647u16, 2617u16, 1481u16, 648u16, 2474u16, 3110u16, 1227u16, 910u16,
+    17u16, 2761u16, 583u16, 2649u16, 1637u16, 723u16, 2288u16, 1100u16,
+    1409u16, 2662u16, 3281u16, 233u16, 756u16, 2156u16, 3015u16, 3050u16,
+    1703u16, 1651u16, 2789u16, 1789u16, 1847u16, 952u16, 1461u16, 2687u16,
+    939u16, 2308u16, 2437u16, 2388u16, 733u16, 2337u16, 268u16, 641u16,
+    1584u16, 2298u16, 2037u16, 3220u16, 375u16, 2549u16, 2090u16, 1645u16,
+    1063u16, 319u16, 2773u16, 757u16, 2099u16, 561u16, 2466u16, 2594u16,
+    2804u16, 1092u16, 403u16, 1026u16, 1143u16, 2150u16, 2775u16, 886u16,
+    1722u16, 1212u16, 1874u16, 1029u16, 2110u16, 2935u16, 885u16, 2154u16,
+]
+
+/// FIPS 203 Appendix A `zeta^(2 * BitRev7(i) + 1) mod q` for `i in 0..128`.
+priv const MLKEM_GAMMAS: [u16; 128] = [
+    17u16, 3312u16, 2761u16, 568u16, 583u16, 2746u16, 2649u16, 680u16,
+    1637u16, 1692u16, 723u16, 2606u16, 2288u16, 1041u16, 1100u16, 2229u16,
+    1409u16, 1920u16, 2662u16, 667u16, 3281u16, 48u16, 233u16, 3096u16,
+    756u16, 2573u16, 2156u16, 1173u16, 3015u16, 314u16, 3050u16, 279u16,
+    1703u16, 1626u16, 1651u16, 1678u16, 2789u16, 540u16, 1789u16, 1540u16,
+    1847u16, 1482u16, 952u16, 2377u16, 1461u16, 1868u16, 2687u16, 642u16,
+    939u16, 2390u16, 2308u16, 1021u16, 2437u16, 892u16, 2388u16, 941u16,
+    733u16, 2596u16, 2337u16, 992u16, 268u16, 3061u16, 641u16, 2688u16,
+    1584u16, 1745u16, 2298u16, 1031u16, 2037u16, 1292u16, 3220u16, 109u16,
+    375u16, 2954u16, 2549u16, 780u16, 2090u16, 1239u16, 1645u16, 1684u16,
+    1063u16, 2266u16, 319u16, 3010u16, 2773u16, 556u16, 757u16, 2572u16,
+    2099u16, 1230u16, 561u16, 2768u16, 2466u16, 863u16, 2594u16, 735u16,
+    2804u16, 525u16, 1092u16, 2237u16, 403u16, 2926u16, 1026u16, 2303u16,
+    1143u16, 2186u16, 2150u16, 1179u16, 2775u16, 554u16, 886u16, 2443u16,
+    1722u16, 1607u16, 1212u16, 2117u16, 1874u16, 1455u16, 1029u16, 2300u16,
+    2110u16, 1219u16, 2935u16, 394u16, 885u16, 2444u16, 2154u16, 1175u16,
+]
+
+/// Failure returned by ML-KEM key parsing, encapsulation, and decapsulation operations.
+@derive(std.Eq, std.Show, Copy)
+pub enum MlkemError {
+    /// Encapsulation key failed FIPS 203 §7.2 length or modulus (`< 3329`) validation.
+    BadEncapsulationKey,
+    /// Decapsulation key failed FIPS 203 §7.3 length, modulus (`< 3329`), or `H(ek)` validation.
+    BadDecapsulationKey,
+    /// Ciphertext length did not match the ML-KEM parameter set.
+    BadCiphertext,
+}
+
+/// Reduces `a < 2 * q` to `[0, q)` in constant time using an opaque borrow mask.
+@inline(always)
+@overflow(wrap)
+priv fn mlkem_field_reduce_once(a: u16) -> u16 {
+    let x: u16 = a - MLKEM_Q
+    let mask: u16 = (0u16 - (x >> 15u16)).black_box()
+    x + (mask & MLKEM_Q)
+}
+
+/// Canonical `(a + b) mod q` for `a, b in [0, q)`.
+@inline(always)
+@overflow(wrap)
+priv fn mlkem_field_add(a: u16, b: u16) -> u16 {
+    mlkem_field_reduce_once(a + b)
+}
+
+/// Canonical `(a - b) mod q` for `a, b in [0, q)`.
+@inline(always)
+@overflow(wrap)
+priv fn mlkem_field_sub(a: u16, b: u16) -> u16 {
+    mlkem_field_reduce_once(a + MLKEM_Q - b)
+}
+
+/// Constant-time Barrett reduction of `a < 2 * q^2` to `[0, 3329)` with zero division.
+///
+/// Callers must ensure `a < 22_164_482` (no runtime `requires` guard is checked so secret
+/// operands never trigger a branch).
+@inline
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn mlkem_barrett_reduce(a: u32) -> u16 {
+    let q_est: u32 = ((a.to_u64() * MLKEM_BARRETT_MUL) >> 24u64).to_u32()
+    mlkem_field_reduce_once((a - q_est * MLKEM_Q_U32).to_u16())
+}
+
+/// Canonical `(a * b) mod q` for `a, b in [0, q)`.
+@inline(always)
+@overflow(wrap)
+priv fn mlkem_field_mul(a: u16, b: u16) -> u16 {
+    mlkem_barrett_reduce(a.to_u32() * b.to_u32())
+}
+
+/// Canonical `a * (b - c) mod q` for `a, b, c in [0, q)`.
+@inline(always)
+@overflow(wrap)
+priv fn mlkem_field_mul_sub(a: u16, b: u16, c: u16) -> u16 {
+    let diff: u32 = b.to_u32() + MLKEM_Q_U32 - c.to_u32()
+    mlkem_barrett_reduce(a.to_u32() * diff)
+}
+
+/// Canonical `(a * b + c * d) mod q` for `a, b, c, d in [0, q)`.
+@inline(always)
+@overflow(wrap)
+priv fn mlkem_field_add_mul(a: u16, b: u16, c: u16, d: u16) -> u16 {
+    mlkem_barrett_reduce(a.to_u32() * b.to_u32() + c.to_u32() * d.to_u32())
+}
+
+/// FIPS 203 Definition 4.7 `Compress_d(x)` in constant time with zero division.
+///
+/// Exact for all `x in [0, 3329)` and public `d in {1, 4, 5, 10, 11}`.
+@inline
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn mlkem_compress_d(x: u16, d: u32) -> u16 {
+    let shift: u64 = d.to_u64()
+    let mask: u64 = (1u64 << shift) - 1u64
+    let num: u64 = (x.to_u64() << shift) + 1664u64
+    (((num * MLKEM_COMPRESS_MUL) >> 35u64) & mask).to_u16()
+}
+
+/// FIPS 203 Definition 4.8 `Decompress_d(y)` in constant time with zero division.
+///
+/// Valid for public `d in {1, 4, 5, 10, 11}` and `y in [0, 2^d)`.
+@inline
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn mlkem_decompress_d(y: u16, d: u32) -> u16 {
+    if d == 1u32 {
+        let mask: u16 = (0u16 - (y & 1u16)).black_box()
+        return mask & MLKEM_HALF_Q
+    }
+    let round: u32 = 1u32 << (d - 1u32)
+    ((y.to_u32() * MLKEM_Q_U32 + round) >> d).to_u16()
+}
+
+/// In-place forward Number-Theoretic Transform (FIPS 203 Algorithm 9).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn mlkem_ntt(mut f: [u16]) requires f.len == 256 {
+    let k: u64 = 1u64
+    let step: u64 = 128u64
+    while step >= 2u64 {
+        let start: u64 = 0u64
+        while start < 256u64 {
+            let zeta: u16 = MLKEM_ZETAS[k]
+            k += 1u64
+            let mid: u64 = start + step
+            for j in 0..step {
+                let a: u16 = f[start + j]
+                let t: u16 = mlkem_field_mul(zeta, f[mid + j])
+                f[mid + j] = mlkem_field_sub(a, t)
+                f[start + j] = mlkem_field_add(a, t)
+            }
+            start += step << 1u64
+        }
+        step = step >> 1u64
+    }
+}
+
+/// In-place inverse Number-Theoretic Transform (FIPS 203 Algorithm 10).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn mlkem_inv_ntt(mut f: [u16]) requires f.len == 256 {
+    let k: u64 = 127u64
+    let step: u64 = 2u64
+    while step <= 128u64 {
+        let start: u64 = 0u64
+        while start < 256u64 {
+            let zeta: u16 = MLKEM_ZETAS[k]
+            k -= 1u64
+            let mid: u64 = start + step
+            for j in 0..step {
+                let t: u16 = f[start + j]
+                let u: u16 = f[mid + j]
+                f[start + j] = mlkem_field_add(t, u)
+                f[mid + j] = mlkem_field_mul_sub(zeta, u, t)
+            }
+            start += step << 1u64
+        }
+        step = step << 1u64
+    }
+    for i in 0..256u64 {
+        f[i] = mlkem_field_mul(f[i], MLKEM_INV_NTT_SCALE)
+    }
+}
+
+/// Multiplies two NTT-domain polynomials `a` and `b` into `out` (FIPS 203 Algorithm 11).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn mlkem_basemul(a: [u16], b: [u16], mut out: [u16])
+    requires a.len == 256 && b.len == 256 && out.len == 256 {
+    for idx in 0..128u64 {
+        let i: u64 = idx << 1u64
+        let a0: u16 = a[i]
+        let a1: u16 = a[i + 1u64]
+        let b0: u16 = b[i]
+        let b1: u16 = b[i + 1u64]
+        out[i] = mlkem_field_add_mul(a0, b0, mlkem_field_mul(a1, b1), MLKEM_GAMMAS[idx])
+        out[i + 1u64] = mlkem_field_add_mul(a0, b1, a1, b0)
+    }
+}
+
+/// Accumulates `a o b` into `acc` in NTT domain (`acc += MultiplyNTTs(a, b)`).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_basemul_acc(a: [u16], b: [u16], mut acc: [u16])
+    requires a.len == 256 && b.len == 256 && acc.len == 256 {
+    for idx in 0..128u64 {
+        let i: u64 = idx << 1u64
+        let a0: u16 = a[i]
+        let a1: u16 = a[i + 1u64]
+        let b0: u16 = b[i]
+        let b1: u16 = b[i + 1u64]
+        let p0: u16 = mlkem_field_add_mul(a0, b0, mlkem_field_mul(a1, b1), MLKEM_GAMMAS[idx])
+        let p1: u16 = mlkem_field_add_mul(a0, b1, a1, b0)
+        acc[i] = mlkem_field_add(acc[i], p0)
+        acc[i + 1u64] = mlkem_field_add(acc[i + 1u64], p1)
+    }
+}
+
+/// Adds `src` into `dst` coefficient-wise modulo `q`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_poly_add_in_place(mut dst: [u16], src: [u16])
+    requires dst.len == 256 && src.len == 256 {
+    for i in 0..256u64 {
+        dst[i] = mlkem_field_add(dst[i], src[i])
+    }
+}
+
+/// Subtracts `src` from `dst` coefficient-wise modulo `q`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_poly_sub_in_place(mut dst: [u16], src: [u16])
+    requires dst.len == 256 && src.len == 256 {
+    for i in 0..256u64 {
+        dst[i] = mlkem_field_sub(dst[i], src[i])
+    }
+}
+
+/// Samples a polynomial from `CBD_2(PRF_2(sigma, nonce))` (FIPS 203 Algorithm 8, `eta = 2`).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn mlkem_cbd2(sigma: [u8], nonce: u8, mut out: [u16])
+    requires sigma.len == 32 && out.len == 256 {
+    let buf: [u8; 128] = [0u8; 128]
+    defer std.mem.volatile_zero(mut buf)
+    let prf: Shake256 = Shake256.new()
+    defer prf.wipe()
+    let nbyte: [u8; 1] = [nonce]
+    prf.update(sigma)
+    prf.update(nbyte)
+    prf.finish_into_wipe(mut buf)
+    for idx in 0..128u64 {
+        let b: u8 = buf[idx]
+        let b0: u16 = (b & 1u8).to_u16()
+        let b1: u16 = ((b >> 1u8) & 1u8).to_u16()
+        let b2: u16 = ((b >> 2u8) & 1u8).to_u16()
+        let b3: u16 = ((b >> 3u8) & 1u8).to_u16()
+        let b4: u16 = ((b >> 4u8) & 1u8).to_u16()
+        let b5: u16 = ((b >> 5u8) & 1u8).to_u16()
+        let b6: u16 = ((b >> 6u8) & 1u8).to_u16()
+        let b7: u16 = ((b >> 7u8) & 1u8).to_u16()
+        let i: u64 = idx << 1u64
+        out[i] = mlkem_field_sub(b0 + b1, b2 + b3)
+        out[i + 1u64] = mlkem_field_sub(b4 + b5, b6 + b7)
+    }
+}
+
+/// Samples a public matrix cell `SampleNTT(rho || j || i)` (FIPS 203 Algorithm 7).
+///
+/// Column index `j` is absorbed before row index `i` as required by FIPS 203 Algorithms 13 and 14.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_sample_ntt(rho: [u8], j: u8, i: u8, mut out: [u16])
+    requires rho.len == 32 && out.len == 256 {
+    let xof: Shake128 = Shake128.new()
+    defer xof.wipe()
+    let coords: [u8; 2] = [j, i]
+    xof.update(rho)
+    xof.update(coords)
+    let buf: [u8; 24] = [0u8; 24]
+    defer std.mem.volatile_zero(mut buf)
+    let off: u64 = 24u64
+    let count: u64 = 0u64
+    while count < 256u64 {
+        if off >= 24u64 {
+            xof.squeeze(mut buf)
+            off = 0u64
+        }
+        let b0: u16 = buf[off].to_u16()
+        let b1: u16 = buf[off + 1u64].to_u16()
+        let b2: u16 = buf[off + 2u64].to_u16()
+        off += 3u64
+        let d1: u16 = b0 | ((b1 & 0x0fu16) << 8u16)
+        let d2: u16 = (b1 >> 4u16) | (b2 << 4u16)
+        if d1 < MLKEM_Q {
+            out[count] = d1
+            count += 1u64
+        }
+        if count < 256u64 && d2 < MLKEM_Q {
+            out[count] = d2
+            count += 1u64
+        }
+    }
+}
+
+/// Encodes 256 canonical field elements into 384 bytes (`ByteEncode_12`, FIPS 203 Algorithm 5).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_poly_encode_12(f: [u16], mut out: [u8])
+    requires f.len == 256 && out.len == 384 {
+    let o: u64 = 0u64
+    for idx in 0..128u64 {
+        let i: u64 = idx << 1u64
+        let x: u32 = f[i].to_u32() | (f[i + 1u64].to_u32() << 12u32)
+        out[o] = (x & 0xffu32).to_u8()
+        out[o + 1u64] = ((x >> 8u32) & 0xffu32).to_u8()
+        out[o + 2u64] = ((x >> 16u32) & 0xffu32).to_u8()
+        o += 3u64
+    }
+}
+
+/// Decodes 384 bytes into 256 coefficients (`ByteDecode_12`), returning `true` iff every
+/// coefficient is strictly less than `3329`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_poly_decode_12_checked(src: [u8], mut out: [u16]) -> bool
+    requires src.len == 384 && out.len == 256 {
+    let o: u64 = 0u64
+    let bad: u32 = 0u32
+    for idx in 0..128u64 {
+        let i: u64 = idx << 1u64
+        let d: u32 = src[o].to_u32()
+            | (src[o + 1u64].to_u32() << 8u32)
+            | (src[o + 2u64].to_u32() << 16u32)
+        let c0: u32 = d & 0x0fffu32
+        let c1: u32 = (d >> 12u32) & 0x0fffu32
+        bad = bad | (MLKEM_Q_MINUS_1_U32 - c0) | (MLKEM_Q_MINUS_1_U32 - c1)
+        out[i] = c0.to_u16()
+        out[i + 1u64] = c1.to_u16()
+        o += 3u64
+    }
+    (bad >> 31u32) == 0u32
+}
+
+/// Decodes 384 bytes of an already-validated polynomial into 256 coefficients without re-checking.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_poly_decode_12_unchecked(src: [u8], mut out: [u16])
+    requires src.len == 384 && out.len == 256 {
+    let o: u64 = 0u64
+    for idx in 0..128u64 {
+        let i: u64 = idx << 1u64
+        let d: u32 = src[o].to_u32()
+            | (src[o + 1u64].to_u32() << 8u32)
+            | (src[o + 2u64].to_u32() << 16u32)
+        out[i] = (d & 0x0fffu32).to_u16()
+        out[i + 1u64] = ((d >> 12u32) & 0x0fffu32).to_u16()
+        o += 3u64
+    }
+}
+
+/// Validates an encoded encapsulation key per FIPS 203 §7.2 (exact length and every 12-bit
+/// coefficient `< 3329`) for module rank `k in {3, 4}`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_validate_ek(ek: [u8], k: u64) -> bool requires k == 3 || k == 4 {
+    let poly_bytes: u64 = k * 384u64
+    if ek.len != poly_bytes + 32u64 { return false }
+    let bad: u32 = 0u32
+    let o: u64 = 0u64
+    while o < poly_bytes {
+        let d: u32 = ek[o].to_u32()
+            | (ek[o + 1u64].to_u32() << 8u32)
+            | (ek[o + 2u64].to_u32() << 16u32)
+        let c0: u32 = d & 0x0fffu32
+        let c1: u32 = (d >> 12u32) & 0x0fffu32
+        bad = bad | (MLKEM_Q_MINUS_1_U32 - c0) | (MLKEM_Q_MINUS_1_U32 - c1)
+        o += 3u64
+    }
+    (bad >> 31u32) == 0u32
+}
+
+/// `ByteEncode_1(Compress_1(f))` into 32 bytes (8 coefficients per byte).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_compress_encode_1(f: [u16], mut out: [u8])
+    requires f.len == 256 && out.len == 32 {
+    for byte_i in 0..32u64 {
+        let base: u64 = byte_i << 3u64
+        let b: u8 = mlkem_compress_d(f[base], 1u32).to_u8()
+            | (mlkem_compress_d(f[base + 1u64], 1u32).to_u8() << 1u8)
+            | (mlkem_compress_d(f[base + 2u64], 1u32).to_u8() << 2u8)
+            | (mlkem_compress_d(f[base + 3u64], 1u32).to_u8() << 3u8)
+            | (mlkem_compress_d(f[base + 4u64], 1u32).to_u8() << 4u8)
+            | (mlkem_compress_d(f[base + 5u64], 1u32).to_u8() << 5u8)
+            | (mlkem_compress_d(f[base + 6u64], 1u32).to_u8() << 6u8)
+            | (mlkem_compress_d(f[base + 7u64], 1u32).to_u8() << 7u8)
+        out[byte_i] = b
+    }
+}
+
+/// `Decompress_1(ByteDecode_1(src))` from 32 bytes into 256 coefficients.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_decode_decompress_1(src: [u8], mut out: [u16])
+    requires src.len == 32 && out.len == 256 {
+    for byte_i in 0..32u64 {
+        let b: u16 = src[byte_i].to_u16()
+        let base: u64 = byte_i << 3u64
+        out[base] = mlkem_decompress_d(b & 1u16, 1u32)
+        out[base + 1u64] = mlkem_decompress_d((b >> 1u16) & 1u16, 1u32)
+        out[base + 2u64] = mlkem_decompress_d((b >> 2u16) & 1u16, 1u32)
+        out[base + 3u64] = mlkem_decompress_d((b >> 3u16) & 1u16, 1u32)
+        out[base + 4u64] = mlkem_decompress_d((b >> 4u16) & 1u16, 1u32)
+        out[base + 5u64] = mlkem_decompress_d((b >> 5u16) & 1u16, 1u32)
+        out[base + 6u64] = mlkem_decompress_d((b >> 6u16) & 1u16, 1u32)
+        out[base + 7u64] = mlkem_decompress_d((b >> 7u16) & 1u16, 1u32)
+    }
+}
+
+/// `ByteEncode_4(Compress_4(f))` into 128 bytes (2 coefficients per byte).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_compress_encode_4(f: [u16], mut out: [u8])
+    requires f.len == 256 && out.len == 128 {
+    for idx in 0..128u64 {
+        let i: u64 = idx << 1u64
+        let c0: u8 = mlkem_compress_d(f[i], 4u32).to_u8()
+        let c1: u8 = mlkem_compress_d(f[i + 1u64], 4u32).to_u8()
+        out[idx] = c0 | (c1 << 4u8)
+    }
+}
+
+/// `Decompress_4(ByteDecode_4(src))` from 128 bytes into 256 coefficients.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_decode_decompress_4(src: [u8], mut out: [u16])
+    requires src.len == 128 && out.len == 256 {
+    for idx in 0..128u64 {
+        let b: u16 = src[idx].to_u16()
+        let i: u64 = idx << 1u64
+        out[i] = mlkem_decompress_d(b & 0x0fu16, 4u32)
+        out[i + 1u64] = mlkem_decompress_d(b >> 4u16, 4u32)
+    }
+}
+
+/// `ByteEncode_5(Compress_5(f))` into 160 bytes (8 coefficients per 5 bytes, unrolled).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_compress_encode_5(f: [u16], mut out: [u8])
+    requires f.len == 256 && out.len == 160 {
+    let o: u64 = 0u64
+    for grp in 0..32u64 {
+        let base: u64 = grp << 3u64
+        let x: u64 = mlkem_compress_d(f[base], 5u32).to_u64()
+            | (mlkem_compress_d(f[base + 1u64], 5u32).to_u64() << 5u64)
+            | (mlkem_compress_d(f[base + 2u64], 5u32).to_u64() << 10u64)
+            | (mlkem_compress_d(f[base + 3u64], 5u32).to_u64() << 15u64)
+            | (mlkem_compress_d(f[base + 4u64], 5u32).to_u64() << 20u64)
+            | (mlkem_compress_d(f[base + 5u64], 5u32).to_u64() << 25u64)
+            | (mlkem_compress_d(f[base + 6u64], 5u32).to_u64() << 30u64)
+            | (mlkem_compress_d(f[base + 7u64], 5u32).to_u64() << 35u64)
+        out[o] = (x & 0xffu64).to_u8()
+        out[o + 1u64] = ((x >> 8u64) & 0xffu64).to_u8()
+        out[o + 2u64] = ((x >> 16u64) & 0xffu64).to_u8()
+        out[o + 3u64] = ((x >> 24u64) & 0xffu64).to_u8()
+        out[o + 4u64] = ((x >> 32u64) & 0xffu64).to_u8()
+        o += 5u64
+    }
+}
+
+/// `Decompress_5(ByteDecode_5(src))` from 160 bytes into 256 coefficients (unrolled).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_decode_decompress_5(src: [u8], mut out: [u16])
+    requires src.len == 160 && out.len == 256 {
+    let o: u64 = 0u64
+    for grp in 0..32u64 {
+        let base: u64 = grp << 3u64
+        let x: u64 = src[o].to_u64()
+            | (src[o + 1u64].to_u64() << 8u64)
+            | (src[o + 2u64].to_u64() << 16u64)
+            | (src[o + 3u64].to_u64() << 24u64)
+            | (src[o + 4u64].to_u64() << 32u64)
+        out[base] = mlkem_decompress_d((x & 0x1fu64).to_u16(), 5u32)
+        out[base + 1u64] = mlkem_decompress_d(((x >> 5u64) & 0x1fu64).to_u16(), 5u32)
+        out[base + 2u64] = mlkem_decompress_d(((x >> 10u64) & 0x1fu64).to_u16(), 5u32)
+        out[base + 3u64] = mlkem_decompress_d(((x >> 15u64) & 0x1fu64).to_u16(), 5u32)
+        out[base + 4u64] = mlkem_decompress_d(((x >> 20u64) & 0x1fu64).to_u16(), 5u32)
+        out[base + 5u64] = mlkem_decompress_d(((x >> 25u64) & 0x1fu64).to_u16(), 5u32)
+        out[base + 6u64] = mlkem_decompress_d(((x >> 30u64) & 0x1fu64).to_u16(), 5u32)
+        out[base + 7u64] = mlkem_decompress_d(((x >> 35u64) & 0x1fu64).to_u16(), 5u32)
+        o += 5u64
+    }
+}
+
+/// `ByteEncode_10(Compress_10(f))` into 320 bytes (4 coefficients per 5 bytes).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_compress_encode_10(f: [u16], mut out: [u8])
+    requires f.len == 256 && out.len == 320 {
+    let o: u64 = 0u64
+    for grp in 0..64u64 {
+        let base: u64 = grp << 2u64
+        let x: u64 = mlkem_compress_d(f[base], 10u32).to_u64()
+            | (mlkem_compress_d(f[base + 1u64], 10u32).to_u64() << 10u64)
+            | (mlkem_compress_d(f[base + 2u64], 10u32).to_u64() << 20u64)
+            | (mlkem_compress_d(f[base + 3u64], 10u32).to_u64() << 30u64)
+        out[o] = (x & 0xffu64).to_u8()
+        out[o + 1u64] = ((x >> 8u64) & 0xffu64).to_u8()
+        out[o + 2u64] = ((x >> 16u64) & 0xffu64).to_u8()
+        out[o + 3u64] = ((x >> 24u64) & 0xffu64).to_u8()
+        out[o + 4u64] = ((x >> 32u64) & 0xffu64).to_u8()
+        o += 5u64
+    }
+}
+
+/// `Decompress_10(ByteDecode_10(src))` from 320 bytes into 256 coefficients.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_decode_decompress_10(src: [u8], mut out: [u16])
+    requires src.len == 320 && out.len == 256 {
+    let o: u64 = 0u64
+    for grp in 0..64u64 {
+        let base: u64 = grp << 2u64
+        let x: u64 = src[o].to_u64()
+            | (src[o + 1u64].to_u64() << 8u64)
+            | (src[o + 2u64].to_u64() << 16u64)
+            | (src[o + 3u64].to_u64() << 24u64)
+            | (src[o + 4u64].to_u64() << 32u64)
+        out[base] = mlkem_decompress_d((x & 0x3ffu64).to_u16(), 10u32)
+        out[base + 1u64] = mlkem_decompress_d(((x >> 10u64) & 0x3ffu64).to_u16(), 10u32)
+        out[base + 2u64] = mlkem_decompress_d(((x >> 20u64) & 0x3ffu64).to_u16(), 10u32)
+        out[base + 3u64] = mlkem_decompress_d(((x >> 30u64) & 0x3ffu64).to_u16(), 10u32)
+        o += 5u64
+    }
+}
+
+/// `ByteEncode_11(Compress_11(f))` into 352 bytes (8 coefficients per 11 bytes, unrolled).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_compress_encode_11(f: [u16], mut out: [u8])
+    requires f.len == 256 && out.len == 352 {
+    let o: u64 = 0u64
+    for grp in 0..32u64 {
+        let base: u64 = grp << 3u64
+        let lo: u64 = mlkem_compress_d(f[base], 11u32).to_u64()
+            | (mlkem_compress_d(f[base + 1u64], 11u32).to_u64() << 11u64)
+            | (mlkem_compress_d(f[base + 2u64], 11u32).to_u64() << 22u64)
+            | (mlkem_compress_d(f[base + 3u64], 11u32).to_u64() << 33u64)
+        let hi: u64 = mlkem_compress_d(f[base + 4u64], 11u32).to_u64()
+            | (mlkem_compress_d(f[base + 5u64], 11u32).to_u64() << 11u64)
+            | (mlkem_compress_d(f[base + 6u64], 11u32).to_u64() << 22u64)
+            | (mlkem_compress_d(f[base + 7u64], 11u32).to_u64() << 33u64)
+        out[o] = (lo & 0xffu64).to_u8()
+        out[o + 1u64] = ((lo >> 8u64) & 0xffu64).to_u8()
+        out[o + 2u64] = ((lo >> 16u64) & 0xffu64).to_u8()
+        out[o + 3u64] = ((lo >> 24u64) & 0xffu64).to_u8()
+        out[o + 4u64] = ((lo >> 32u64) & 0xffu64).to_u8()
+        out[o + 5u64] = (((lo >> 40u64) & 0x0fu64) | ((hi & 0x0fu64) << 4u64)).to_u8()
+        out[o + 6u64] = ((hi >> 4u64) & 0xffu64).to_u8()
+        out[o + 7u64] = ((hi >> 12u64) & 0xffu64).to_u8()
+        out[o + 8u64] = ((hi >> 20u64) & 0xffu64).to_u8()
+        out[o + 9u64] = ((hi >> 28u64) & 0xffu64).to_u8()
+        out[o + 10u64] = ((hi >> 36u64) & 0xffu64).to_u8()
+        o += 11u64
+    }
+}
+
+/// `Decompress_11(ByteDecode_11(src))` from 352 bytes into 256 coefficients (unrolled).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_decode_decompress_11(src: [u8], mut out: [u16])
+    requires src.len == 352 && out.len == 256 {
+    let o: u64 = 0u64
+    for grp in 0..32u64 {
+        let base: u64 = grp << 3u64
+        let b5: u64 = src[o + 5u64].to_u64()
+        let lo: u64 = src[o].to_u64()
+            | (src[o + 1u64].to_u64() << 8u64)
+            | (src[o + 2u64].to_u64() << 16u64)
+            | (src[o + 3u64].to_u64() << 24u64)
+            | (src[o + 4u64].to_u64() << 32u64)
+            | ((b5 & 0x0fu64) << 40u64)
+        let hi: u64 = (b5 >> 4u64)
+            | (src[o + 6u64].to_u64() << 4u64)
+            | (src[o + 7u64].to_u64() << 12u64)
+            | (src[o + 8u64].to_u64() << 20u64)
+            | (src[o + 9u64].to_u64() << 28u64)
+            | (src[o + 10u64].to_u64() << 36u64)
+        out[base] = mlkem_decompress_d((lo & 0x7ffu64).to_u16(), 11u32)
+        out[base + 1u64] = mlkem_decompress_d(((lo >> 11u64) & 0x7ffu64).to_u16(), 11u32)
+        out[base + 2u64] = mlkem_decompress_d(((lo >> 22u64) & 0x7ffu64).to_u16(), 11u32)
+        out[base + 3u64] = mlkem_decompress_d(((lo >> 33u64) & 0x7ffu64).to_u16(), 11u32)
+        out[base + 4u64] = mlkem_decompress_d((hi & 0x7ffu64).to_u16(), 11u32)
+        out[base + 5u64] = mlkem_decompress_d(((hi >> 11u64) & 0x7ffu64).to_u16(), 11u32)
+        out[base + 6u64] = mlkem_decompress_d(((hi >> 22u64) & 0x7ffu64).to_u16(), 11u32)
+        out[base + 7u64] = mlkem_decompress_d(((hi >> 33u64) & 0x7ffu64).to_u16(), 11u32)
+        o += 11u64
+    }
+}
+
+/// Forwards array-to-slice coercion into a borrowed `[u8]` slice.
+@inline
+priv fn mlkem_arr_bytes(b: [u8]) -> [u8] from { b } { b }
+
+/// Shared FIPS 203 Algorithm 13 + 16 key generation core for rank `k in {3, 4}`.
+///
+/// Streams matrix `A` one `[u16; 256]` cell at a time, writes `s_hat`, encoded `ek_out`, and
+/// `H(ek_out)` into `h_out`, and zeroizes all temporary secret buffers before returning.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem_keygen_core(d: [u8], k: u64, mut s_hat: [u16], mut ek_out: [u8], mut h_out: [u8])
+    requires d.len == 32 && (k == 3 || k == 4)
+        && s_hat.len == (k << 8u64)
+        && ek_out.len == k * 384u64 + 32u64
+        && h_out.len == 32 {
+    let g_in: [u8; 33] = [0u8; 33]
+    defer std.mem.volatile_zero(mut g_in)
+    let _ = std.slice.copy_bytes(mut g_in[0..32], d)
+    g_in[32] = k.to_u8()
+    let g_out: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut g_out)
+    sha3_512_into(g_in, mut g_out)
+    let rho: [u8] = g_out[0..32]
+    let sigma: [u8] = g_out[32..64]
+
+    for i in 0..k {
+        let off: u64 = i << 8u64
+        mlkem_cbd2(sigma, i.to_u8(), mut s_hat[off..(off + 256u64)])
+        mlkem_ntt(mut s_hat[off..(off + 256u64)])
+    }
+
+    let a_ij: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut a_ij)
+    let t_i: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut t_i)
+    for i in 0..k {
+        mlkem_cbd2(sigma, (k + i).to_u8(), mut t_i)
+        mlkem_ntt(mut t_i)
+        for j in 0..k {
+            mlkem_sample_ntt(rho, j.to_u8(), i.to_u8(), mut a_ij)
+            let j_off: u64 = j << 8u64
+            mlkem_basemul_acc(a_ij, s_hat[j_off..(j_off + 256u64)], mut t_i)
+        }
+        let ek_off: u64 = i * 384u64
+        mlkem_poly_encode_12(t_i, mut ek_out[ek_off..(ek_off + 384u64)])
+    }
+
+    let rho_off: u64 = k * 384u64
+    let _ = std.slice.copy_bytes(mut ek_out[rho_off..(rho_off + 32u64)], rho)
+    sha3_256_into(ek_out, mut h_out)
+}
+
+/// ML-KEM-768 K-PKE.Encrypt (FIPS 203 Algorithm 14) on an already-validated `ek`, streaming `A^T`
+/// one `[u16; 256]` cell at a time with zero secret-dependent branches.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem768_pke_encrypt_unchecked(ek: [u8], m: [u8], r_seed: [u8], mut ct_out: [u8])
+    requires ek.len == MLKEM768_EK_LEN && m.len == 32 && r_seed.len == 32
+        && ct_out.len == MLKEM768_CT_LEN {
+    let r_hat: [u16; 768] = [0u16; 768]
+    defer std.mem.volatile_zero_slice(mut r_hat)
+    for i in 0..3u64 {
+        let off: u64 = i << 8u64
+        mlkem_cbd2(r_seed, i.to_u8(), mut r_hat[off..(off + 256u64)])
+        mlkem_ntt(mut r_hat[off..(off + 256u64)])
+    }
+
+    let a_cell: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut a_cell)
+    let acc: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut acc)
+    let scratch: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut scratch)
+
+    let rho: [u8] = ek[1152..1184]
+    for i in 0..3u64 {
+        for idx in 0..256u64 { acc[idx] = 0u16 }
+        for j in 0..3u64 {
+            // (A^T)[i, j] = A[j, i] = SampleNTT(rho || i || j).
+            mlkem_sample_ntt(rho, i.to_u8(), j.to_u8(), mut a_cell)
+            let j_off: u64 = j << 8u64
+            mlkem_basemul_acc(a_cell, r_hat[j_off..(j_off + 256u64)], mut acc)
+        }
+        mlkem_inv_ntt(mut acc)
+        mlkem_cbd2(r_seed, (3u64 + i).to_u8(), mut scratch)
+        mlkem_poly_add_in_place(mut acc, scratch)
+        let ct_off: u64 = i * 320u64
+        mlkem_compress_encode_10(acc, mut ct_out[ct_off..(ct_off + 320u64)])
+    }
+
+    for idx in 0..256u64 { acc[idx] = 0u16 }
+    for i in 0..3u64 {
+        let ek_off: u64 = i * 384u64
+        mlkem_poly_decode_12_unchecked(ek[ek_off..(ek_off + 384u64)], mut a_cell)
+        let i_off: u64 = i << 8u64
+        mlkem_basemul_acc(a_cell, r_hat[i_off..(i_off + 256u64)], mut acc)
+    }
+    mlkem_inv_ntt(mut acc)
+    mlkem_cbd2(r_seed, 6u8, mut scratch)
+    mlkem_poly_add_in_place(mut acc, scratch)
+    mlkem_decode_decompress_1(m, mut scratch)
+    mlkem_poly_add_in_place(mut acc, scratch)
+    mlkem_compress_encode_4(acc, mut ct_out[960..1088])
+}
+
+/// ML-KEM-1024 K-PKE.Encrypt (FIPS 203 Algorithm 14) on an already-validated `ek`, streaming
+/// `A^T` one `[u16; 256]` cell at a time with zero secret-dependent branches.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mlkem1024_pke_encrypt_unchecked(ek: [u8], m: [u8], r_seed: [u8], mut ct_out: [u8])
+    requires ek.len == MLKEM1024_EK_LEN && m.len == 32 && r_seed.len == 32
+        && ct_out.len == MLKEM1024_CT_LEN {
+    let r_hat: [u16; 1024] = [0u16; 1024]
+    defer std.mem.volatile_zero_slice(mut r_hat)
+    for i in 0..4u64 {
+        let off: u64 = i << 8u64
+        mlkem_cbd2(r_seed, i.to_u8(), mut r_hat[off..(off + 256u64)])
+        mlkem_ntt(mut r_hat[off..(off + 256u64)])
+    }
+
+    let a_cell: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut a_cell)
+    let acc: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut acc)
+    let scratch: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut scratch)
+
+    let rho: [u8] = ek[1536..1568]
+    for i in 0..4u64 {
+        for idx in 0..256u64 { acc[idx] = 0u16 }
+        for j in 0..4u64 {
+            // (A^T)[i, j] = A[j, i] = SampleNTT(rho || i || j).
+            mlkem_sample_ntt(rho, i.to_u8(), j.to_u8(), mut a_cell)
+            let j_off: u64 = j << 8u64
+            mlkem_basemul_acc(a_cell, r_hat[j_off..(j_off + 256u64)], mut acc)
+        }
+        mlkem_inv_ntt(mut acc)
+        mlkem_cbd2(r_seed, (4u64 + i).to_u8(), mut scratch)
+        mlkem_poly_add_in_place(mut acc, scratch)
+        let ct_off: u64 = i * 352u64
+        mlkem_compress_encode_11(acc, mut ct_out[ct_off..(ct_off + 352u64)])
+    }
+
+    for idx in 0..256u64 { acc[idx] = 0u16 }
+    for i in 0..4u64 {
+        let ek_off: u64 = i * 384u64
+        mlkem_poly_decode_12_unchecked(ek[ek_off..(ek_off + 384u64)], mut a_cell)
+        let i_off: u64 = i << 8u64
+        mlkem_basemul_acc(a_cell, r_hat[i_off..(i_off + 256u64)], mut acc)
+    }
+    mlkem_inv_ntt(mut acc)
+    mlkem_cbd2(r_seed, 8u8, mut scratch)
+    mlkem_poly_add_in_place(mut acc, scratch)
+    mlkem_decode_decompress_1(m, mut scratch)
+    mlkem_poly_add_in_place(mut acc, scratch)
+    mlkem_compress_encode_5(acc, mut ct_out[1408..1568])
+}
+
+/// ML-KEM-768 K-PKE.Decrypt (FIPS 203 Algorithm 15) into `m_out` in constant time with zero heap
+/// allocations.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn mlkem768_pke_decrypt_into(s_hat: [u16], ct: [u8], mut m_out: [u8])
+    requires s_hat.len == 768 && ct.len == MLKEM768_CT_LEN && m_out.len == 32 {
+    let u_i: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut u_i)
+    let acc: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut acc)
+    for i in 0..3u64 {
+        let ct_off: u64 = i * 320u64
+        mlkem_decode_decompress_10(ct[ct_off..(ct_off + 320u64)], mut u_i)
+        mlkem_ntt(mut u_i)
+        let s_off: u64 = i << 8u64
+        mlkem_basemul_acc(s_hat[s_off..(s_off + 256u64)], u_i, mut acc)
+    }
+    mlkem_inv_ntt(mut acc)
+    mlkem_decode_decompress_4(ct[960..1088], mut u_i)
+    mlkem_poly_sub_in_place(mut u_i, acc)
+    mlkem_compress_encode_1(u_i, mut m_out)
+}
+
+/// ML-KEM-1024 K-PKE.Decrypt (FIPS 203 Algorithm 15) into `m_out` in constant time with zero heap
+/// allocations.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn mlkem1024_pke_decrypt_into(s_hat: [u16], ct: [u8], mut m_out: [u8])
+    requires s_hat.len == 1024 && ct.len == MLKEM1024_CT_LEN && m_out.len == 32 {
+    let u_i: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut u_i)
+    let acc: [u16; 256] = [0u16; 256]
+    defer std.mem.volatile_zero_slice(mut acc)
+    for i in 0..4u64 {
+        let ct_off: u64 = i * 352u64
+        mlkem_decode_decompress_11(ct[ct_off..(ct_off + 352u64)], mut u_i)
+        mlkem_ntt(mut u_i)
+        let s_off: u64 = i << 8u64
+        mlkem_basemul_acc(s_hat[s_off..(s_off + 256u64)], u_i, mut acc)
+    }
+    mlkem_inv_ntt(mut acc)
+    mlkem_decode_decompress_5(ct[1408..1568], mut u_i)
+    mlkem_poly_sub_in_place(mut u_i, acc)
+    mlkem_compress_encode_1(u_i, mut m_out)
+}
+
+/// Shared constant-time ML-KEM-768 decapsulation core (FIPS 203 Algorithm 18).
+///
+/// Low-level entry point called by [[Mlkem768DecapKey.decaps_into]] and constant-time audit
+/// harnesses. Callers must pass pre-validated `s_hat` (`< 3329`), `ek` (`< 3329`), and `h = H(ek)`;
+/// prefer [[Mlkem768DecapKey.from_expanded]] or [[mlkem768_decaps_into]] for untrusted keys.
+@budget(max_heap_allocs: 0)
+pub fn mlkem768_decaps_core(s_hat: [u16], ek: [u8], h: [u8], z: [u8], ct: [u8], mut ss: [u8])
+    requires s_hat.len == 768 && ek.len == MLKEM768_EK_LEN && h.len == 32 && z.len == 32
+        && ct.len == MLKEM768_CT_LEN && ss.len == MLKEM_SHARED_LEN {
+    let m: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut m)
+    mlkem768_pke_decrypt_into(s_hat, ct, mut m)
+
+    let g_in: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut g_in)
+    let _ = std.slice.copy_bytes(mut g_in[0..32], m)
+    let _ = std.slice.copy_bytes(mut g_in[32..64], h)
+    let g_out: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut g_out)
+    sha3_512_into(g_in, mut g_out)
+
+    let j_xof: Shake256 = Shake256.new()
+    defer j_xof.wipe()
+    j_xof.update(z)
+    j_xof.update(ct)
+    j_xof.finish_into_wipe(mut ss)
+
+    let c1: [u8; 1088] = [0u8; 1088]
+    defer std.mem.volatile_zero(mut c1)
+    mlkem768_pke_encrypt_unchecked(ek, m, g_out[32..64], mut c1)
+
+    let eq: u8 = ct_eq_fixed_u8(ct, c1)
+    ct_copy_if(eq, mut ss, g_out[0..32])
+}
+
+/// Shared constant-time ML-KEM-1024 decapsulation core (FIPS 203 Algorithm 18).
+///
+/// Low-level entry point called by [[Mlkem1024DecapKey.decaps_into]] and constant-time audit
+/// harnesses. Callers must pass pre-validated `s_hat` (`< 3329`), `ek` (`< 3329`), and `h = H(ek)`;
+/// prefer [[Mlkem1024DecapKey.from_expanded]] or [[mlkem1024_decaps_into]] for untrusted keys.
+@budget(max_heap_allocs: 0)
+pub fn mlkem1024_decaps_core(s_hat: [u16], ek: [u8], h: [u8], z: [u8], ct: [u8], mut ss: [u8])
+    requires s_hat.len == 1024 && ek.len == MLKEM1024_EK_LEN && h.len == 32 && z.len == 32
+        && ct.len == MLKEM1024_CT_LEN && ss.len == MLKEM_SHARED_LEN {
+    let m: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut m)
+    mlkem1024_pke_decrypt_into(s_hat, ct, mut m)
+
+    let g_in: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut g_in)
+    let _ = std.slice.copy_bytes(mut g_in[0..32], m)
+    let _ = std.slice.copy_bytes(mut g_in[32..64], h)
+    let g_out: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut g_out)
+    sha3_512_into(g_in, mut g_out)
+
+    let j_xof: Shake256 = Shake256.new()
+    defer j_xof.wipe()
+    j_xof.update(z)
+    j_xof.update(ct)
+    j_xof.finish_into_wipe(mut ss)
+
+    let c1: [u8; 1568] = [0u8; 1568]
+    defer std.mem.volatile_zero(mut c1)
+    mlkem1024_pke_encrypt_unchecked(ek, m, g_out[32..64], mut c1)
+
+    let eq: u8 = ct_eq_fixed_u8(ct, c1)
+    ct_copy_if(eq, mut ss, g_out[0..32])
+}
+
+/// Parsed, validated ML-KEM-768 decapsulation key that must be explicitly wiped with
+/// [[Mlkem768DecapKey.wipe]].
+pub linear struct Mlkem768DecapKey {
+    priv s_hat: [u16; 768]
+    priv ek: [u8; 1184]
+    priv h: [u8; 32]
+    priv z: [u8; 32]
+}
+
+impl std.Show for Mlkem768DecapKey {
+    fn show(_x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+/// Derives a parsed ML-KEM-768 decapsulation key from a 64-byte `d || z` seed (FIPS 203
+/// Algorithm 16) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn Mlkem768DecapKey.from_seed(seed: [u8; 64]) -> Mlkem768DecapKey {
+    let s_hat: [u16; 768] = [0u16; 768]
+    let ek: [u8; 1184] = [0u8; 1184]
+    let h: [u8; 32] = [0u8; 32]
+    let z: [u8; 32] = [0u8; 32]
+    mlkem_keygen_core(seed[0..32], 3u64, mut s_hat, mut ek, mut h)
+    let _ = std.slice.copy_bytes(mut z, seed[32..64])
+    Mlkem768DecapKey { s_hat, ek, h, z }
+}
+
+/// Parses and validates an expanded 2400-byte ML-KEM-768 decapsulation key per FIPS 203 §7.3
+/// (exact length, all `s` coefficients `< 3329`, all embedded `ek` coefficients `< 3329`, and
+/// `H(ek) == h`).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn Mlkem768DecapKey.from_expanded(dk: [u8]) -> Mlkem768DecapKey fails { MlkemError } {
+    if dk.len != MLKEM768_DK_LEN { fail .BadDecapsulationKey }
+    let ek_slice: [u8] = dk[1152..2336]
+    if !mlkem_validate_ek(ek_slice, 3u64) { fail .BadDecapsulationKey }
+    let h: [u8; 32] = [0u8; 32]
+    sha3_256_into(ek_slice, mut h)
+    if !ct_eq_fixed(h, dk[2336..2368]) { fail .BadDecapsulationKey }
+
+    let s_hat: [u16; 768] = [0u16; 768]
+    let ok: bool = true
+    for i in 0..3u64 {
+        let dk_off: u64 = i * 384u64
+        let s_off: u64 = i << 8u64
+        if !mlkem_poly_decode_12_checked(dk[dk_off..(dk_off + 384u64)], mut s_hat[s_off..(s_off + 256u64)]) {
+            ok = false
+        }
+    }
+    if !ok {
+        std.mem.volatile_zero_slice(mut s_hat)
+        fail .BadDecapsulationKey
+    }
+
+    let ek: [u8; 1184] = [0u8; 1184]
+    let _ = std.slice.copy_bytes(mut ek, ek_slice)
+    let z: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut z, dk[2368..2400])
+    Mlkem768DecapKey { s_hat, ek, h, z }
+}
+
+/// Decapsulates `ct` using a validated [[Mlkem768DecapKey]], writing the 32-byte shared secret
+/// (or implicit-rejection secret `J(z || ct)`) into `ss` in constant time with zero heap
+/// allocations.
+@budget(max_heap_allocs: 0)
+pub fn Mlkem768DecapKey.decaps_into(dk: Mlkem768DecapKey, ct: [u8], mut ss: [u8])
+    fails { MlkemError }
+    requires ss.len == MLKEM_SHARED_LEN {
+    if ct.len != MLKEM768_CT_LEN { fail .BadCiphertext }
+    mlkem768_decaps_core(dk.s_hat, dk.ek, dk.h, dk.z, ct, mut ss)
+}
+
+/// Borrows the embedded 1184-byte encapsulation key of `dk`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Mlkem768DecapKey.ek_bytes(dk: Mlkem768DecapKey) -> [u8] from { dk } {
+    mlkem_arr_bytes(dk.ek)
+}
+
+/// Zeroizes all fields of `dk` via volatile writes and consumes the linear key.
+@budget(max_heap_allocs: 0)
+pub fn Mlkem768DecapKey.wipe(move dk: Mlkem768DecapKey) {
+    let Mlkem768DecapKey { s_hat, ek, h, z } = dk
+    std.mem.volatile_zero_slice(mut s_hat)
+    std.mem.volatile_zero(mut ek)
+    std.mem.volatile_zero(mut h)
+    std.mem.volatile_zero(mut z)
+}
+
+/// Parsed, validated ML-KEM-1024 decapsulation key that must be explicitly wiped with
+/// [[Mlkem1024DecapKey.wipe]].
+pub linear struct Mlkem1024DecapKey {
+    priv s_hat: [u16; 1024]
+    priv ek: [u8; 1568]
+    priv h: [u8; 32]
+    priv z: [u8; 32]
+}
+
+impl std.Show for Mlkem1024DecapKey {
+    fn show(_x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+/// Derives a parsed ML-KEM-1024 decapsulation key from a 64-byte `d || z` seed (FIPS 203
+/// Algorithm 16) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn Mlkem1024DecapKey.from_seed(seed: [u8; 64]) -> Mlkem1024DecapKey {
+    let s_hat: [u16; 1024] = [0u16; 1024]
+    let ek: [u8; 1568] = [0u8; 1568]
+    let h: [u8; 32] = [0u8; 32]
+    let z: [u8; 32] = [0u8; 32]
+    mlkem_keygen_core(seed[0..32], 4u64, mut s_hat, mut ek, mut h)
+    let _ = std.slice.copy_bytes(mut z, seed[32..64])
+    Mlkem1024DecapKey { s_hat, ek, h, z }
+}
+
+/// Parses and validates an expanded 3168-byte ML-KEM-1024 decapsulation key per FIPS 203 §7.3
+/// (exact length, all `s` coefficients `< 3329`, all embedded `ek` coefficients `< 3329`, and
+/// `H(ek) == h`).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn Mlkem1024DecapKey.from_expanded(dk: [u8]) -> Mlkem1024DecapKey fails { MlkemError } {
+    if dk.len != MLKEM1024_DK_LEN { fail .BadDecapsulationKey }
+    let ek_slice: [u8] = dk[1536..3104]
+    if !mlkem_validate_ek(ek_slice, 4u64) { fail .BadDecapsulationKey }
+    let h: [u8; 32] = [0u8; 32]
+    sha3_256_into(ek_slice, mut h)
+    if !ct_eq_fixed(h, dk[3104..3136]) { fail .BadDecapsulationKey }
+
+    let s_hat: [u16; 1024] = [0u16; 1024]
+    let ok: bool = true
+    for i in 0..4u64 {
+        let dk_off: u64 = i * 384u64
+        let s_off: u64 = i << 8u64
+        if !mlkem_poly_decode_12_checked(dk[dk_off..(dk_off + 384u64)], mut s_hat[s_off..(s_off + 256u64)]) {
+            ok = false
+        }
+    }
+    if !ok {
+        std.mem.volatile_zero_slice(mut s_hat)
+        fail .BadDecapsulationKey
+    }
+
+    let ek: [u8; 1568] = [0u8; 1568]
+    let _ = std.slice.copy_bytes(mut ek, ek_slice)
+    let z: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut z, dk[3136..3168])
+    Mlkem1024DecapKey { s_hat, ek, h, z }
+}
+
+/// Decapsulates `ct` using a validated [[Mlkem1024DecapKey]], writing the 32-byte shared secret
+/// (or implicit-rejection secret `J(z || ct)`) into `ss` in constant time with zero heap
+/// allocations.
+@budget(max_heap_allocs: 0)
+pub fn Mlkem1024DecapKey.decaps_into(dk: Mlkem1024DecapKey, ct: [u8], mut ss: [u8])
+    fails { MlkemError }
+    requires ss.len == MLKEM_SHARED_LEN {
+    if ct.len != MLKEM1024_CT_LEN { fail .BadCiphertext }
+    mlkem1024_decaps_core(dk.s_hat, dk.ek, dk.h, dk.z, ct, mut ss)
+}
+
+/// Borrows the embedded 1568-byte encapsulation key of `dk`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Mlkem1024DecapKey.ek_bytes(dk: Mlkem1024DecapKey) -> [u8] from { dk } {
+    mlkem_arr_bytes(dk.ek)
+}
+
+/// Zeroizes all fields of `dk` via volatile writes and consumes the linear key.
+@budget(max_heap_allocs: 0)
+pub fn Mlkem1024DecapKey.wipe(move dk: Mlkem1024DecapKey) {
+    let Mlkem1024DecapKey { s_hat, ek, h, z } = dk
+    std.mem.volatile_zero_slice(mut s_hat)
+    std.mem.volatile_zero(mut ek)
+    std.mem.volatile_zero(mut h)
+    std.mem.volatile_zero(mut z)
+}
+
+/// Deterministically generates an ML-KEM-768 keypair (`ek`, `dk`) from a 64-byte `d || z` seed
+/// (FIPS 203 Algorithm 16) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn mlkem768_keygen_from_seed_into(seed: [u8; 64], mut ek: [u8], mut dk: [u8])
+    requires ek.len == MLKEM768_EK_LEN && dk.len == MLKEM768_DK_LEN {
+    let s_hat: [u16; 768] = [0u16; 768]
+    defer std.mem.volatile_zero_slice(mut s_hat)
+    mlkem_keygen_core(seed[0..32], 3u64, mut s_hat, mut ek, mut dk[2336..2368])
+    for i in 0..3u64 {
+        let s_off: u64 = i << 8u64
+        let dk_off: u64 = i * 384u64
+        mlkem_poly_encode_12(s_hat[s_off..(s_off + 256u64)], mut dk[dk_off..(dk_off + 384u64)])
+    }
+    let _ = std.slice.copy_bytes(mut dk[1152..2336], ek)
+    let _ = std.slice.copy_bytes(mut dk[2368..2400], seed[32..64])
+}
+
+/// Deterministically encapsulates against `ek` using 32-byte randomness `m` (FIPS 203 Algorithm
+/// 17) with strict §7.2 encapsulation-key validation and zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn mlkem768_encaps_deterministic_into(ek: [u8], m: [u8; 32], mut ct: [u8], mut ss: [u8])
+    fails { MlkemError }
+    requires ct.len == MLKEM768_CT_LEN && ss.len == MLKEM_SHARED_LEN {
+    if !mlkem_validate_ek(ek, 3u64) { fail .BadEncapsulationKey }
+    let g_in: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut g_in)
+    let _ = std.slice.copy_bytes(mut g_in[0..32], m)
+    sha3_256_into(ek, mut g_in[32..64])
+    let g_out: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut g_out)
+    sha3_512_into(g_in, mut g_out)
+    let _ = std.slice.copy_bytes(mut ss, g_out[0..32])
+    mlkem768_pke_encrypt_unchecked(ek, m, g_out[32..64], mut ct)
+}
+
+/// Validates expanded `dk` per FIPS 203 §7.3, decapsulates `ct` into `ss`, and wipes all parsed
+/// secret key material on both success and failure, with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn mlkem768_decaps_into(dk: [u8], ct: [u8], mut ss: [u8])
+    fails { MlkemError }
+    requires ss.len == MLKEM_SHARED_LEN {
+    let key: Mlkem768DecapKey = Mlkem768DecapKey.from_expanded(dk)?
+    defer Mlkem768DecapKey.wipe(move key)
+    key.decaps_into(ct, mut ss)?
+}
+
+/// Re-expands an ML-KEM-768 keypair from a 64-byte `d || z` seed directly on the stack,
+/// decapsulates `ct` into `ss`, and zeroizes all derived key material via `defer`, with zero
+/// heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn mlkem768_decaps_from_seed_into(seed: [u8; 64], ct: [u8], mut ss: [u8])
+    fails { MlkemError }
+    requires ss.len == MLKEM_SHARED_LEN {
+    if ct.len != MLKEM768_CT_LEN { fail .BadCiphertext }
+    let s_hat: [u16; 768] = [0u16; 768]
+    defer std.mem.volatile_zero_slice(mut s_hat)
+    let ek: [u8; 1184] = [0u8; 1184]
+    defer std.mem.volatile_zero(mut ek)
+    let h: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut h)
+    mlkem_keygen_core(seed[0..32], 3u64, mut s_hat, mut ek, mut h)
+    mlkem768_decaps_core(s_hat, ek, h, seed[32..64], ct, mut ss)
+}
+
+/// Deterministically generates an ML-KEM-1024 keypair (`ek`, `dk`) from a 64-byte `d || z` seed
+/// (FIPS 203 Algorithm 16) with zero heap allocations.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn mlkem1024_keygen_from_seed_into(seed: [u8; 64], mut ek: [u8], mut dk: [u8])
+    requires ek.len == MLKEM1024_EK_LEN && dk.len == MLKEM1024_DK_LEN {
+    let s_hat: [u16; 1024] = [0u16; 1024]
+    defer std.mem.volatile_zero_slice(mut s_hat)
+    mlkem_keygen_core(seed[0..32], 4u64, mut s_hat, mut ek, mut dk[3104..3136])
+    for i in 0..4u64 {
+        let s_off: u64 = i << 8u64
+        let dk_off: u64 = i * 384u64
+        mlkem_poly_encode_12(s_hat[s_off..(s_off + 256u64)], mut dk[dk_off..(dk_off + 384u64)])
+    }
+    let _ = std.slice.copy_bytes(mut dk[1536..3104], ek)
+    let _ = std.slice.copy_bytes(mut dk[3136..3168], seed[32..64])
+}
+
+/// Deterministically encapsulates against `ek` using 32-byte randomness `m` (FIPS 203 Algorithm
+/// 17) with strict §7.2 encapsulation-key validation and zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn mlkem1024_encaps_deterministic_into(ek: [u8], m: [u8; 32], mut ct: [u8], mut ss: [u8])
+    fails { MlkemError }
+    requires ct.len == MLKEM1024_CT_LEN && ss.len == MLKEM_SHARED_LEN {
+    if !mlkem_validate_ek(ek, 4u64) { fail .BadEncapsulationKey }
+    let g_in: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut g_in)
+    let _ = std.slice.copy_bytes(mut g_in[0..32], m)
+    sha3_256_into(ek, mut g_in[32..64])
+    let g_out: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut g_out)
+    sha3_512_into(g_in, mut g_out)
+    let _ = std.slice.copy_bytes(mut ss, g_out[0..32])
+    mlkem1024_pke_encrypt_unchecked(ek, m, g_out[32..64], mut ct)
+}
+
+/// Validates expanded `dk` per FIPS 203 §7.3, decapsulates `ct` into `ss`, and wipes all parsed
+/// secret key material on both success and failure, with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn mlkem1024_decaps_into(dk: [u8], ct: [u8], mut ss: [u8])
+    fails { MlkemError }
+    requires ss.len == MLKEM_SHARED_LEN {
+    let key: Mlkem1024DecapKey = Mlkem1024DecapKey.from_expanded(dk)?
+    defer Mlkem1024DecapKey.wipe(move key)
+    key.decaps_into(ct, mut ss)?
+}
+
+/// Re-expands an ML-KEM-1024 keypair from a 64-byte `d || z` seed directly on the stack,
+/// decapsulates `ct` into `ss`, and zeroizes all derived key material via `defer`, with zero
+/// heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn mlkem1024_decaps_from_seed_into(seed: [u8; 64], ct: [u8], mut ss: [u8])
+    fails { MlkemError }
+    requires ss.len == MLKEM_SHARED_LEN {
+    if ct.len != MLKEM1024_CT_LEN { fail .BadCiphertext }
+    let s_hat: [u16; 1024] = [0u16; 1024]
+    defer std.mem.volatile_zero_slice(mut s_hat)
+    let ek: [u8; 1568] = [0u8; 1568]
+    defer std.mem.volatile_zero(mut ek)
+    let h: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut h)
+    mlkem_keygen_core(seed[0..32], 4u64, mut s_hat, mut ek, mut h)
+    mlkem1024_decaps_core(s_hat, ek, h, seed[32..64], ct, mut ss)
+}

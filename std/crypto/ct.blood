@@ -37,11 +37,13 @@ pub fn ct_eq(a: [u8], b: [u8]) -> bool {
     ct_is_zero_u64(diff) == 1u64
 }
 
-/// Whether equal-length slices `a` and `b` hold the same bytes, with no early exit and no
-/// secret-tainted index clamping (comparing 8-byte little-endian words plus any trailing bytes so
-/// every bounds-check branch depends solely on the public slice length, never on a `black_box`
-/// index or byte content).
-pub fn ct_eq_fixed(a: [u8], b: [u8]) -> bool requires a.len == b.len {
+/// `1u8` when equal-length slices `a` and `b` hold the same bytes and `0u8` otherwise, with no
+/// early exit and no secret-tainted index clamping (comparing 8-byte little-endian words plus any
+/// trailing bytes so every bounds-check branch depends solely on the public slice length, never
+/// on a `black_box` index or byte content). The `{0, 1}` return contract matches
+/// [[ct_copy_if]]'s `bit` argument, so callers can pass the result directly.
+@budget(max_heap_allocs: 0)
+pub fn ct_eq_fixed_u8(a: [u8], b: [u8]) -> u8 requires a.len == b.len {
     let n: u64 = a.len
     let full: u64 = n & ~7u64
     let diff: u64 = 0u64.black_box()
@@ -56,7 +58,15 @@ pub fn ct_eq_fixed(a: [u8], b: [u8]) -> bool requires a.len == b.len {
         diff = (diff | d).black_box()
         i = i + 1
     }
-    ct_is_zero_u64(diff) == 1u64
+    ct_is_zero_u64(diff).to_u8()
+}
+
+/// Whether equal-length slices `a` and `b` hold the same bytes, with no early exit and no
+/// secret-tainted index clamping (comparing 8-byte little-endian words plus any trailing bytes so
+/// every bounds-check branch depends solely on the public slice length, never on a `black_box`
+/// index or byte content).
+pub fn ct_eq_fixed(a: [u8], b: [u8]) -> bool requires a.len == b.len {
+    ct_eq_fixed_u8(a, b) == 1u8
 }
 
 /// Constant-time 16-byte tag equality using two `u64` words and `black_box` barriers.

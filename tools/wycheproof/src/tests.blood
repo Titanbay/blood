@@ -270,3 +270,80 @@ test "spki wrapper rejects trailing issuerUniqueID and asn runners validate poli
     let rsa_sha1_bad = run_rsa_pkcs1("rsa", "{\"numberOfTests\":1,\"testGroups\":[{\"keySize\":2048,\"sha\":\"SHA-1\",\"publicKeyDer\":\"00\",\"publicKey\":{\"modulus\":\"00a2b451a07d0aa5f96e455671513550514a8a5b462ebef717094fa1fee82224e637f9746d3f7cafd31878d80325b6ef5a1700f65903b469429e89d6eac8845097b5ab393189db92512ed8a7711a1253facd20f79c15e8247f3d3e42e46e48c98e254a2fe9765313a03eff8f17e1a029397a1fa26a8dce26f490ed81299615d9814c22da610428e09c7d9658594266f5c021d0fceca08d945a12be82de4d1ece6b4c03145b5d3495d4ed5411eb878daf05fd7afc3e09ada0f1126422f590975a1969816f48698bcbba1b4d9cae79d460d8f9f85e7975005d9bc22c4e5ac0f7c1a45d12569a62807d3b9a02e5a530e773066f453d1f5b4c2e9cf7820283f742b9d5\",\"publicExponent\":\"010001\"},\"tests\":[{\"tcId\":1,\"msg\":\"\",\"sig\":\"\",\"result\":\"valid\",\"flags\":[]}]}]}", 1)
     assert rsa_sha1_bad.failed == 1 && rsa_sha1_bad.skipped == 0
 }
+
+test "mlkem inline vectors cover all four schemas including optional K and optional ek" {
+    let seed: [u8; 64] = [0x42u8; 64]
+    let m: [u8; 32] = [0x17u8; 32]
+    let seed_hex = std.enc.hex_str(seed)
+    let m_hex = std.enc.hex_str(m)
+
+    // ML-KEM-768
+    let ek768: [u8; 1184] = [0u8; 1184]
+    let dk768: [u8; 2400] = [0u8; 2400]
+    let ct768: [u8; 1088] = [0u8; 1088]
+    let ss768: [u8; 32] = [0u8; 32]
+    std.crypto.mlkem768_keygen_from_seed_into(seed, mut ek768, mut dk768)
+    std.crypto.mlkem768_encaps_deterministic_into(ek768, m, mut ct768, mut ss768)?
+    let ek768_hex = std.enc.hex_str(ek768)
+    let dk768_hex = std.enc.hex_str(dk768)
+    let ct768_hex = std.enc.hex_str(ct768)
+    let ss768_hex = std.enc.hex_str(ss768)
+
+    let kg_json = "{\"numberOfTests\":1,\"testGroups\":[{\"parameterSet\":\"ML-KEM-768\",\"tests\":[{\"tcId\":1,\"seed\":\"$seed_hex\",\"ek\":\"$ek768_hex\",\"dk\":\"$dk768_hex\",\"result\":\"valid\"}]}]}"
+    let c_kg = run_mlkem_keygen_seed("mlkem_768_kg", MlkemParam.P768, kg_json, 1)
+    assert c_kg.passed == 1 && c_kg.skipped == 0 && c_kg.failed == 0
+
+    let bad_param_json = "{\"numberOfTests\":1,\"testGroups\":[{\"parameterSet\":\"ML-KEM-1024\",\"tests\":[{\"tcId\":1,\"seed\":\"$seed_hex\",\"ek\":\"$ek768_hex\",\"dk\":\"$dk768_hex\",\"result\":\"valid\"}]}]}"
+    let c_bp = run_mlkem_keygen_seed("mlkem_768_kg", MlkemParam.P768, bad_param_json, 1)
+    assert c_bp.failed == 1 && c_bp.passed == 0
+
+    // Modulus overflow: set first coefficient (12-bit LE) to 0x0FFF = 4095 >= 3329.
+    let bad_ek768: [u8; 1184] = ek768
+    bad_ek768[0] = 0xFFu8
+    bad_ek768[1] = bad_ek768[1] | 0x0Fu8
+    let bad_ek768_hex = std.enc.hex_str(bad_ek768)
+    let enc_json = "{\"numberOfTests\":3,\"testGroups\":[{\"parameterSet\":\"ML-KEM-768\",\"tests\":[{\"tcId\":1,\"ek\":\"$ek768_hex\",\"m\":\"$m_hex\",\"c\":\"$ct768_hex\",\"K\":\"$ss768_hex\",\"result\":\"valid\",\"flags\":[]},{\"tcId\":2,\"ek\":\"$bad_ek768_hex\",\"m\":\"$m_hex\",\"c\":\"\",\"K\":\"\",\"result\":\"invalid\",\"flags\":[\"ModulusOverflow\"]},{\"tcId\":3,\"ek\":\"0011\",\"m\":\"$m_hex\",\"c\":\"\",\"K\":\"\",\"result\":\"invalid\",\"flags\":[]}]}]}"
+    let c_enc = run_mlkem_encaps("mlkem_768_enc", MlkemParam.P768, enc_json, 3)
+    assert c_enc.passed == 3 && c_enc.skipped == 0 && c_enc.failed == 0
+
+    // Semi-expanded decaps: valid with K, invalid with optional K omitted (bad dk len, bad ct len, corrupted H(ek)).
+    let bad_dk768: [u8; 2400] = dk768
+    bad_dk768[2336] = bad_dk768[2336] ^ 0x01u8
+    let bad_dk768_hex = std.enc.hex_str(bad_dk768)
+    let semi_json = "{\"numberOfTests\":4,\"testGroups\":[{\"parameterSet\":\"ML-KEM-768\",\"tests\":[{\"tcId\":1,\"ek\":\"$ek768_hex\",\"dk\":\"$dk768_hex\",\"c\":\"$ct768_hex\",\"K\":\"$ss768_hex\",\"result\":\"valid\",\"flags\":[]},{\"tcId\":2,\"ek\":\"$ek768_hex\",\"dk\":\"0011\",\"c\":\"$ct768_hex\",\"result\":\"invalid\",\"flags\":[\"IncorrectDecapsulationKeyLength\"]},{\"tcId\":3,\"ek\":\"$ek768_hex\",\"dk\":\"$dk768_hex\",\"c\":\"0011\",\"result\":\"invalid\",\"flags\":[\"IncorrectCiphertextLength\"]},{\"tcId\":4,\"ek\":\"$ek768_hex\",\"dk\":\"$bad_dk768_hex\",\"c\":\"$ct768_hex\",\"result\":\"invalid\",\"flags\":[\"InvalidDecapsulationKey\"]}]}]}"
+    let c_semi = run_mlkem_semi_expanded_decaps("mlkem_768_semi", MlkemParam.P768, semi_json, 4)
+    assert c_semi.passed == 4 && c_semi.skipped == 0 && c_semi.failed == 0
+
+    let semi_miss_k = "{\"numberOfTests\":1,\"testGroups\":[{\"parameterSet\":\"ML-KEM-768\",\"tests\":[{\"tcId\":1,\"ek\":\"$ek768_hex\",\"dk\":\"$dk768_hex\",\"c\":\"$ct768_hex\",\"result\":\"valid\",\"flags\":[]}]}]}"
+    let c_smk = run_mlkem_semi_expanded_decaps("mlkem_768_semi", MlkemParam.P768, semi_miss_k, 1)
+    assert c_smk.failed == 1 && c_smk.passed == 0
+
+    // Seed-based decaps: valid with ek present, valid with optional ek omitted, invalid seed len, invalid ct len.
+    let dec_json = "{\"numberOfTests\":4,\"testGroups\":[{\"parameterSet\":\"ML-KEM-768\",\"tests\":[{\"tcId\":1,\"seed\":\"$seed_hex\",\"ek\":\"$ek768_hex\",\"c\":\"$ct768_hex\",\"K\":\"$ss768_hex\",\"result\":\"valid\",\"flags\":[]},{\"tcId\":2,\"seed\":\"$seed_hex\",\"c\":\"$ct768_hex\",\"K\":\"$ss768_hex\",\"result\":\"valid\",\"flags\":[]},{\"tcId\":3,\"seed\":\"0011\",\"c\":\"$ct768_hex\",\"K\":\"\",\"result\":\"invalid\",\"flags\":[]},{\"tcId\":4,\"seed\":\"$seed_hex\",\"ek\":\"$ek768_hex\",\"c\":\"0011\",\"K\":\"\",\"result\":\"invalid\",\"flags\":[]}]}]}"
+    let c_dec = run_mlkem_decaps("mlkem_768", MlkemParam.P768, dec_json, 4)
+    assert c_dec.passed == 4 && c_dec.skipped == 0 && c_dec.failed == 0
+
+    let dec_bad_ek = "{\"numberOfTests\":1,\"testGroups\":[{\"parameterSet\":\"ML-KEM-768\",\"tests\":[{\"tcId\":1,\"seed\":\"$seed_hex\",\"ek\":\"$bad_ek768_hex\",\"c\":\"$ct768_hex\",\"K\":\"$ss768_hex\",\"result\":\"valid\",\"flags\":[]}]}]}"
+    let c_dbe = run_mlkem_decaps("mlkem_768", MlkemParam.P768, dec_bad_ek, 1)
+    assert c_dbe.failed == 1 && c_dbe.passed == 0
+
+    // ML-KEM-1024 smoke check across keygen_seed and seed-based decaps (with optional ek omitted).
+    let ek1024: [u8; 1568] = [0u8; 1568]
+    let dk1024: [u8; 3168] = [0u8; 3168]
+    let ct1024: [u8; 1568] = [0u8; 1568]
+    let ss1024: [u8; 32] = [0u8; 32]
+    std.crypto.mlkem1024_keygen_from_seed_into(seed, mut ek1024, mut dk1024)
+    std.crypto.mlkem1024_encaps_deterministic_into(ek1024, m, mut ct1024, mut ss1024)?
+    let ek1024_hex = std.enc.hex_str(ek1024)
+    let dk1024_hex = std.enc.hex_str(dk1024)
+    let ct1024_hex = std.enc.hex_str(ct1024)
+    let ss1024_hex = std.enc.hex_str(ss1024)
+
+    let kg1024_json = "{\"numberOfTests\":1,\"testGroups\":[{\"parameterSet\":\"ML-KEM-1024\",\"tests\":[{\"tcId\":1,\"seed\":\"$seed_hex\",\"ek\":\"$ek1024_hex\",\"dk\":\"$dk1024_hex\",\"result\":\"valid\"}]}]}"
+    let c_kg1024 = run_mlkem_keygen_seed("mlkem_1024_kg", MlkemParam.P1024, kg1024_json, 1)
+    assert c_kg1024.passed == 1 && c_kg1024.skipped == 0 && c_kg1024.failed == 0
+
+    let dec1024_json = "{\"numberOfTests\":1,\"testGroups\":[{\"parameterSet\":\"ML-KEM-1024\",\"tests\":[{\"tcId\":1,\"seed\":\"$seed_hex\",\"c\":\"$ct1024_hex\",\"K\":\"$ss1024_hex\",\"result\":\"valid\",\"flags\":[]}]}]}"
+    let c_dec1024 = run_mlkem_decaps("mlkem_1024", MlkemParam.P1024, dec1024_json, 1)
+    assert c_dec1024.passed == 1 && c_dec1024.skipped == 0 && c_dec1024.failed == 0
+}

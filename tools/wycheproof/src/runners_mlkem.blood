@@ -1,0 +1,282 @@
+/// Wycheproof v1 runners for ML-KEM-768 and ML-KEM-1024 primitives in `std.crypto`.
+namespace wycheproof
+
+@derive(Copy, Eq)
+priv enum MlkemParam {
+    P768,
+    P1024,
+}
+
+priv fn mlkem_param_name(p: MlkemParam) -> str {
+    match p {
+        MlkemParam.P768 => "ML-KEM-768",
+        MlkemParam.P1024 => "ML-KEM-1024",
+    }
+}
+
+priv fn mlkem_ek_len(p: MlkemParam) -> u64 {
+    match p {
+        MlkemParam.P768 => std.crypto.MLKEM768_EK_LEN,
+        MlkemParam.P1024 => std.crypto.MLKEM1024_EK_LEN,
+    }
+}
+
+priv fn mlkem_dk_len(p: MlkemParam) -> u64 {
+    match p {
+        MlkemParam.P768 => std.crypto.MLKEM768_DK_LEN,
+        MlkemParam.P1024 => std.crypto.MLKEM1024_DK_LEN,
+    }
+}
+
+priv fn mlkem_ct_len(p: MlkemParam) -> u64 {
+    match p {
+        MlkemParam.P768 => std.crypto.MLKEM768_CT_LEN,
+        MlkemParam.P1024 => std.crypto.MLKEM1024_CT_LEN,
+    }
+}
+
+priv fn mlkem_keygen_from_seed(p: MlkemParam, seed: [u8; 64], mut ek: [u8], mut dk: [u8]) {
+    match p {
+        MlkemParam.P768 => std.crypto.mlkem768_keygen_from_seed_into(seed, mut ek, mut dk),
+        MlkemParam.P1024 => std.crypto.mlkem1024_keygen_from_seed_into(seed, mut ek, mut dk),
+    }
+}
+
+priv fn mlkem_encaps_deterministic(p: MlkemParam, ek: [u8], m: [u8; 32], mut ct: [u8], mut ss: [u8]) fails { std.crypto.MlkemError } {
+    match p {
+        MlkemParam.P768 => std.crypto.mlkem768_encaps_deterministic_into(ek, m, mut ct, mut ss)?,
+        MlkemParam.P1024 => std.crypto.mlkem1024_encaps_deterministic_into(ek, m, mut ct, mut ss)?,
+    }
+}
+
+priv fn mlkem_decaps(p: MlkemParam, dk: [u8], ct: [u8], mut ss: [u8]) fails { std.crypto.MlkemError } {
+    match p {
+        MlkemParam.P768 => std.crypto.mlkem768_decaps_into(dk, ct, mut ss)?,
+        MlkemParam.P1024 => std.crypto.mlkem1024_decaps_into(dk, ct, mut ss)?,
+    }
+}
+
+priv fn mlkem_decaps_from_seed(p: MlkemParam, seed: [u8; 64], ct: [u8], mut ss: [u8]) fails { std.crypto.MlkemError } {
+    match p {
+        MlkemParam.P768 => std.crypto.mlkem768_decaps_from_seed_into(seed, ct, mut ss)?,
+        MlkemParam.P1024 => std.crypto.mlkem1024_decaps_from_seed_into(seed, ct, mut ss)?,
+    }
+}
+
+priv fn run_mlkem_keygen_seed(suite: str, param: MlkemParam, raw: [u8], want_tests: u64) -> Counts {
+    let c = Counts {}
+    let file = try { std.json.decode_bytes<MlkemKeygenSeedFile>(raw)? } catch {
+        err => { note_fail(mut c, suite, 0, "json decode: $err"); return c }
+    }
+    let want_param = mlkem_param_name(param)
+    let ek_len = mlkem_ek_len(param)
+    let dk_len = mlkem_dk_len(param)
+    let seen: u64 = 0
+    for g in file.testGroups {
+        if g.parameterSet != want_param {
+            note_fail(mut c, suite, 0, "unexpected parameterSet ${g.parameterSet}, want $want_param")
+            seen += g.tests.len()
+            continue
+        }
+        for tc in g.tests {
+            seen += 1
+            if tc.result != "valid" {
+                note_fail(mut c, suite, tc.tcId, "unclassified result=${tc.result}")
+                continue
+            }
+            let seed = hex_to_bytes(tc.seed) ?? { note_fail(mut c, suite, tc.tcId, "bad seed hex"); continue }
+            let want_ek = hex_to_bytes(tc.ek) ?? { note_fail(mut c, suite, tc.tcId, "bad ek hex"); continue }
+            let want_dk = hex_to_bytes(tc.dk) ?? { note_fail(mut c, suite, tc.tcId, "bad dk hex"); continue }
+            let .Some(seed64) = to_arr64(seed.view_of()) else {
+                note_fail(mut c, suite, tc.tcId, "seed length ${seed.len()}, want 64")
+                continue
+            }
+            defer std.mem.volatile_zero(mut seed64)
+            let got_ek: [u8; 1568] = [0u8; 1568]
+            let got_dk: [u8; 3168] = [0u8; 3168]
+            defer std.mem.volatile_zero(mut got_dk)
+            mlkem_keygen_from_seed(param, seed64, mut got_ek[0..ek_len], mut got_dk[0..dk_len])
+            if !std.bytes.eq(got_ek[0..ek_len], want_ek.view_of()) {
+                note_fail(mut c, suite, tc.tcId, "ek mismatch")
+            } else if !std.bytes.eq(got_dk[0..dk_len], want_dk.view_of()) {
+                note_fail(mut c, suite, tc.tcId, "dk mismatch")
+            } else {
+                c.passed += 1
+            }
+        }
+    }
+    check_total(mut c, suite, file.numberOfTests, seen, want_tests)
+    c
+}
+
+priv fn run_mlkem_encaps(suite: str, param: MlkemParam, raw: [u8], want_tests: u64) -> Counts {
+    let c = Counts {}
+    let file = try { std.json.decode_bytes<MlkemEncapsFile>(raw)? } catch {
+        err => { note_fail(mut c, suite, 0, "json decode: $err"); return c }
+    }
+    let want_param = mlkem_param_name(param)
+    let ct_len = mlkem_ct_len(param)
+    let seen: u64 = 0
+    for g in file.testGroups {
+        if g.parameterSet != want_param {
+            note_fail(mut c, suite, 0, "unexpected parameterSet ${g.parameterSet}, want $want_param")
+            seen += g.tests.len()
+            continue
+        }
+        for tc in g.tests {
+            seen += 1
+            let ek = hex_to_bytes(tc.ek) ?? { note_fail(mut c, suite, tc.tcId, "bad ek hex"); continue }
+            let m = hex_to_bytes(tc.m) ?? { note_fail(mut c, suite, tc.tcId, "bad m hex"); continue }
+            let want_ct = hex_to_bytes(tc.c) ?? { note_fail(mut c, suite, tc.tcId, "bad c hex"); continue }
+            let want_k = hex_to_bytes(tc.K) ?? { note_fail(mut c, suite, tc.tcId, "bad K hex"); continue }
+            let .Some(m32) = to_arr32(m.view_of()) else {
+                note_fail(mut c, suite, tc.tcId, "m length ${m.len()}, want 32")
+                continue
+            }
+            defer std.mem.volatile_zero(mut m32)
+            let got_ct: [u8; 1568] = [0u8; 1568]
+            let got_ss: [u8; 32] = [0u8; 32]
+            defer std.mem.volatile_zero(mut got_ss)
+            let res = try mlkem_encaps_deterministic(param, ek.view_of(), m32, mut got_ct[0..ct_len], mut got_ss)
+            if tc.result == "valid" {
+                if res is .Err(_) {
+                    note_fail(mut c, suite, tc.tcId, "valid encaps rejected")
+                } else if !std.bytes.eq(got_ct[0..ct_len], want_ct.view_of()) {
+                    note_fail(mut c, suite, tc.tcId, "ciphertext mismatch")
+                } else if !std.bytes.eq(got_ss, want_k.view_of()) {
+                    note_fail(mut c, suite, tc.tcId, "shared secret mismatch")
+                } else {
+                    c.passed += 1
+                }
+            } else if tc.result == "invalid" {
+                match res {
+                    .Err(std.crypto.MlkemError.BadEncapsulationKey) => { c.passed += 1 }
+                    .Err(err) => note_fail(mut c, suite, tc.tcId, "unexpected MlkemError on invalid encaps: $err"),
+                    .Ok(_) => note_fail(mut c, suite, tc.tcId, "invalid encaps accepted"),
+                }
+            } else {
+                note_fail(mut c, suite, tc.tcId, "unclassified result=${tc.result} flags=[${join_flags(tc.flags)}]")
+            }
+        }
+    }
+    check_total(mut c, suite, file.numberOfTests, seen, want_tests)
+    c
+}
+
+priv fn run_mlkem_semi_expanded_decaps(suite: str, param: MlkemParam, raw: [u8], want_tests: u64) -> Counts {
+    let c = Counts {}
+    let file = try { std.json.decode_bytes<MlkemSemiExpandedDecapsFile>(raw)? } catch {
+        err => { note_fail(mut c, suite, 0, "json decode: $err"); return c }
+    }
+    let want_param = mlkem_param_name(param)
+    let seen: u64 = 0
+    for g in file.testGroups {
+        if g.parameterSet != want_param {
+            note_fail(mut c, suite, 0, "unexpected parameterSet ${g.parameterSet}, want $want_param")
+            seen += g.tests.len()
+            continue
+        }
+        for tc in g.tests {
+            seen += 1
+            let dk = hex_to_bytes(tc.dk) ?? { note_fail(mut c, suite, tc.tcId, "bad dk hex"); continue }
+            let ct = hex_to_bytes(tc.c) ?? { note_fail(mut c, suite, tc.tcId, "bad c hex"); continue }
+            let got_ss: [u8; 32] = [0u8; 32]
+            defer std.mem.volatile_zero(mut got_ss)
+            let res = try mlkem_decaps(param, dk.view_of(), ct.view_of(), mut got_ss)
+            if tc.result == "valid" {
+                let .Some(k_hex) = tc.K else {
+                    note_fail(mut c, suite, tc.tcId, "missing K on valid case")
+                    continue
+                }
+                let want_k = hex_to_bytes(k_hex) ?? { note_fail(mut c, suite, tc.tcId, "bad K hex"); continue }
+                if res is .Err(_) {
+                    note_fail(mut c, suite, tc.tcId, "valid semi-expanded decaps rejected")
+                } else if !std.bytes.eq(got_ss, want_k.view_of()) {
+                    note_fail(mut c, suite, tc.tcId, "shared secret mismatch")
+                } else {
+                    c.passed += 1
+                }
+            } else if tc.result == "invalid" {
+                if res is .Err(_) {
+                    c.passed += 1
+                } else {
+                    note_fail(mut c, suite, tc.tcId, "invalid semi-expanded decaps accepted")
+                }
+            } else {
+                note_fail(mut c, suite, tc.tcId, "unclassified result=${tc.result} flags=[${join_flags(tc.flags)}]")
+            }
+        }
+    }
+    check_total(mut c, suite, file.numberOfTests, seen, want_tests)
+    c
+}
+
+priv fn run_mlkem_decaps(suite: str, param: MlkemParam, raw: [u8], want_tests: u64) -> Counts {
+    let c = Counts {}
+    let file = try { std.json.decode_bytes<MlkemDecapsFile>(raw)? } catch {
+        err => { note_fail(mut c, suite, 0, "json decode: $err"); return c }
+    }
+    let want_param = mlkem_param_name(param)
+    let ek_len = mlkem_ek_len(param)
+    let dk_len = mlkem_dk_len(param)
+    let seen: u64 = 0
+    for g in file.testGroups {
+        if g.parameterSet != want_param {
+            note_fail(mut c, suite, 0, "unexpected parameterSet ${g.parameterSet}, want $want_param")
+            seen += g.tests.len()
+            continue
+        }
+        for tc in g.tests {
+            seen += 1
+            let seed = hex_to_bytes(tc.seed) ?? { note_fail(mut c, suite, tc.tcId, "bad seed hex"); continue }
+            let ct = hex_to_bytes(tc.c) ?? { note_fail(mut c, suite, tc.tcId, "bad c hex"); continue }
+            let want_k = hex_to_bytes(tc.K) ?? { note_fail(mut c, suite, tc.tcId, "bad K hex"); continue }
+            if tc.result == "valid" {
+                let .Some(seed64) = to_arr64(seed.view_of()) else {
+                    note_fail(mut c, suite, tc.tcId, "seed length ${seed.len()}, want 64")
+                    continue
+                }
+                defer std.mem.volatile_zero(mut seed64)
+                if tc.ek is .Some(ek_hex) {
+                    let want_ek = hex_to_bytes(ek_hex) ?? { note_fail(mut c, suite, tc.tcId, "bad ek hex"); continue }
+                    let got_ek: [u8; 1568] = [0u8; 1568]
+                    let got_dk: [u8; 3168] = [0u8; 3168]
+                    defer std.mem.volatile_zero(mut got_dk)
+                    mlkem_keygen_from_seed(param, seed64, mut got_ek[0..ek_len], mut got_dk[0..dk_len])
+                    if !std.bytes.eq(got_ek[0..ek_len], want_ek.view_of()) {
+                        note_fail(mut c, suite, tc.tcId, "ek mismatch")
+                        continue
+                    }
+                }
+                let got_ss: [u8; 32] = [0u8; 32]
+                defer std.mem.volatile_zero(mut got_ss)
+                let res = try mlkem_decaps_from_seed(param, seed64, ct.view_of(), mut got_ss)
+                if res is .Err(_) {
+                    note_fail(mut c, suite, tc.tcId, "valid decaps rejected")
+                } else if !std.bytes.eq(got_ss, want_k.view_of()) {
+                    note_fail(mut c, suite, tc.tcId, "shared secret mismatch")
+                } else {
+                    c.passed += 1
+                }
+            } else if tc.result == "invalid" {
+                let .Some(seed64) = to_arr64(seed.view_of()) else {
+                    c.passed += 1
+                    continue
+                }
+                defer std.mem.volatile_zero(mut seed64)
+                let got_ss: [u8; 32] = [0u8; 32]
+                defer std.mem.volatile_zero(mut got_ss)
+                let res = try mlkem_decaps_from_seed(param, seed64, ct.view_of(), mut got_ss)
+                match res {
+                    .Err(std.crypto.MlkemError.BadCiphertext) => { c.passed += 1 }
+                    .Err(err) => note_fail(mut c, suite, tc.tcId, "unexpected MlkemError on invalid decaps: $err"),
+                    .Ok(_) => note_fail(mut c, suite, tc.tcId, "invalid decaps accepted"),
+                }
+            } else {
+                note_fail(mut c, suite, tc.tcId, "unclassified result=${tc.result} flags=[${join_flags(tc.flags)}]")
+            }
+        }
+    }
+    check_total(mut c, suite, file.numberOfTests, seen, want_tests)
+    c
+}

@@ -37,6 +37,9 @@ unaudited too.
   `scrypt`, `scrypt_into`) are in none of BINSEC/Rel, `ctgrind`, or Wycheproof CI checks yet. They
   have unit tests with RFC/standard vectors (RFC 6070, RFC 7914), and `scrypt` uses
   password-dependent `ROMix` memory indexing.
+- **ML-KEM-768 and ML-KEM-1024 (FIPS 203)** live in `mlkem.blood` (early pre-alpha and unaudited,
+  with unit tests and FIPS 203 / Wycheproof known-answer vectors; not yet wired into the automated
+  CI checks above).
 - **Erasing secrets** has limits. Runtime traps skip `defer`, so a wipe in a `defer` does not run
   after a trap. Copies can also remain in registers, spill slots or a caller's stack.
 - **`--dev` builds:** never use real secrets. The direct `--dev` backends compile `black_box` to a

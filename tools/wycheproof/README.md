@@ -8,7 +8,7 @@ Standalone pure-Blood verifier running pinned [C2SP/wycheproof](https://github.c
 [BLAKE3-team/BLAKE3](https://github.com/BLAKE3-team/BLAKE3) `test_vectors/test_vectors.json` suite
 (`src/runners_blake3.blood`) against `std.hash`.
 
-It sits outside the root bootstrap workspace (`Workspace { members: ["."] }`). Each of the 57 files in `src/manifest.blood` is pinned at commit
+It sits outside the root bootstrap workspace (`Workspace { members: ["."] }`). Each of the 65 files in `src/manifest.blood` is pinned at commit
 `cb2308fa39a7451e03405ef4796d62dc9924d82d` with its SHA-256 digest, `expected_tests`, and
 `expected_skipped`. The SHA-256 digest is verified before decoding; `numberOfTests`, observed test
 case count, and `expected_skipped` are verified after decoding and traversal. The embedded
@@ -72,6 +72,10 @@ Explicit contract rules:
 | `ecdsa_secp256r1_sha{256,512}`, `ecdsa_secp384r1_sha{256,384,512}`, `ecdsa_secp521r1_sha512` (plus SHA-3/SHAKE) | Strict `valid` / `invalid` DER verification; each group's `publicKeyDer` is cross-checked via `tls.Cert.parse` | None |
 | `hkdf_sha{256,384,512}` | `extract` + `expand`; `SizeTooLarge` must fail `HkdfError.OutputTooLong` | None |
 | `hmac_sha{1,256,384,512}` | Full-length tags require both `hmac_sha*_verify` and computed digest equality on `valid` (and both false on `invalid`); truncated tags check the digest prefix and must be rejected by `hmac_sha*_verify` | Non-byte or oversized tags |
+| `mlkem_{768,1024}_keygen_seed` | Exact `ek` and `dk` output from 64-byte `d \|\| z` seed via `mlkem*_keygen_from_seed_into` | None |
+| `mlkem_{768,1024}_encaps` | Deterministic encapsulation (`mlkem*_encaps_deterministic_into`) matches exact `c` and `K` on `valid`; wrong `ek` length and modulus overflow (`>= 3329`) fail `MlkemError.BadEncapsulationKey` on `invalid` | None |
+| `mlkem_{768,1024}_semi_expanded_decaps` | `mlkem*_decaps_into` matches exact `K` on `valid` (requiring `K` present, including `MalleableCiphertext` implicit rejection) and rejects wrong `dk`/`ct` length, corrupted `H(ek)`, or corrupted embedded `ek` on `invalid` | None |
+| `mlkem_{768,1024}` | `mlkem*_keygen_from_seed_into` matches optional `ek` when present; `mlkem*_decaps_from_seed_into` matches exact `K` on `valid` (including `Strcmp` and `MalleableCiphertext`) and rejects wrong seed length or wrong `ct` length (`BadCiphertext`) on `invalid` | None |
 | `rsa_pss_*` (2048/3072/4096 + misc) | Strict `valid` / `invalid` with MGF1, matching hash, and `sLen == hLen`; key bounds (`2048..=8192`-bit odd modulus, odd `65537 <= e < 2^33`) and each group's `publicKeyDer` (`RsaForm.Rsae` matching `(n, e)`, or rejected when out of range alongside `tls.rsa_key_ok`) are checked via `tls.Cert.parse` before any skip | Other hashes, MGF1 hashes, salt lengths, or out-of-range key metadata |
 | `rsa_pss_*_params` (2048/3072/4096 + misc) | Same signature contract as `rsa_pss_*`, plus each group's `publicKeyDer` is parsed via `tls.Cert.parse` as an `id-RSASSA-PSS` `PssFixed` key matching `(hash, n, e)`; unsupported parameter/key groups are still verified to be rejected by `tls.Cert.parse` before skipping signature execution | Unsupported hashes, MGF1 hashes, salt lengths, or out-of-range key metadata (after SPKI rejection check) |
 | `rsa_signature_*` (2048/3072/4096/8192, SHA-256/384/512) | `MissingNull` must be rejected (canonical RFC 8017 §9.2 `DigestInfo`); key bounds (`2048..=8192`-bit odd modulus, odd `65537 <= e < 2^33`) and each group's `publicKeyDer` (`RsaForm.Rsae` matching `(n, e)`, or rejected when out of range alongside `tls.rsa_key_ok`) are checked via `tls.Cert.parse` before any skip | Other hashes or out-of-range key metadata (e.g. `e = 3`) |
