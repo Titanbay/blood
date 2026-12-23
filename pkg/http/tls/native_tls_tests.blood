@@ -1889,8 +1889,9 @@ priv fn test_make_established_session() -> tls.Session fails { tls.ServerConfigE
         roots,
         alpn: ["http/1.1"],
     }
-    let chs: tls.TlsHandshake = tls.TlsHandshake.client(move ccfg, [1u8; 32], std.time.Timestamp { ns: 1800000000i64 * 1000000000 })
-    let shs: tls.ServerHandshake = srv.handshake([2u8; 32])
+    let now: std.time.Timestamp = std.time.Timestamp { ns: 1800000000i64 * 1000000000 }
+    let chs: tls.TlsHandshake = tls.TlsHandshake.client(move ccfg, [1u8; 32], now)
+    let shs: tls.ServerHandshake = srv.handshake([2u8; 32], now)
     let c2s: std.bytes.Bytes = std.bytes.Bytes.new()
     let s2c: std.bytes.Bytes = std.bytes.Bytes.new()
     let chs1: tls.TlsHandshake = match (try chs.step(mut s2c, mut c2s)) {
@@ -1901,6 +1902,11 @@ priv fn test_make_established_session() -> tls.Session fails { tls.ServerConfigE
             fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Certificate }
         },
         .Ok(tls.Progress.VerifyConnection { decision, .. }) => {
+            decision.abort()
+            let _ = shs.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
+        },
+        .Ok(tls.Progress.NeedClientCertificate { decision, .. }) => {
             decision.abort()
             let _ = shs.abort()
             fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
@@ -1934,6 +1940,10 @@ priv fn test_make_established_session() -> tls.Session fails { tls.ServerConfigE
             fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Certificate }
         },
         tls.Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
+        },
+        tls.Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Finished }
         },
@@ -2530,6 +2540,7 @@ test "native tls client server handshake peer_info buffered tail write cap empty
                     srv,
                     std.os.from_raw(PAIR_SERVER_FD),
                     [2u8; 32],
+                    std.time.Timestamp { ns: 1_800_000_000i64 * 1_000_000_000i64 },
                 )
                 let step1: Result<Option<http.TlsAlpn>, http.ClientError> =
                     try http.Tls.handshake_within(client, .Some(0u64))
@@ -3019,7 +3030,7 @@ test "native tls handshake read write and connect abort on scope cancellation wi
                     assert mid_hs && ScopeCancelPollCtrl.counts().1 == 1u64 && PairNetCtrl.stats().client_closes == 0u64
 
                     // Finish handshake after the cancelled slice: ClientHello was sent and stream is intact.
-                    let srv_hs0: tls.io.Handshake = tls.io.Handshake.server_manual(srv, std.os.from_raw(PAIR_SERVER_FD), [3u8; 32])
+                    let srv_hs0: tls.io.Handshake = tls.io.Handshake.server_manual(srv, std.os.from_raw(PAIR_SERVER_FD), [3u8; 32], std.time.Timestamp { ns: 1_800_000_000i64 * 1_000_000_000i64 })
                     let srv_hs1: tls.io.Handshake = match (try srv_hs0.advance()) {
                         .Ok(tls.io.Drive.Waiting { hs }) => hs,
                         .Ok(tls.io.Drive.Open { stream }) => {

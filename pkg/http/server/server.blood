@@ -860,6 +860,7 @@ priv fn bound_server_tls_session(
                 if !r.is_draining() {
                     tls_server_transport_refill_seeds(tls_t, max_c)?
                 }
+                tls_t.wall_ns.store(std.sys.Clock.wall().ns, std.sync.Ordering.Release)
                 let (nm, _) = bound_server_turn(
                     mut r, mut listener, handle, session, mut seen_gen, mut router, mut date_cache,
                     eff_tick, mut next_tick_ms, has_sig_fd, config.drain_ms, pulls_more,
@@ -876,8 +877,10 @@ priv fn bound_server_tls_loop(move s: BoundServer, move server: tls.TlsServer) n
     let owned: Option<std.os.Fd> = .Some(move listener)
     defer bound_server_finish(move handle, move owned)
     let init_ms = std.sys.Clock.now() / 1_000_000
+    let init_wall_ns: i64 = std.sys.Clock.wall().ns
     let tls_t = tls_server_transport_new(
         move server, lraw, config.handshake_timeout_ms, config.config.write_ms, init_ms,
+        init_wall_ns,
     )
     defer tls_server_transport_close(move tls_t)
     if handle.addr().is_unix() {

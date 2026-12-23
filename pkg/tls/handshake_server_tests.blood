@@ -58,7 +58,7 @@ priv fn sht_drive(move first: ServerHandshake, client: [u8], chunk: u64, mut rx:
 
 priv fn sht_exchange_groups_hrr(chunk: u64, move suites: Vec<CipherSuite>, move client_groups: Vec<Group>, move server_groups: Vec<Group>, want_suite: CipherSuite, want_group: Group, reject_ticket: bool, identity: u8) -> bool needs { std.test.Asserts } fails { Error, ServerConfigError } {
     let listener: TlsServer = if identity == 1 { sht_server_p256(move suites, move server_groups)? } else { sht_server_with(move suites, move server_groups)? }
-    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     let rx_c = std.bytes.Bytes.new()
     let rx_s = std.bytes.Bytes.new()
@@ -83,6 +83,11 @@ priv fn sht_exchange_groups_hrr(chunk: u64, move suites: Vec<CipherSuite>, move 
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = server_first.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -136,6 +141,11 @@ priv fn sht_exchange_groups_hrr(chunk: u64, move suites: Vec<CipherSuite>, move 
             let _ = server_wait.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.NeedMore { hs: client_retry } => {
             saw_hrr = true
             // One HRR means one more server flight before client Finished (RFC 8446 §4.1.4).
@@ -178,6 +188,11 @@ priv fn sht_exchange_groups_hrr(chunk: u64, move suites: Vec<CipherSuite>, move 
                     fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
                 }
                 Progress.VerifyConnection { decision, .. } => {
+                    decision.abort()
+                    let _ = server_wait.abort()
+                    fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+                }
+                Progress.NeedClientCertificate { decision, .. } => {
                     decision.abort()
                     let _ = server_wait.abort()
                     fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -332,8 +347,8 @@ test "the server flight replays byte for byte from the same seed" {
     let second = std.bytes.Bytes.new()
     let hello = std.bytes.Bytes.from_vec(hex(HS_B_CLIENT_HELLO))
     let listener: TlsServer = sht_server()?
-    let a: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
-    let b: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let a: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
+    let b: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     let rx_a = std.bytes.Bytes.new()
     let rx_b = std.bytes.Bytes.new()
@@ -473,7 +488,7 @@ test "ClientHello rejects legacy_version 0x0300 or lower with fatal protocol_ver
 
         let rx = std.bytes.Bytes.new()
         push_plain_record(.Handshake, HS_FIRST_RECORD_VERSION, hello.view_of(), mut rx)
-        let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+        let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
         let tx = std.bytes.Bytes.new()
         match (try hs.step(mut rx, mut tx)) {
             .Ok(.NeedMore { hs: next }) => {
@@ -576,6 +591,10 @@ priv fn sht_waiting() -> (ServerHandshake, std.bytes.Bytes) fails { Error, Serve
             decision.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, .. } => {
             session.abort()
             fail Error.Truncated { at: Phase.ServerHello }
@@ -583,7 +602,7 @@ priv fn sht_waiting() -> (ServerHandshake, std.bytes.Bytes) fails { Error, Serve
     }
     let _ = client.abort()
     let listener: TlsServer = sht_server()?
-    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     let tx = std.bytes.Bytes.new()
     match hs.step(mut hello, mut tx)? {
@@ -851,6 +870,10 @@ test "ServerHandshake.abort ends a server in each state it can wait in" {
             decision.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, .. } => {
             session.abort()
             fail Error.Truncated { at: Phase.ServerHello }
@@ -858,8 +881,8 @@ test "ServerHandshake.abort ends a server in each state it can wait in" {
     }
     let _ = client.abort()
     let listener: TlsServer = sht_server()?
-    let fresh: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
-    let partial: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let fresh: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
+    let partial: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     // Nothing has arrived.
     assert fresh.abort() == Phase.ClientHello
@@ -925,7 +948,7 @@ priv fn sht_retry_outcome(kind: u8) -> Error fails { Error, ServerConfigError } 
         identities: [ServerIdentity { chain: [hex(SHT_LEAF)], key: ServerKey.ed25519(hex32(SHT_KEY)), names: ["example.test"] }],
         fallback: Option.Some(0), alpn: ["h2"], groups: [Group.Secp256r1],
     })?
-    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     let rx_c = std.bytes.Bytes.new()
     let rx_s = std.bytes.Bytes.new()
@@ -948,6 +971,11 @@ priv fn sht_retry_outcome(kind: u8) -> Error fails { Error, ServerConfigError } 
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = server_first.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -996,6 +1024,11 @@ priv fn sht_retry_outcome(kind: u8) -> Error fails { Error, ServerConfigError } 
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_retry.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = server_retry.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -1057,7 +1090,7 @@ test "a large certificate chain is split into TLS-sized records" {
         identities: [ServerIdentity { chain: [leaf, root], key: ServerKey.p256(XWT_LEAF_KEY)?, names: ["example.test"] }],
         fallback: Option.Some(0),
     })?
-    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     let hello = std.bytes.Bytes.from_vec(hex(HS_B_CLIENT_HELLO))
     let tx = std.bytes.Bytes.new()
@@ -1082,7 +1115,7 @@ test "a large certificate chain is split into TLS-sized records" {
 
 test "an alert between ClientHello fragments is unexpected_message" {
     let listener: TlsServer = sht_server()?
-    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     let hello: Vec<u8> = hex(HS_B_CLIENT_HELLO)
     let rx = std.bytes.Bytes.new()
@@ -1110,7 +1143,7 @@ test "an alert between ClientHello fragments is unexpected_message" {
 
 priv fn sht_share_outcome(move groups: Vec<Group>, move hello: Vec<u8>) -> Error fails { Error, ServerConfigError } {
     let listener: TlsServer = sht_server_with([], move groups)?
-    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     let rx = std.bytes.Bytes.from_vec(move hello)
     let tx = std.bytes.Bytes.new()
@@ -1139,7 +1172,7 @@ test "low-order X25519 and invalid P-256 shares get illegal_parameter" {
     assert error == Error.Protocol { rule: Rule.BadKeyShare, at: Phase.ClientHello }
 
     let hello = std.bytes.Bytes.new()
-    let plan = HelloPlan { cfg: hs_config(hs_plain_cfg([SHT_ROOT])), seed: hex32(SHT_CLIENT_SEED), now: sht_now() }
+    let plan = HelloPlan { cfg: hs_config(hs_plain_cfg([SHT_ROOT])), seed: hex32(SHT_CLIENT_SEED), now: sht_now(), secrets: ClientSecrets.empty() }
     client_hello(plan, [Group.Secp256r1], [], mut hello)
     hs_end_plan(move plan)
     let share_at: u64 = sht_locate(hello.view_of(), [0, 0x17, 0, 0x41]) ?? 0
@@ -1238,7 +1271,7 @@ priv fn sht_ccs_count(bytes: [u8]) -> u64 {
 
 test "HRR and ServerHello each put exactly one compatibility CCS after the first flight" {
     let listener: TlsServer = sht_server_with([], [Group.Secp256r1])?
-    let first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     let rx_c = std.bytes.Bytes.new()
     let tx_c = std.bytes.Bytes.new()
@@ -1258,6 +1291,11 @@ test "HRR and ServerHello each put exactly one compatibility CCS after the first
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = first.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -1302,6 +1340,11 @@ test "HRR and ServerHello each put exactly one compatibility CCS after the first
             let _ = server_retry.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            let _ = server_retry.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, .. } => {
             session.abort()
             let _ = server_retry.abort()
@@ -1336,7 +1379,7 @@ test "HRR and ServerHello each put exactly one compatibility CCS after the first
     assert sht_ccs_count(tx_s.view_of()) == 1
 
     let plain_listener: TlsServer = sht_server()?
-    let plain_hs: ServerHandshake = plain_listener.handshake(hex32(SHT_SERVER_SEED))
+    let plain_hs: ServerHandshake = plain_listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     plain_listener.close()
     let plain_rx = std.bytes.Bytes.from_vec(hex(HS_B_CLIENT_HELLO))
     let plain_tx = std.bytes.Bytes.new()
@@ -1353,7 +1396,7 @@ test "HRR and ServerHello each put exactly one compatibility CCS after the first
 
 test "rejected early data is skipped within budget on HRR and 1-RTT" {
     let listener: TlsServer = sht_server_with([], [Group.Secp256r1])?
-    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     let first_rx = std.bytes.Bytes.from_vec(hex(HS_B_CLIENT_HELLO))
     let tx = std.bytes.Bytes.new()
@@ -1381,7 +1424,7 @@ test "rejected early data is skipped within budget on HRR and 1-RTT" {
     }
 
     let plain_listener: TlsServer = sht_server()?
-    let plain_hs: ServerHandshake = plain_listener.handshake(hex32(SHT_SERVER_SEED))
+    let plain_hs: ServerHandshake = plain_listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     plain_listener.close()
     let plain_first = std.bytes.Bytes.from_vec(hex(HS_B_CLIENT_HELLO))
     let plain_tx = std.bytes.Bytes.new()
@@ -1409,7 +1452,7 @@ test "rejected early data is skipped within budget on HRR and 1-RTT" {
     }
 
     let over_listener: TlsServer = sht_server()?
-    let over_hs: ServerHandshake = over_listener.handshake(hex32(SHT_SERVER_SEED))
+    let over_hs: ServerHandshake = over_listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     over_listener.close()
     let over_first = std.bytes.Bytes.from_vec(hex(HS_B_CLIENT_HELLO))
     let over_tx = std.bytes.Bytes.new()
@@ -1452,7 +1495,7 @@ test "rejected early data is skipped within budget on HRR and 1-RTT" {
 
 test "rejected early data can precede a valid client Finished" {
     let listener: TlsServer = sht_server()?
-    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     let rx_c = std.bytes.Bytes.new()
     let rx_s = std.bytes.Bytes.new()
@@ -1469,6 +1512,11 @@ test "rejected early data can precede a valid client Finished" {
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = server_first.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -1511,6 +1559,11 @@ test "rejected early data can precede a valid client Finished" {
             let _ = waiting.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            let _ = waiting.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.NeedMore { hs } => {
             let _ = hs.abort()
             let _ = waiting.abort()
@@ -1547,8 +1600,8 @@ test "rejected early data can precede a valid client Finished" {
 test "shares listener ServerConfig across handshakes without cloning keys" {
     let listener: TlsServer = sht_server()?
     assert listener.cfg.strong_count() == 1
-    let a: ServerHandshake = listener.handshake([1; 32])
-    let b: ServerHandshake = listener.handshake([2; 32])
+    let a: ServerHandshake = listener.handshake([1; 32], sht_now())
+    let b: ServerHandshake = listener.handshake([2; 32], sht_now())
     assert listener.cfg.strong_count() == 3
     let _ = a.abort()
     assert listener.cfg.strong_count() == 2
@@ -1614,7 +1667,7 @@ priv fn sht_encrypted_extensions(move name: ServerName, move client_alpn: Vec<st
         fallback: .Some(0),
         alpn: ["h2"],
     })?
-    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     let rx_c = std.bytes.Bytes.new()
     let tx_c = std.bytes.Bytes.new()
@@ -1635,6 +1688,11 @@ priv fn sht_encrypted_extensions(move name: ServerName, move client_alpn: Vec<st
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = server_first.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -1678,6 +1736,10 @@ priv fn sht_encrypted_extensions(move name: ServerName, move client_alpn: Vec<st
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
@@ -1785,13 +1847,13 @@ test "srv_ee_len and srv_protected_cap match encoded EncryptedExtensions across 
     }
     // Previously `16 + alpn.len` was 1 byte short whenever both SNI and ALPN were echoed.
     assert srv_ee_len(true, .Some("h2")) == 19
-    let cap_ed = srv_protected_cap(true, .Some("h2"), .Ed25519, 32, 1, 300)
+    let cap_ed = srv_protected_cap(true, .Some("h2"), 0, .Ed25519, 32, 1, 300)
     assert cap_ed == 19 + 8 + 5 + 300 + 72 + 4 + 32
-    let cap_rsa = srv_protected_cap(true, .Some("http/1.1"), .RsaPssRsaeSha384, 48, 2, 1200)
+    let cap_rsa = srv_protected_cap(true, .Some("http/1.1"), 0, .RsaPssRsaeSha384, 48, 2, 1200)
     assert cap_rsa == 25 + 8 + 10 + 1200 + 520 + 4 + 48
-    let cap_p256 = srv_protected_cap(false, .None, .EcdsaP256Sha256, 32, 1, 400)
+    let cap_p256 = srv_protected_cap(false, .None, 0, .EcdsaP256Sha256, 32, 1, 400)
     assert cap_p256 == 6 + 8 + 5 + 400 + 80 + 4 + 32
-    let cap_p384 = srv_protected_cap(true, .None, .EcdsaP384Sha384, 48, 1, 400)
+    let cap_p384 = srv_protected_cap(true, .None, 0, .EcdsaP384Sha384, 48, 1, 400)
     assert cap_p384 == 10 + 8 + 5 + 400 + 112 + 4 + 48
 }
 
@@ -1804,7 +1866,7 @@ priv fn sht_server_keylog(move suites: Vec<CipherSuite>, move groups: Vec<Group>
 
 priv fn sht_keylog_exchange(suite: CipherSuite) -> bool fails { Error, ServerConfigError } {
     let listener: TlsServer = sht_server_keylog([suite], [Group.X25519], true)?
-    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     let cfg: ClientConfig = hs_plain_cfg([SHT_ROOT])
     cfg.keylog = true
@@ -1827,6 +1889,11 @@ priv fn sht_keylog_exchange(suite: CipherSuite) -> bool fails { Error, ServerCon
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = server_first.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -1869,6 +1936,11 @@ priv fn sht_keylog_exchange(suite: CipherSuite) -> bool fails { Error, ServerCon
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = server_wait.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -1930,7 +2002,7 @@ test "client and server log identical NSS keylog lines and export identical keyi
 
 test "server take_keylog drains mid-flight and keeps the handshake usable" {
     let listener: TlsServer = sht_server_keylog([], [], true)?
-    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     assert hs.take_keylog().len() == 0
     let hello: Vec<u8> = hex(HS_B_CLIENT_HELLO)
@@ -1963,7 +2035,7 @@ test "server take_keylog drains mid-flight and keeps the handshake usable" {
     }
 
     let off: TlsServer = sht_server_keylog([], [], false)?
-    let off_hs: ServerHandshake = off.handshake(hex32(SHT_SERVER_SEED))
+    let off_hs: ServerHandshake = off.handshake(hex32(SHT_SERVER_SEED), sht_now())
     off.close()
     let rx_off = std.bytes.Bytes.new()
     let tx_off = std.bytes.Bytes.with_capacity(8192)
@@ -1989,7 +2061,7 @@ priv fn sht_run_pair(
     now: std.time.Timestamp,
 ) -> (Session, PeerInfo, Session, ServerPeer, Vec<u8>) fails { Error, ServerConfigError } {
     let listener: TlsServer = TlsServer.from_config(move server_cfg)?
-    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let server_first: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     let rx_c = std.bytes.Bytes.new()
     let rx_s = std.bytes.Bytes.new()
@@ -2007,6 +2079,11 @@ priv fn sht_run_pair(
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = server_first.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -2054,6 +2131,11 @@ priv fn sht_run_pair(
             let _ = server_wait.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.NeedMore { hs: client_retry } => {
             tx_s.clear()
             let retry_progress: ServerProgress = try {
@@ -2088,6 +2170,11 @@ priv fn sht_run_pair(
                     fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
                 }
                 Progress.VerifyConnection { decision, .. } => {
+                    decision.abort()
+                    let _ = server_wait.abort()
+                    fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+                }
+                Progress.NeedClientCertificate { decision, .. } => {
                     decision.abort()
                     let _ = server_wait.abort()
                     fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -2422,7 +2509,7 @@ priv fn sht_run_hook_pair(
             fail err
         }
     }
-    let srv_hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED))
+    let srv_hs: ServerHandshake = listener.handshake(hex32(SHT_SERVER_SEED), sht_now())
     listener.close()
     let cli_hs: TlsHandshake = TlsHandshake.client(client_cfg, hex32(SHT_CLIENT_SEED), now)
 
@@ -2493,6 +2580,13 @@ priv fn sht_run_hook_pair(
                         tx_len_before_conn_accept = tx_c.len()
                         progressed = true
                         ShtClientState.Running { hs: decision.accept() }
+                    }
+                    Progress.NeedClientCertificate { decision, .. } => {
+                        decision.abort()
+                        sht_abort_server_state(move ss)
+                        sht_wipe_opt_identity(move ov_slot)
+                        sht_close_opt_server(move alt_slot)
+                        fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
                     }
                     Progress.Established { session, peer } => {
                         if conn_hooks > 0 && tx_len_after_conn_accept == 0 {
@@ -2768,6 +2862,7 @@ test "dynamic_hello with_identity with absent SNI never acknowledges server_name
         Progress.NeedMore { hs } => { let _ = hs.abort() }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, .. } => { session.abort(); assert false }
     }
     let ch_body: [u8] = ch_tx.view_of()[5..ch_tx.len()]
@@ -2854,7 +2949,7 @@ priv fn sht_dynamic_pause() -> ServerHelloDecision fails { Error, ServerConfigEr
         fallback: Option.Some(0),
         dynamic_hello: true,
     })?
-    let srv_hs: ServerHandshake = srv.handshake(hex32(SHT_SERVER_SEED))
+    let srv_hs: ServerHandshake = srv.handshake(hex32(SHT_SERVER_SEED), sht_now())
     srv.close()
     let rx_c = std.bytes.Bytes.new()
     let tx_c = std.bytes.Bytes.new()
@@ -2866,6 +2961,7 @@ priv fn sht_dynamic_pause() -> ServerHelloDecision fails { Error, ServerConfigEr
         Progress.NeedMore { hs } => { let _ = hs.abort() }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort() }
         Progress.VerifyConnection { decision, .. } => { decision.abort() }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort() }
         Progress.Established { session, .. } => { session.abort() }
     }
     let tx_s = std.bytes.Bytes.new()
@@ -2977,7 +3073,7 @@ priv fn sht_client_reject_to_server(reject_conn: bool, alert: u8) -> (Error, Err
         suites: [CipherSuite.Aes128GcmSha256],
         groups: [Group.X25519],
     })?
-    let srv_hs: ServerHandshake = srv.handshake(hex32(SHT_SERVER_SEED))
+    let srv_hs: ServerHandshake = srv.handshake(hex32(SHT_SERVER_SEED), sht_now())
     srv.close()
 
     let cli_cfg: ClientConfig = hs_cfg(ServerName.Dns { name: "example.test" }, [SHT_ROOT], ["h2"])
@@ -3000,6 +3096,7 @@ priv fn sht_client_reject_to_server(reject_conn: bool, alert: u8) -> (Error, Err
         Progress.NeedMore { hs } => hs
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); let _ = srv_hs.abort(); fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate } }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); let _ = srv_hs.abort(); fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); let _ = srv_hs.abort(); fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
         Progress.Established { session, .. } => { session.abort(); let _ = srv_hs.abort(); fail Error.Truncated { at: Phase.ServerHello } }
     }
     let ch_len: u64 = tx_c.len()
@@ -3035,6 +3132,10 @@ priv fn sht_client_reject_to_server(reject_conn: bool, alert: u8) -> (Error, Err
                     seen_peer = Option.Some(peer)
                     tx_at_yield = tx_c.len()
                     break decision.reject(alert, mut tx_c)
+                }
+                Progress.NeedClientCertificate { decision, .. } => {
+                    decision.abort()
+                    break Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
                 }
                 Progress.Established { session, .. } => {
                     session.abort()
@@ -3082,7 +3183,7 @@ test "end-to-end client custom_verify reject alerts fail the server at Phase.Fin
 test "custom_verify coalesced Cert+CertVerify in record 1 with Finished buffered in record 2 yields VerifyConnection directly" {
     // 1. Capture a real server flight matching sht_client() (same SHT_CLIENT_SEED).
     let srv: TlsServer = sht_server()?
-    let srv_hs = srv.handshake(hex32(SHT_SERVER_SEED))
+    let srv_hs = srv.handshake(hex32(SHT_SERVER_SEED), sht_now())
     srv.close()
     let c_probe = sht_client()
     let c2s = std.bytes.Bytes.new()
@@ -3095,6 +3196,7 @@ test "custom_verify coalesced Cert+CertVerify in record 1 with Finished buffered
         Progress.NeedMore { hs } => { let _ = hs.abort() }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, .. } => { session.abort(); assert false }
     }
     match srv_hs.step(mut c2s, mut s2c)? {
@@ -3146,6 +3248,7 @@ test "custom_verify coalesced Cert+CertVerify in record 1 with Finished buffered
         Progress.NeedMore { hs } => hs
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate } }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
         Progress.Established { session, .. } => { session.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
     }
 
@@ -3158,6 +3261,7 @@ test "custom_verify coalesced Cert+CertVerify in record 1 with Finished buffered
         }
         Progress.NeedMore { hs } => { let _ = hs.abort(); assert false; fail Error.Truncated { at: Phase.Certificate } }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
         Progress.Established { session, .. } => { session.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
     }
 
@@ -3168,6 +3272,7 @@ test "custom_verify coalesced Cert+CertVerify in record 1 with Finished buffered
             assert reframed.len() == 0
             decision.accept()
         }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
         Progress.NeedMore { hs } => { let _ = hs.abort(); assert false; fail Error.Truncated { at: Phase.Finished } }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate } }
         Progress.Established { session, .. } => { session.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
@@ -3179,6 +3284,7 @@ test "custom_verify coalesced Cert+CertVerify in record 1 with Finished buffered
         Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
     }
 }
 
@@ -3188,7 +3294,7 @@ priv fn sht_dynamic_reject_ch(ch_record: [u8]) -> (Option<Error>, u64) fails { S
         fallback: Option.Some(0),
         dynamic_hello: true,
     })?
-    let srv_hs: ServerHandshake = srv.handshake(hex32(SHT_SERVER_SEED))
+    let srv_hs: ServerHandshake = srv.handshake(hex32(SHT_SERVER_SEED), sht_now())
     srv.close()
     let rx = std.bytes.Bytes.new()
     rx.push_bytes(ch_record)

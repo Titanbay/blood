@@ -1152,7 +1152,7 @@ test "TLS 1.3 client rejects an unoffered CertificateVerify signature scheme" {
     let suite: CipherSuite = CipherSuite.Aes128GcmSha256
     let key: [u8; 32] = [0; 32]
     let fl: Flight = Flight {
-        cfg: hs_config(move cfg), now: rsrp_now(), suite, group: Group.X25519,
+        cfg: hs_config(move cfg), now: rsrp_now(), secrets: ClientSecrets.empty(), suite, group: Group.X25519,
         transcript: Sha2.new(suite.hash()), schedule: KeySchedule.early(suite.hash()),
         client_secret: [0; 48], server_secret: [0; 48],
         read: HalfConn.from_secret(suite, key), write: HalfConn.from_secret(suite, key),
@@ -1198,6 +1198,10 @@ let outcome: Result<u8, Error> = try {
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
@@ -1346,6 +1350,10 @@ priv fn rsrp_drive_client(move first: TlsHandshake, server: [u8], mut rx: std.by
                 decision.abort()
                 fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
             }
+            Progress.NeedClientCertificate { decision, .. } => {
+                decision.abort()
+                fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
             Progress.NeedMore { hs } => {
                 if at >= server.len { break Progress.NeedMore { hs } }
                 rx.push_bytes(server[at..server.len])
@@ -1391,7 +1399,7 @@ priv fn rsrp_exchange_schemes(chain_pem: str, key_pem: str, root_pem: str, move 
         identities: [ServerIdentity { chain, key, names: ["example.test"] }],
         fallback: Option.Some(0),
     })?
-    let server_first: ServerHandshake = listener.handshake(hex32(RSRP_SERVER_SEED))
+    let server_first: ServerHandshake = listener.handshake(hex32(RSRP_SERVER_SEED), rsrp_now())
     listener.close()
     let rx_c = std.bytes.Bytes.new()
     let rx_s = std.bytes.Bytes.new()
@@ -1414,6 +1422,11 @@ priv fn rsrp_exchange_schemes(chain_pem: str, key_pem: str, root_pem: str, move 
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = server_first.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -1465,6 +1478,11 @@ priv fn rsrp_exchange_schemes(chain_pem: str, key_pem: str, root_pem: str, move 
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = s1.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = s1.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -1548,7 +1566,7 @@ priv fn rsrp_rejects_no_common(chain_pem: str, key_pem: str, root_pem: str, move
         identities: [ServerIdentity { chain, key, names: ["example.test"] }],
         fallback: Option.Some(0),
     })?
-    let server_first: ServerHandshake = listener.handshake(hex32(RSRP_SERVER_SEED))
+    let server_first: ServerHandshake = listener.handshake(hex32(RSRP_SERVER_SEED), rsrp_now())
     listener.close()
     let rx_c = std.bytes.Bytes.new()
     let rx_s = std.bytes.Bytes.new()
@@ -1570,6 +1588,11 @@ priv fn rsrp_rejects_no_common(chain_pem: str, key_pem: str, root_pem: str, move
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = server_first.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -1685,7 +1708,7 @@ test "TLS server handshake aborts with InternalError on RSA-CRT signing fault" {
         identities: [ServerIdentity { chain, key, names: ["example.test"] }],
         fallback: Option.Some(0),
     })?
-    let server_first: ServerHandshake = listener.handshake(hex32(RSRP_SERVER_SEED))
+    let server_first: ServerHandshake = listener.handshake(hex32(RSRP_SERVER_SEED), rsrp_now())
     listener.close()
     let rx_c = std.bytes.Bytes.new()
     let rx_s = std.bytes.Bytes.new()
@@ -1707,6 +1730,11 @@ test "TLS server handshake aborts with InternalError on RSA-CRT signing fault" {
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_first.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = server_first.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }

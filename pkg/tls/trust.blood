@@ -97,6 +97,21 @@ priv fn trust_anchor_der(roots: TrustStore, idx: u64) -> Option<Vec<u8>> {
     Option.Some(roots.anchors[idx].der.clone())
 }
 
+/// Extracts raw Subject Name TLVs from each anchor in `t`, skipping empty DNs and capping the
+/// cumulative `sum(2 + dn.len)` at 65533 bytes (the TLS 1.3 `certificate_authorities` limit).
+pub fn TrustStore.subjects(t: TrustStore) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let used: u64 = 0
+    for anchor in t.anchors {
+        let dn: [u8] = span_bytes(anchor.der.view_of(), anchor.cert.subject)
+        if dn.len == 0 { continue }
+        if dn.len > 65531 || 2 + dn.len > 65533 - used { break }
+        used += 2 + dn.len
+        out.push(std.slice.to_vec(dn))
+    }
+    out
+}
+
 /// Whether the OS distrusts the certificate `der` (`insert_denied_der`), byte for byte.
 pub fn TrustStore.is_denied(t: TrustStore, der: [u8]) -> bool {
     if t.denied.is_empty() { return false }

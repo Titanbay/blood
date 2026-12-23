@@ -14,6 +14,7 @@ priv struct HelloPlan {
     /// Every random byte this handshake uses is `seed_bytes(seed, ..)`.
     priv seed: [u8; 32]
     priv now: std.time.Timestamp
+    priv secrets: ClientSecrets
 }
 
 /// A ClientHello that is out and unanswered.
@@ -70,13 +71,21 @@ priv struct Flight {
     priv alpn: Option<u64>
     /// Whether a HelloRetryRequest preceded this flight.
     priv did_hrr: bool
-    /// Whether the server sent a CertificateRequest (§4.3.2), answered with an empty Certificate
-    /// (§4.4.2): this client has no certificate, and handshake requests carry an empty context.
+    /// Whether the server sent a CertificateRequest (§4.3.2), answered with a matching client
+    /// certificate chain or an empty Certificate (§4.4.2).
     priv cert_request: bool
     priv ccs_sent: bool
     priv idle: u8
     /// Undrained NSS SSLKEYLOGFILE lines captured so far when `cfg.keylog` is set.
     priv keylog: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Linear client secrets (optional client certificate identity).
+    priv secrets: ClientSecrets
+    /// Parsed signature schemes and CA DNs from the server's CertificateRequest (§4.3.2).
+    priv cert_request_info: Option<CertRequestInfo> = .None
+    /// Random seed derived from `plan.seed` for signing client CertificateVerify (RSA-PSS salt).
+    priv client_sign_seed: [u8; 32] = [0; 32]
+    /// Whether `Progress.NeedClientCertificate` has already been yielded for this handshake.
+    priv dynamic_cert_asked: bool = false
 }
 
 /// The verified leaf that CertificateVerify is checked under.
@@ -213,16 +222,17 @@ priv fn keylog_take(mut buf: std.bytes.Bytes) -> Vec<u8> {
 
 /// One extension registry for both roles and post-handshake messages (§4.2).
 @derive(std.Eq, Copy)
-priv enum HsExt { ServerName, SupportedGroups, SignatureAlgorithms, Alpn, Padding, PreSharedKey, EarlyData, SupportedVersions, Cookie, PskModes, KeyShare }
+priv enum HsExt { ServerName, SupportedGroups, SignatureAlgorithms, Alpn, Padding, PreSharedKey, EarlyData, SupportedVersions, Cookie, PskModes, CertificateAuthorities, KeyShare }
 @derive(Copy)
 priv struct HsExtRow { priv ext: HsExt, priv code: u16 }
-priv const HS_EXTS: [HsExtRow; 11] = [
+priv const HS_EXTS: [HsExtRow; 12] = [
     HsExtRow { ext: HsExt.ServerName, code: 0 }, HsExtRow { ext: HsExt.SupportedGroups, code: 10 },
     HsExtRow { ext: HsExt.SignatureAlgorithms, code: 13 }, HsExtRow { ext: HsExt.Alpn, code: 16 },
     HsExtRow { ext: HsExt.Padding, code: 21 },
     HsExtRow { ext: HsExt.PreSharedKey, code: 41 }, HsExtRow { ext: HsExt.EarlyData, code: 42 },
     HsExtRow { ext: HsExt.SupportedVersions, code: 43 }, HsExtRow { ext: HsExt.Cookie, code: 44 },
-    HsExtRow { ext: HsExt.PskModes, code: 45 }, HsExtRow { ext: HsExt.KeyShare, code: 51 },
+    HsExtRow { ext: HsExt.PskModes, code: 45 }, HsExtRow { ext: HsExt.CertificateAuthorities, code: 47 },
+    HsExtRow { ext: HsExt.KeyShare, code: 51 },
 ]
 priv fn hs_ext_code(e: HsExt) -> u16 {
     for r in HS_EXTS { if r.ext == e { break r.code } } else { 0 }
@@ -1483,9 +1493,9 @@ priv fn hs_close_guard(move g: SessionGuard) { let SessionGuard { live } = g }
 priv fn hs_established(move state: TrafficState) -> Session { Session { guard: SessionGuard.open(), state } }
 
 priv fn hs_config(move cfg: ClientConfig) -> ClientHandshakeConfig {
-    let ClientConfig { server_name, roots, alpn, sig_schemes, suites, groups, keylog, custom_verify } = cfg
+    let ClientConfig { server_name, roots, alpn, sig_schemes, suites, groups, keylog, custom_verify, dynamic_client_cert } = cfg
     ClientHandshakeConfig {
-        server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, suites, groups, keylog, custom_verify,
+        server_name, roots: std.sync.Shared.new<TrustStore>(move roots), alpn, sig_schemes, suites, groups, keylog, custom_verify, dynamic_client_cert,
     }
 }
 
@@ -1499,6 +1509,7 @@ priv fn hs_share_config(cfg: ClientHandshakeConfig) -> ClientHandshakeConfig {
         groups: cfg.groups.clone(),
         keylog: cfg.keylog,
         custom_verify: cfg.custom_verify,
+        dynamic_client_cert: cfg.dynamic_client_cert,
     }
 }
 
@@ -1507,10 +1518,17 @@ priv fn hs_release_config(move cfg: ClientHandshakeConfig) {
     std.sync.Shared.release<TrustStore>(move roots)
 }
 
+/// A client handshake for an owned per-handshake config and linear `secrets`, with nothing sent
+/// yet: the first `step` writes ClientHello. `seed` is 32 fresh random bytes and `now` the
+/// certificate validation time.
+priv fn hs_with_config_and_secrets(move cfg: ClientHandshakeConfig, move secrets: ClientSecrets, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
+    TlsHandshake { state: HandshakeState.Start { plan: HelloPlan { cfg, seed, now, secrets } } }
+}
+
 /// A client handshake for an owned per-handshake config, with nothing sent yet: the first `step`
 /// writes ClientHello. `seed` is 32 fresh random bytes and `now` the certificate validation time.
 priv fn hs_with_config(move cfg: ClientHandshakeConfig, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
-    TlsHandshake { state: HandshakeState.Start { plan: HelloPlan { cfg, seed, now } } }
+    hs_with_config_and_secrets(move cfg, ClientSecrets.empty(), seed, now)
 }
 
 /// Builds a reusable client around an existing shared trust store and one origin's connection
@@ -1521,7 +1539,7 @@ pub fn Client.from_shared(
     move alpn: Vec<str>,
     move sig_schemes: Vec<SigScheme>,
 ) -> Client {
-    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes, suites: [], groups: [], keylog: false, custom_verify: false } }
+    Client { cfg: ClientHandshakeConfig { server_name, roots, alpn, sig_schemes, suites: [], groups: [], keylog: false, custom_verify: false, dynamic_client_cert: false } }
 }
 
 /// Takes ownership of a reusable client configuration without cloning its trust store.
@@ -1535,6 +1553,13 @@ pub fn Client.handshake(c: Client, seed: [u8; 32], now: std.time.Timestamp) -> T
     hs_with_config(hs_share_config(c.cfg), seed, now)
 }
 
+/// Starts a handshake that shares this client's trust store and carries linear `secrets` (such as
+/// an optional client certificate). The client remains usable for more handshakes and must
+/// eventually be closed, independently of the handshakes it started.
+pub fn Client.handshake_with_secrets(c: Client, move secrets: ClientSecrets, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
+    hs_with_config_and_secrets(hs_share_config(c.cfg), move secrets, seed, now)
+}
+
 /// Releases this client's reference to its trust store. In-flight handshakes retain their own.
 pub fn Client.close(move c: Client) {
     let Client { cfg } = c
@@ -1545,4 +1570,10 @@ pub fn Client.close(move c: Client) {
 /// to start multiple handshakes with the same configuration.
 pub fn TlsHandshake.client(move cfg: ClientConfig, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
     hs_with_config(hs_config(move cfg), seed, now)
+}
+
+/// Starts a client handshake consuming `config` without cloning its trust store and carrying
+/// linear `secrets` (such as an optional client certificate).
+pub fn TlsHandshake.client_with_secrets(move config: ClientConfig, move secrets: ClientSecrets, seed: [u8; 32], now: std.time.Timestamp) -> TlsHandshake {
+    hs_with_config_and_secrets(hs_config(move config), move secrets, seed, now)
 }

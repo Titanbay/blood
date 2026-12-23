@@ -50,6 +50,10 @@ pub fn hs_drive(move first: TlsHandshake, server: [u8], chunk: u64, mut rx: std.
                 decision.abort()
                 fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
             }
+            Progress.NeedClientCertificate { decision, .. } => {
+                decision.abort()
+                fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
             Progress.NeedMore { hs } => {
                 if at >= server.len { break Progress.NeedMore { hs } }
                 let end: u64 = if at + chunk < server.len { at + chunk } else { server.len }
@@ -82,6 +86,10 @@ pub fn hs_outcome(move cfg: ClientConfig, seed: str, now: std.time.Timestamp, he
                 Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
             }
             Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
+            Progress.NeedClientCertificate { decision, .. } => {
                 decision.abort()
                 Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
             }
@@ -124,6 +132,10 @@ pub fn hs_session(mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Session f
             decision.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, peer } => session
     }
 }
@@ -131,7 +143,7 @@ pub fn hs_session(mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Session f
 pub fn hs_hello_is(move cfg: ClientConfig, seed: str, group: Group, cookie: str, want: str) -> bool {
     let c: Vec<u8> = hex(cookie)
     let out = std.bytes.Bytes.new()
-    let plan = HelloPlan { cfg: hs_config(move cfg), seed: hex32(seed), now: hs_now() }
+    let plan = HelloPlan { cfg: hs_config(move cfg), seed: hex32(seed), now: hs_now(), secrets: ClientSecrets.empty() }
     client_hello(plan, [group], c.view_of(), mut out)
     hs_end_plan(move plan)
     holds_hex(out, want)
@@ -155,6 +167,10 @@ priv fn hs_error_of(move cfg: ClientConfig, seed: str, server: str) -> Error {
                 decision.abort()
                 Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
             }
+            Progress.NeedClientCertificate { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
             Progress.Established { session, peer } => {
                 session.abort()
                 Error.Truncated { at: Phase.Connected }
@@ -167,7 +183,7 @@ priv fn hs_error_of(move cfg: ClientConfig, seed: str, server: str) -> Error {
 priv fn hs_start_refuses(move cfg: ClientConfig) -> bool {
     let tx = std.bytes.Bytes.new()
     let got: Error = try {
-        let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(move cfg), seed: hex32(HS_B_SEED), now: hs_now() }, mut tx)?
+        let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(move cfg), seed: hex32(HS_B_SEED), now: hs_now(), secrets: ClientSecrets.empty() }, mut tx)?
         let _ = hs_end_sent(move sent)
         Error.Truncated { at: Phase.Connected }
     } catch { err => err }
@@ -206,8 +222,8 @@ test "ClientHello offers cfg.suites in their order, and default_suites() when it
     let listed = ClientConfig { server_name: ServerName.Dns { name: "example.test" }, roots: TrustStore.new(), suites: [d[0], d[1], d[2]] }
     let a = std.bytes.Bytes.new()
     let b = std.bytes.Bytes.new()
-    let plan_a = HelloPlan { cfg: hs_config(move unset), seed: hex32(HS_B_SEED), now: hs_now() }
-    let plan_b = HelloPlan { cfg: hs_config(move listed), seed: hex32(HS_B_SEED), now: hs_now() }
+    let plan_a = HelloPlan { cfg: hs_config(move unset), seed: hex32(HS_B_SEED), now: hs_now(), secrets: ClientSecrets.empty() }
+    let plan_b = HelloPlan { cfg: hs_config(move listed), seed: hex32(HS_B_SEED), now: hs_now(), secrets: ClientSecrets.empty() }
     client_hello(plan_a, [GROUPS[0]], "", mut a)
     client_hello(plan_b, [GROUPS[0]], "", mut b)
     hs_end_plan(move plan_a)
@@ -224,7 +240,7 @@ test "cfg.groups leads with the group that gets the first key share, in supporte
     let g: ClientConfig = hs_plain_cfg([])
     g.groups = [Group.Secp256r1, Group.X25519]
     let tx = std.bytes.Bytes.new()
-    let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(move g), seed: hex32(HS_B_SEED), now: hs_now() }, mut tx)?
+    let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(move g), seed: hex32(HS_B_SEED), now: hs_now(), secrets: ClientSecrets.empty() }, mut tx)?
     assert sent.groups[0] == Group.Secp256r1 && sent.group_count == 1
     let _ = hs_end_sent(move sent)
 }
@@ -253,7 +269,7 @@ test "a configuration that names a suite or a group twice is refused before anyt
     assert hs_start_refuses(move twice_suite)
     assert hs_start_refuses(move twice_group)
     let tx = std.bytes.Bytes.new()
-    let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(move p384), seed: hex32(HS_B_SEED), now: hs_now() }, mut tx)?
+    let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(move p384), seed: hex32(HS_B_SEED), now: hs_now(), secrets: ClientSecrets.empty() }, mut tx)?
     assert sent.groups[0] == Group.Secp384r1 && sent.group_count == 1 && tx.len() > 0
     let _ = hs_end_sent(move sent)
 }
@@ -316,6 +332,10 @@ test "client handshakes share a large trust store without copying it" {
             assert false
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            assert false
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             assert false
         }
@@ -424,6 +444,7 @@ test "a recorded exchange with OpenSSL: AES-128-GCM, X25519, ECDSA P-256 and ALP
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer == PeerInfo {
                 suite: CipherSuite.Aes128GcmSha256,
@@ -467,6 +488,7 @@ test "a recorded exchange with OpenSSL: ChaCha20-Poly1305, X25519 and RSA-PSS" {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer == PeerInfo {
                 suite: CipherSuite.ChaCha20Poly1305Sha256,
@@ -510,6 +532,7 @@ test "a recorded exchange with OpenSSL: AES-256-GCM, X25519 and ECDSA P-384" {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer == PeerInfo {
                 suite: CipherSuite.Aes256GcmSha384,
@@ -554,6 +577,7 @@ test "the recorded AES exchanges again, through the production circuit" {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer.suite == CipherSuite.Aes128GcmSha256
             assert holds_hex(tx, HS_A_CLIENT_HANDSHAKE)
@@ -578,6 +602,7 @@ test "the recorded AES exchanges again, through the production circuit" {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer.suite == CipherSuite.Aes256GcmSha384
             assert holds_hex(tx, HS_C_CLIENT_HANDSHAKE)
@@ -602,6 +627,7 @@ test "a recorded exchange with OpenSSL: a HelloRetryRequest to P-256, ChaCha20-P
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer == PeerInfo {
                 suite: CipherSuite.ChaCha20Poly1305Sha256,
@@ -645,6 +671,7 @@ test "a recorded exchange with OpenSSL: a client certificate asked for and decli
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer == PeerInfo {
                 suite: CipherSuite.Aes128GcmSha256,
@@ -688,6 +715,7 @@ test "a recorded exchange arriving one byte at a time" {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer.suite == CipherSuite.ChaCha20Poly1305Sha256
             assert rx.len() == 0
@@ -709,6 +737,7 @@ test "what follows the server's Finished is left in the buffer for the session" 
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer.suite == CipherSuite.ChaCha20Poly1305Sha256
             assert rx.len() == after.len()
@@ -1587,6 +1616,10 @@ pub fn hs_session_of(move cfg: ClientConfig, seed: str, exchange: str, mut rx: s
             decision.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, peer } => session
     }
 }
@@ -1740,6 +1773,10 @@ pub fn hs_keyed(mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> TlsHandshak
             decision.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, peer } => {
             session.abort()
             fail Error.Truncated { at: Phase.Connected }
@@ -1780,6 +1817,10 @@ pub fn hs_flight_then(messages: str, alert_hex: str) -> Error fails { Error } {
                 Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
             }
             Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
+            Progress.NeedClientCertificate { decision, .. } => {
                 decision.abort()
                 Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
             }
@@ -1873,7 +1914,7 @@ test "a flight that ends is wiped where it lies, and so is a hello's seed" {
         // A ChaCha20 key sits inline in the half itself, and is volatile-zeroed in place.
         assert flight.read.key.alg == AeadAlg.ChaCha20Poly1305 && hs_zero32(flight.read.key.key)
         hs_disarm_flight(move flight)
-        let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(hs_plain_cfg([])), seed: hex32(HS_B_SEED), now: hs_now() }, mut tx)?
+        let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(hs_plain_cfg([])), seed: hex32(HS_B_SEED), now: hs_now(), secrets: ClientSecrets.empty() }, mut tx)?
         assert !hs_zero32(sent.plan.seed)
         assert hs_zero32(hs_end_sent(move sent))
     }
@@ -2061,6 +2102,10 @@ pub fn hs_ends(move cfg: ClientConfig, seed: str, server: [u8]) -> Error {
                 decision.abort()
                 Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
             }
+            Progress.NeedClientCertificate { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
             Progress.Established { session, peer } => {
                 session.abort()
                 Error.Truncated { at: Phase.Connected }
@@ -2091,6 +2136,10 @@ pub fn hs_bad_cfg_outcome(move cfg: ClientConfig) -> Error {
                 Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
             }
             Progress.VerifyConnection { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
+            Progress.NeedClientCertificate { decision, .. } => {
                 decision.abort()
                 Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
             }
@@ -2145,6 +2194,7 @@ test "`TlsHandshake.step` refuses invalid ServerName.Dns and ALPN config cleanly
         Progress.NeedMore { hs } => assert hs.abort() == Phase.ServerHello
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => { session.abort(); assert false }
     }
     assert tx.len() > 255
@@ -2296,7 +2346,7 @@ test "client does not reset idle on incomplete 1-byte handshake fragments" {
     let ccs: Vec<u8> = hex("140303000101")
     let empty_hs_plain: Vec<u8> = hex("1603030000")
     // ServerHello phase: 32 CCS records fill idle, and a 1-byte ServerHello fragment leaves it at 32.
-    let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(hs_plain_cfg([X509_ROOT_RSA])), seed: hex32(HS_B_SEED), now: hs_now() }, mut tx)?
+    let sent: HelloSent = hs_start(HelloPlan { cfg: hs_config(hs_plain_cfg([X509_ROOT_RSA])), seed: hex32(HS_B_SEED), now: hs_now(), secrets: ClientSecrets.empty() }, mut tx)?
     assert sent.idle == 0
     for _ in 0..32 {
         assert hs_hello_step_more(mut sent, ccs.view_of(), mut tx)
@@ -2660,6 +2710,10 @@ test "mid-handshake dummy CCS is sent once and omitted for plain or peer alerts 
                 decision.abort()
                 Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
             }
+            Progress.NeedClientCertificate { decision, .. } => {
+                decision.abort()
+                Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+            }
             Progress.Established { session, .. } => {
                 session.abort()
                 Error.Truncated { at: Phase.Connected }
@@ -2808,6 +2862,10 @@ priv fn hs_test_wait_flight(sh_bytes: [u8]) -> Flight fails { Error } {
             decision.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.Established { session, .. } => { session.abort(); fail Error.Truncated { at: Phase.Connected } }
     }
     let sh = std.bytes.Bytes.new()
@@ -2819,6 +2877,10 @@ priv fn hs_test_wait_flight(sh_bytes: [u8]) -> Flight fails { Error } {
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
@@ -2837,10 +2899,11 @@ test "hs_flight_messages borrows leaf key on coalesced CertificateVerify and pre
         .Ok(Progress.NeedMore { hs }) => { let _ = hs.abort() }
         .Ok(Progress.VerifyPeerCertificate { decision, .. }) => { decision.abort(); ok = false }
         .Ok(Progress.VerifyConnection { decision, .. }) => { decision.abort(); ok = false }
+        .Ok(Progress.NeedClientCertificate { decision, .. }) => { decision.abort(); ok = false }
         .Ok(Progress.Established { session, .. }) => { session.abort(); ok = false }
         .Err(_) => { ok = false }
     }
-    let srv_hs = srv.handshake(hex32(SHT_SERVER_SEED))
+    let srv_hs = srv.handshake(hex32(SHT_SERVER_SEED), sht_now())
     match (try srv_hs.step(mut c2s, mut s2c)) {
         .Ok(ServerProgress.NeedMore { hs }) => { let _ = hs.abort() }
         .Ok(ServerProgress.NeedHelloDecision { decision, .. }) => { decision.abort(); ok = false }
@@ -3012,7 +3075,7 @@ priv fn hs_ip_peer_sni(move name: ServerName, san: str) -> Option<str> fails { E
         identities: [ServerIdentity { chain: [leaf], key: ServerKey.p256(XWT_LEAF_KEY)?, names: ["example.test"] }],
         fallback: Option.Some(0),
     })?
-    let server_hs: ServerHandshake = listener.handshake(hex32(HS_B_SEED))
+    let server_hs: ServerHandshake = listener.handshake(hex32(HS_B_SEED), XWT_NOW)
     listener.close()
     let store: TrustStore = TrustStore.new()
     let added: bool = try {
@@ -3037,6 +3100,11 @@ priv fn hs_ip_peer_sni(move name: ServerName, san: str) -> Option<str> fails { E
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate }
         }
         Progress.VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_hs.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
+        Progress.NeedClientCertificate { decision, .. } => {
             decision.abort()
             let _ = server_hs.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
@@ -3085,6 +3153,11 @@ priv fn hs_ip_peer_sni(move name: ServerName, san: str) -> Option<str> fails { E
             let _ = server_wait.abort()
             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
         }
+        Progress.NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            let _ = server_wait.abort()
+            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+        }
         Progress.NeedMore { hs } => {
             let at: Phase = hs.abort()
             let _ = server_wait.abort()
@@ -3103,6 +3176,7 @@ test "a client connecting to a pinned leaf does not duplicate the anchor in veri
         Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert peer.chain_len == 1
             assert peer.peer_certificates.len() == 1
@@ -3197,6 +3271,7 @@ test "client NSS keylog lines match RFC 8446 secrets, drain once, and wipe with 
         Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             let log: Vec<u8> = session.take_keylog()
             let want: [u8] = expected
@@ -3227,6 +3302,7 @@ test "client take_keylog drains handshake lines mid-flight and preserves the han
         Progress.NeedMore { hs } => hs
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate } }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
         Progress.Established { session, .. } => { session.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
     }
     assert wait_sh.take_keylog().len() == 0
@@ -3236,6 +3312,7 @@ test "client take_keylog drains handshake lines mid-flight and preserves the han
         Progress.NeedMore { hs } => hs
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate } }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
         Progress.Established { session, .. } => { session.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
     }
     let first: Vec<u8> = wait_ee.take_keylog()
@@ -3249,6 +3326,7 @@ test "client take_keylog drains handshake lines mid-flight and preserves the han
         Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             let rest: Vec<u8> = session.take_keylog()
             let want_rest: str = "CLIENT_TRAFFIC_SECRET_0 afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d bc4ec715588bb49361d5eefb3cb476fd2cfdab56834eb6eed2e2da8e846597d9\nSERVER_TRAFFIC_SECRET_0 afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d a0f866dc97f5420f76efe07749b84a8003648f5e0ce12f85033e4fea49acc3df\nEXPORTER_SECRET afc9b6656d81c026e386eca2b053dc29efa6c28c9c4192171c7de5b0bf33e14d 4ee0d1750b2a550ebd250963fa8dd0ab9404685b217f2d597aa32f0256292481\n"
@@ -3271,6 +3349,7 @@ test "aborting a flight and marking a session failed zeroize undrained keylog bu
         Progress.NeedMore { hs } => hs
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate } }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false; fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
         Progress.Established { session, .. } => { session.abort(); assert false; fail Error.Truncated { at: Phase.Connected } }
     }
     let fl: Flight = hs_flight_of(move waiting)?
@@ -3288,6 +3367,7 @@ test "aborting a flight and marking a session failed zeroize undrained keylog bu
         Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert session.state.keylog.len() > 0
             session.mark_failed()
@@ -3305,6 +3385,7 @@ test "key logging disabled captures nothing on a client handshake" {
         Progress.NeedMore { hs } => { let _ = hs.abort(); assert false }
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); assert false }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); assert false }
         Progress.Established { session, peer } => {
             assert session.state.keylog.len() == 0 && session.take_keylog().len() == 0
             session.abort()
@@ -3399,9 +3480,17 @@ priv fn hs_custom_verify_accept_run(move cfg: ClientConfig, seed: str, server: [
                             d2.abort()
                             fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
                         }
+                        Progress.NeedClientCertificate { decision: d2, .. } => {
+                            d2.abort()
+                            fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+                        }
                     }
                 }
                 continue(resumed, at)
+            }
+            Progress.NeedClientCertificate { decision, .. } => {
+                decision.abort()
+                fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
             }
             Progress.Established { session, peer } => {
                 final_peer = Option.Some(peer)
@@ -3456,6 +3545,10 @@ priv fn hs_custom_verify_reject_run(reject_conn: bool, alert: u8) -> (Error, Vec
                     decision.abort()
                     break Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
                 }
+                Progress.NeedClientCertificate { decision, .. } => {
+                    decision.abort()
+                    break Error.Protocol { rule: Rule.InternalError, at: Phase.Finished }
+                }
                 Progress.Established { session, .. } => {
                     session.abort()
                     break Error.Truncated { at: Phase.Connected }
@@ -3495,6 +3588,10 @@ priv fn hs_custom_verify_abort_run(abort_conn: bool) -> (Vec<u8>, u64) fails { E
                 decision.abort()
                 break
             }
+            Progress.NeedClientCertificate { decision, .. } => {
+                decision.abort()
+                break
+            }
             Progress.Established { session, .. } => {
                 session.abort()
                 fail Error.Truncated { at: Phase.Connected }
@@ -3526,6 +3623,10 @@ priv fn hs_custom_verify_expect_cert_err(move cfg: ClientConfig) -> (Option<Erro
                     break
                 }
                 Progress.VerifyConnection { decision, .. } => {
+                    decision.abort()
+                    break
+                }
+                Progress.NeedClientCertificate { decision, .. } => {
                     decision.abort()
                     break
                 }
@@ -3648,7 +3749,7 @@ test "custom_verify cannot bypass X.509 trust store or hostname validation" {
 
     // Wrong hostname against a live in-process server fails NameMismatch before VerifyPeerCertificate ever yields.
     let srv: TlsServer = sht_server()?
-    let srv_hs: ServerHandshake = srv.handshake(hex32(SHT_SERVER_SEED))
+    let srv_hs: ServerHandshake = srv.handshake(hex32(SHT_SERVER_SEED), sht_now())
     srv.close()
     let bad_host_cfg: ClientConfig = hs_cfg(ServerName.Dns { name: "wrong.test" }, [SHT_ROOT], [])
     bad_host_cfg.custom_verify = true
@@ -3664,6 +3765,7 @@ test "custom_verify cannot bypass X.509 trust store or hostname validation" {
         Progress.NeedMore { hs } => hs
         Progress.VerifyPeerCertificate { decision, .. } => { decision.abort(); let _ = srv_hs.abort(); fail Error.Protocol { rule: Rule.InternalError, at: Phase.Certificate } }
         Progress.VerifyConnection { decision, .. } => { decision.abort(); let _ = srv_hs.abort(); fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
+        Progress.NeedClientCertificate { decision, .. } => { decision.abort(); let _ = srv_hs.abort(); fail Error.Protocol { rule: Rule.InternalError, at: Phase.Finished } }
         Progress.Established { session, .. } => { session.abort(); let _ = srv_hs.abort(); fail Error.Truncated { at: Phase.Connected } }
     }
     rx_s.push_bytes(tx_c.view_of())
@@ -3681,6 +3783,7 @@ test "custom_verify cannot bypass X.509 trust store or hostname validation" {
                 decision.abort()
             }
             Progress.VerifyConnection { decision, .. } => { decision.abort() }
+            Progress.NeedClientCertificate { decision, .. } => { decision.abort() }
             Progress.NeedMore { hs } => { let _ = hs.abort() }
             Progress.Established { session, .. } => { session.abort() }
         }

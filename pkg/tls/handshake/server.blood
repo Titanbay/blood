@@ -14,7 +14,7 @@ priv fn srv_identity_name(name: str) -> bool {
 /// Validates one identity's chain, key correspondence, effective RSA form and DNS names.
 /// Shared by `TlsServer.from_config` and `ServerHelloDecision.with_identity`.
 priv fn srv_validate_identity(mut id: ServerIdentity) fails { ServerConfigError } {
-    let key = cfg_chain_key(id.chain)?
+    let key = cfg_chain_key(id.chain, CertPurpose.ServerAuth)?
     if !id.key.matches(key, id.chain[0].view_of()) { fail ServerConfigError.KeyMismatch }
     if key is PublicKey.Rsa { form: cert_form, .. } {
         let eff: RsaForm = rsa_form_narrow(id.key.form, cert_form) ?? fail ServerConfigError.KeyMismatch
@@ -59,13 +59,14 @@ pub fn TlsServer.from_config(move cfg: ServerConfig) -> TlsServer fails { Server
     TlsServer { cfg: std.sync.Shared.new<SharedServerConfig>(move shared) }
 }
 
-priv fn srv_handshake(move cfg: std.sync.Shared<SharedServerConfig>, seed: [u8; 32]) -> ServerHandshake {
-    ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello: ServerHello { cfg, seed, inbox: std.bytes.Bytes.new(), retry: Option.None, early_data: false, early_left: 0, idle: 0 } } }
+priv fn srv_handshake(move cfg: std.sync.Shared<SharedServerConfig>, seed: [u8; 32], now: std.time.Timestamp) -> ServerHandshake {
+    ServerHandshake { state: ServerHandshakeState.WaitClientHello { hello: ServerHello { cfg, seed, now, inbox: std.bytes.Bytes.new(), retry: Option.None, early_data: false, early_left: 0, idle: 0 } } }
 }
 
-/// Starts waiting for ClientHello. The caller supplies 32 fresh cryptographic random bytes.
-pub fn TlsServer.handshake(s: TlsServer, seed: [u8; 32]) -> ServerHandshake {
-    srv_handshake(std.sync.Shared.share<SharedServerConfig>(s.cfg), seed)
+/// Starts waiting for ClientHello. The caller supplies 32 fresh cryptographic random bytes and
+/// the current time used to validate client certificates when mTLS verification is enabled.
+pub fn TlsServer.handshake(s: TlsServer, seed: [u8; 32], now: std.time.Timestamp) -> ServerHandshake {
+    srv_handshake(std.sync.Shared.share<SharedServerConfig>(s.cfg), seed, now)
 }
 
 /// Releases a listener handle and wipes its long-term private keys once the last handle drops.
@@ -255,9 +256,10 @@ priv fn srv_ee_len(sni_matched: bool, alpn: Option<str>) -> u64 {
 }
 
 /// Exact upper-bound byte reservation for the server's protected handshake flight
-/// (`EncryptedExtensions` + `Certificate` + `CertificateVerify` + `Finished`) so `protected` does
-/// not reallocate and drop an unwiped copy of its plaintext bytes before `protected.zeroize()`.
-priv fn srv_protected_cap(sni_matched: bool, alpn: Option<str>, scheme: SigScheme, hash_len: u64, cert_count: u64, cert_bytes: u64) -> u64 {
+/// (`EncryptedExtensions` + optional `CertificateRequest` + `Certificate` + `CertificateVerify` +
+/// `Finished`) so `protected` does not reallocate and drop an unwiped copy of its plaintext bytes
+/// before `protected.zeroize()`.
+priv fn srv_protected_cap(sni_matched: bool, alpn: Option<str>, cr_len: u64, scheme: SigScheme, hash_len: u64, cert_count: u64, cert_bytes: u64) -> u64 {
     let sig_cap: u64 = match scheme {
         .RsaPssRsaeSha256 | .RsaPssRsaeSha384 | .RsaPssRsaeSha512 | .RsaPssPssSha256 | .RsaPssPssSha384 | .RsaPssPssSha512 => 520
         .EcdsaP521Sha512 => 148
@@ -265,7 +267,7 @@ priv fn srv_protected_cap(sni_matched: bool, alpn: Option<str>, scheme: SigSchem
         .EcdsaP256Sha256 => 80
         .Ed25519 => 72
     }
-    srv_ee_len(sni_matched, alpn) + 8 + cert_count * 5 + cert_bytes + sig_cap + 4 + hash_len
+    srv_ee_len(sni_matched, alpn) + cr_len + 8 + cert_count * 5 + cert_bytes + sig_cap + 4 + hash_len
 }
 
 /// Builds and sends ServerHello..Finished, then returns the split-key state that awaits the
@@ -317,6 +319,17 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     let write_hs = HalfConn.from_secret(suite, server_hs_secret[0..suite.hash().len()])
     let ch_id: u64 = ch.identity
     let ch_scheme: SigScheme = ch.scheme
+    let (client_auth, client_cas): (ClientAuth, Option<TrustStore>) = std.sync.Shared.with<SharedServerConfig, (ClientAuth, Option<TrustStore>)>(hello.cfg, |cfg: SharedServerConfig| -> (ClientAuth, Option<TrustStore>) {
+        let cas_copy: Option<TrustStore> = match cfg.client_cas {
+            .Some(cas) => Option.Some(cas.clone())
+            .None => Option.None
+        }
+        (cfg.client_auth, cas_copy)
+    })
+    let cr_buf = std.bytes.Bytes.new()
+    if client_auth != ClientAuth.NoClientCert {
+        srv_push_certificate_request(client_cas, mut cr_buf)
+    }
     let protected = std.bytes.Bytes.new()
     let local_certificate: Vec<Vec<u8>> = []
     match hello.override_identity {
@@ -326,8 +339,9 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
                 cert_bytes += cert.len()
                 local_certificate.push(cert.clone())
             }
-            protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, ch_scheme, suite.hash().len(), ov.chain.len(), cert_bytes))
+            protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, cr_buf.len(), ch_scheme, suite.hash().len(), ov.chain.len(), cert_bytes))
             srv_push_encrypted_extensions(ch.sni_matched, ch.alpn, mut protected)
+            if cr_buf.len() > 0 { protected.push_bytes(cr_buf.view_of()) }
             srv_push_certificate_chain(ov.chain, mut protected)
         }
         .None => std.sync.Shared.with<SharedServerConfig, ()>(hello.cfg, |cfg: SharedServerConfig| -> () {
@@ -337,8 +351,9 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
                 cert_bytes += cert.len()
                 local_certificate.push(cert.clone())
             }
-            protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, ch_scheme, suite.hash().len(), cfg.identities[ch_id].chain.len(), cert_bytes))
+            protected.reserve(srv_protected_cap(ch.sni_matched, ch.alpn, cr_buf.len(), ch_scheme, suite.hash().len(), cfg.identities[ch_id].chain.len(), cert_bytes))
             srv_push_encrypted_extensions(ch.sni_matched, ch.alpn, mut protected)
+            if cr_buf.len() > 0 { protected.push_bytes(cr_buf.view_of()) }
             srv_push_certificate_chain(cfg.identities[ch_id].chain, mut protected)
         })
     }
@@ -424,12 +439,20 @@ priv fn srv_start_flight(hello: ServerHello, client_msg: [u8], move ch: ServerCl
     }
     hs_wipe_schedule(mut schedule)
     hs_disarm_schedule(move schedule)
+    let client_phase: ServerClientPhase = if client_auth != ClientAuth.NoClientCert {
+        ServerClientPhase.WaitClientCert
+    } else {
+        ServerClientPhase.WaitClientFinished
+    }
     let flight = ServerFlight {
         suite, group, transcript, read, client_hs_secret, read_secret, write_secret,
         exporter_secret, keylog,
         inbox: std.bytes.Bytes.new(), idle: 0, alpn: ch.alpn, did_hrr: hello.retry is .Some(_),
         sni: ch.sni_name, local_certificate,
         early_data: ch.early_data, early_left: if ch.early_data { RECORD_MAX_PLAIN } else { 0 },
+        client_phase, now: hello.now, client_auth, client_cas,
+        client_leaf_key_buf: [], client_leaf_key: Option.None,
+        client_peer_certificates: [], client_verified_chain: [],
     }
     zeroize_bytes(mut read_secret)
     zeroize_bytes(mut write_secret)
@@ -650,17 +673,150 @@ priv enum SrvFlightTook {
     Stop { error: Error }
 }
 
-priv fn srv_open_flight_record(mut flight: ServerFlight, rx: [u8]) -> SrvFlightTook fails { RuleBroken } {
+priv fn srv_drain_flight_inbox(mut flight: ServerFlight, rx_len: u64) -> SrvFlightTook fails { RuleBroken, CertRejected } {
+    let inbox: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut flight.inbox, std.bytes.Bytes.new())
+    let at: u64 = 0
+    let outcome: SrvFlightTook = try {
+        loop {
+            let n: u64 = inbox.len()
+            if at == n { break SrvFlightTook.More { len: rx_len } }
+            let rem: [u8] = inbox.view_of()[at..n]
+            match flight.client_phase {
+                ServerClientPhase.WaitClientCert => {
+                    if rem[0] != HS_CERTIFICATE { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                    let .Some(total) = handshake_ready(rem)? else { break SrvFlightTook.More { len: rx_len } }
+                    flight.idle = 0
+                    let end: u64 = at + total
+                    let msg: [u8] = inbox.view_of()[at..end]
+                    let r: HsReader = hs_body(msg)
+                    let context: HsReader = hs_vec(mut r, msg, 1)?
+                    if hs_left(context) != 0 { fail RuleBroken { rule: Rule.IllegalParameter } }
+                    let list: HsReader = hs_vec(mut r, msg, 3)?
+                    hs_done(r)?
+                    let certs: Vec<std.bytes.Span> = Vec.with_capacity(4)
+                    while list.at < list.end {
+                        if certs.len() >= HS_MAX_CERTS { fail RuleBroken { rule: Rule.ChainTooLarge } }
+                        let cert: HsReader = hs_vec(mut list, msg, 3)?
+                        if hs_left(cert) == 0 { fail RuleBroken { rule: Rule.Decode } }
+                        let exts: HsReader = hs_vec(mut list, msg, 2)?
+                        if hs_left(exts) != 0 { fail RuleBroken { rule: Rule.IllegalParameter } }
+                        certs.push(std.bytes.Span { off: cert.at.to_u32(), len: hs_left(cert).to_u32() })
+                    }
+                    if certs.len() == 0 {
+                        match flight.client_auth {
+                            ClientAuth.RequestClientCert | ClientAuth.VerifyClientCertIfGiven => {
+                                flight.transcript.update(msg)
+                                flight.client_phase = ServerClientPhase.WaitClientFinished
+                                at = end
+                                continue
+                            }
+                            ClientAuth.RequireAnyClientCert | ClientAuth.RequireAndVerifyClientCert => {
+                                fail RuleBroken { rule: Rule.CertificateRequired }
+                            }
+                            ClientAuth.NoClientCert => {
+                                fail RuleBroken { rule: Rule.UnexpectedMessage }
+                            }
+                        }
+                    }
+                    let leaf_span: std.bytes.Span = certs[0]
+                    let leaf_der: [u8] = span_bytes(msg, leaf_span)
+                    let leaf: Cert = Cert.parse(leaf_der)?
+                    if !x509_key_in_bounds(leaf.key, leaf_span.len.to_u64()) { fail RuleBroken { rule: Rule.InternalError } }
+                    let verified_chain: Vec<Vec<u8>> = []
+                    match flight.client_auth {
+                        ClientAuth.VerifyClientCertIfGiven | ClientAuth.RequireAndVerifyClientCert => {
+                            let cas: TrustStore = match flight.client_cas {
+                                .Some(store) => store.clone()
+                                .None => TrustStore.new()
+                            }
+                            let verified: Verified = verify_client_chain(cas, msg, certs, flight.now)?
+                            for i in 0..verified.chain_len.to_u64() {
+                                verified_chain.push(std.slice.to_vec(span_bytes(msg, verified.path_spans[i])))
+                            }
+                            if verified.anchor_index is .Some(idx) {
+                                match trust_anchor_der(cas, idx) {
+                                    .Some(der) => verified_chain.push(der)
+                                    .None => ()
+                                }
+                            }
+                        }
+                        ClientAuth.RequestClientCert | ClientAuth.RequireAnyClientCert | ClientAuth.NoClientCert => ()
+                    }
+                    let peer_certificates: Vec<Vec<u8>> = Vec.with_capacity(certs.len())
+                    for i in 0..certs.len() {
+                        peer_certificates.push(std.slice.to_vec(span_bytes(msg, certs[i])))
+                    }
+                    let (key_buf, key) = hs_copy_leaf_key(leaf_der, leaf.key)?
+                    flight.client_peer_certificates = peer_certificates
+                    flight.client_verified_chain = verified_chain
+                    flight.client_leaf_key_buf = key_buf
+                    flight.client_leaf_key = Option.Some(key)
+                    flight.transcript.update(msg)
+                    flight.client_phase = ServerClientPhase.WaitClientCertVerify
+                    at = end
+                    continue
+                }
+                ServerClientPhase.WaitClientCertVerify => {
+                    if rem[0] != HS_CERTIFICATE_VERIFY { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                    let .Some(total) = handshake_ready(rem)? else { break SrvFlightTook.More { len: rx_len } }
+                    flight.idle = 0
+                    let end: u64 = at + total
+                    let msg: [u8] = inbox.view_of()[at..end]
+                    let r: HsReader = hs_body(msg)
+                    let code: u16 = hs_u16(mut r, msg)?
+                    let sig: HsReader = hs_vec(mut r, msg, 2)?
+                    hs_done(r)?
+                    let scheme: SigScheme = SigScheme.from_code(code) ?? fail RuleBroken { rule: Rule.BadSignatureScheme }
+                    let leaf_key: PublicKey = flight.client_leaf_key ?? fail RuleBroken { rule: Rule.InternalError }
+                    if !scheme.takes(leaf_key) { fail RuleBroken { rule: Rule.BadSignatureScheme } }
+                    let dlen: u64 = flight.suite.hash().len()
+                    let digest_buf: [u8; 64] = [0; 64]
+                    defer zeroize_bytes(mut digest_buf)
+                    flight.transcript.finish_into(mut digest_buf[0..dlen])
+                    let signed_buf: [u8; 162] = [0; 162]
+                    defer zeroize_bytes(mut signed_buf)
+                    let slen: u64 = certificate_verify_input_into(VerifySide.Client, digest_buf[0..dlen], mut signed_buf)
+                    try {
+                        verify_signature(scheme.alg(), leaf_key, flight.client_leaf_key_buf.view_of(), signed_buf[0..slen], msg[sig.at..sig.end])?
+                    } catch {
+                        BadSignature { .. } => fail RuleBroken { rule: Rule.BadCertificateVerify }
+                    }
+                    flight.transcript.update(msg)
+                    flight.client_phase = ServerClientPhase.WaitClientFinished
+                    at = end
+                    continue
+                }
+                ServerClientPhase.WaitClientFinished => {
+                    if rem[0] != HS_FINISHED { fail RuleBroken { rule: Rule.UnexpectedMessage } }
+                    let .Some(total) = hs_finished_size(rem, flight.suite.hash())? else { break SrvFlightTook.More { len: rx_len } }
+                    let end: u64 = at + total
+                    let msg: [u8] = inbox.view_of()[at..end]
+                    hs_check_finished(flight.transcript, flight.client_hs_secret, msg)?
+                    flight.transcript.update(msg)
+                    at = end
+                    break SrvFlightTook.Verified { len: rx_len }
+                }
+            }
+        }
+    } catch {
+        RuleBroken { rule } => { inbox.zeroize(); flight.inbox = move inbox; fail RuleBroken { rule } }
+        CertRejected { fault, depth } => { inbox.zeroize(); flight.inbox = move inbox; fail CertRejected { fault, depth } }
+    }
+    if at == inbox.len() {
+        inbox.zeroize()
+    } else if at > 0 {
+        let rem_len: u64 = inbox.len() - at
+        inbox.copy_within(0, at, rem_len)
+        inbox.truncate_zeroize(rem_len)
+    }
+    flight.inbox = move inbox
+    outcome
+}
+
+priv fn srv_open_flight_record(mut flight: ServerFlight, rx: [u8]) -> SrvFlightTook fails { RuleBroken, CertRejected } {
     let mark: u64 = flight.inbox.len()
     match flight.read.open(rx, mut flight.inbox)? {
-        RecordKind.Handshake => {
-            let msg = flight.inbox.view_of()
-            if hs_finished_size(msg, flight.suite.hash())? is .None {
-                return SrvFlightTook.More { len: rx.len }
-            }
-            hs_check_finished(flight.transcript, flight.client_hs_secret, msg)?
-            SrvFlightTook.Verified { len: rx.len }
-        }
+        RecordKind.Handshake => srv_drain_flight_inbox(mut flight, rx.len)?
         RecordKind.Alert => {
             if mark != 0 { fail RuleBroken { rule: Rule.UnexpectedMessage } }
             let code: u8 = hs_alert_code(flight.inbox.view_of()[mark..flight.inbox.len()])?
@@ -671,7 +827,7 @@ priv fn srv_open_flight_record(mut flight: ServerFlight, rx: [u8]) -> SrvFlightT
     }
 }
 
-priv fn srv_flight_app_record(mut flight: ServerFlight, rx: [u8], len: u64) -> SrvFlightTook fails { RuleBroken } {
+priv fn srv_flight_app_record(mut flight: ServerFlight, rx: [u8], len: u64) -> SrvFlightTook fails { RuleBroken, CertRejected } {
     let total: u64 = RECORD_HEADER_LEN + len
     if !(flight.early_data && flight.inbox.len() == 0 && flight.read.seq() == 0) {
         return srv_open_flight_record(mut flight, rx)?
@@ -679,7 +835,8 @@ priv fn srv_flight_app_record(mut flight: ServerFlight, rx: [u8], len: u64) -> S
     let opened: Result<SrvFlightTook, RuleBroken> = try {
         Result.Ok(srv_open_flight_record(mut flight, rx)?)
     } catch {
-        err => Result.Err(err)
+        RuleBroken { rule } => Result.Err(RuleBroken { rule })
+        CertRejected { fault, depth } => fail CertRejected { fault, depth }
     }
     match opened {
         .Ok(outcome) => outcome
@@ -711,6 +868,7 @@ priv fn srv_flight_record(mut flight: ServerFlight, rx: [u8]) -> SrvFlightTook {
         }
     } catch {
         RuleBroken { rule } => SrvFlightTook.Stop { error: Error.Protocol { rule, at: Phase.Finished } }
+        CertRejected { fault, depth } => SrvFlightTook.Stop { error: Error.Cert { fault, depth } }
     }
 }
 
@@ -735,6 +893,8 @@ priv fn srv_establish(mut flight: ServerFlight) -> ServerProgress {
         did_hrr: flight.did_hrr,
         sni: std.mem.replace<Option<str>>(mut flight.sni, Option.None),
         local_certificate: std.mem.replace<Vec<Vec<u8>>>(mut flight.local_certificate, []),
+        peer_certificates: std.mem.replace<Vec<Vec<u8>>>(mut flight.client_peer_certificates, []),
+        verified_chain: std.mem.replace<Vec<Vec<u8>>>(mut flight.client_verified_chain, []),
     }
     srv_wipe_flight(mut flight)
     ServerProgress.Established { session: hs_established(move state), peer }

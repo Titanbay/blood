@@ -510,6 +510,10 @@ priv fn run_client(
                 decision.abort()
                 return .Fail { msg: "TLS_ERR UNEXPECTED_VERIFY_HOOK:Finished" }
             }
+            .Ok(tls.Progress.NeedClientCertificate { decision, .. }) => {
+                decision.abort()
+                return .Fail { msg: "TLS_ERR UNEXPECTED_CLIENT_CERT_REQUEST" }
+            }
             .Ok(tls.Progress.Established { session, peer }) => {
                 if cfg.expect_no_peer_cert {
                     session.abort()
@@ -618,7 +622,8 @@ priv fn run_server(
 
     let in_sniffer = sniffer_new()
     let out_sniffer = sniffer_new()
-    let hs: tls.ServerHandshake = server.handshake(seed)
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let hs: tls.ServerHandshake = server.handshake(seed, now)
     loop (cur: tls.ServerHandshake = move hs) {
         let tx_before: u64 = tx.len()
         let step: Result<tls.ServerProgress, tls.Error> = try {
