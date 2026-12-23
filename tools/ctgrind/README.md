@@ -46,7 +46,7 @@ or release archives.
     10. `tls_aead` (`tls.AeadKey` AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305 and `tls.aes_gcm_seal` with poisoned key, nonce, AAD, and plaintext; unpoisoned `open` round-trip and tampered-tag rejection)
     11. `tls_hkdf_sha2` (`tls.hkdf_extract`, `hkdf_expand`, `hkdf_expand_label`, `derive_secret`, `Sha2`, `hash_into`, `Hmac`, `hmac_into`, `Secret32` zeroization check, `WipeGuard`, `rsa_pss_salt`)
     12. `tls_record` (`tls.HalfConn.from_secret`, `nonce`, `seal`, `rekey`, `retire`/`tls.internal.disarm_half_conn` across all three TLS 1.3 cipher suites with poisoned traffic secret and plaintext; unpoisoned `HalfConn.open` round-trip, tampered-tag rejection, and zero-padding stripping across word and tail boundaries)
-    13. `tls_ec_basic` (`tls.p256_scalar_valid`, `tls.p384_scalar_valid`, `tls.ServerKey.ed25519` + `duplicate` + `sign`)
+    13. `tls_ec_basic` (`tls.p256_scalar_valid`, `tls.p384_scalar_valid`, poisoned `tls.p521_scalar_valid` with zero and `n` rejected, unpoisoned `tls.p521_public_into` and `tls.p521_shared_into` KAT (their `requires valid` scalar check is the `tls-ec-mul` known leak, so they cannot run poisoned in `--all`), `tls.ServerKey.ed25519` + `duplicate` + `sign`)
     14. `blake2` (`std.crypto.blake2b_*`, `blake2s_*`, keyed streaming `Blake2b`/`Blake2s` + `finish_into_wipe`)
     15. `blake3` (`std.hash.blake3`, `blake3_keyed`, `blake3_derive_key`, streaming `Blake3` + 131-byte XOF + 4/8/16-chunk SIMD + `volatile_zero`)
     16. `sha3` (`std.crypto.sha3_{224,256,384,512}_into`, `keccak256_into`, streaming `Sha3_{256,512}`, streaming `Keccak256` + `finish_into`/`wipe`/`finish_into_wipe`, `shake{128,256}_into`, streaming multi-call `Shake{128,256}.squeeze`)

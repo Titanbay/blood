@@ -879,6 +879,23 @@ priv const P384_GEN_UNCOMPRESSED: [u8; 97] = [
     0x7au8, 0x43u8, 0x1du8, 0x7cu8, 0x90u8, 0xeau8, 0x0eu8, 0x5fu8,
 ]
 
+/// Uncompressed SEC1 NIST P-521 generator G (SEC 2 §2.7.1; FIPS 186-4 §D.1.2.5).
+priv const P521_GEN_UNCOMPRESSED: [u8; 133] = [
+    0x04u8,
+    0x00u8, 0xc6u8, 0x85u8, 0x8eu8, 0x06u8, 0xb7u8, 0x04u8, 0x04u8, 0xe9u8, 0xcdu8, 0x9eu8,
+    0x3eu8, 0xcbu8, 0x66u8, 0x23u8, 0x95u8, 0xb4u8, 0x42u8, 0x9cu8, 0x64u8, 0x81u8, 0x39u8,
+    0x05u8, 0x3fu8, 0xb5u8, 0x21u8, 0xf8u8, 0x28u8, 0xafu8, 0x60u8, 0x6bu8, 0x4du8, 0x3du8,
+    0xbau8, 0xa1u8, 0x4bu8, 0x5eu8, 0x77u8, 0xefu8, 0xe7u8, 0x59u8, 0x28u8, 0xfeu8, 0x1du8,
+    0xc1u8, 0x27u8, 0xa2u8, 0xffu8, 0xa8u8, 0xdeu8, 0x33u8, 0x48u8, 0xb3u8, 0xc1u8, 0x85u8,
+    0x6au8, 0x42u8, 0x9bu8, 0xf9u8, 0x7eu8, 0x7eu8, 0x31u8, 0xc2u8, 0xe5u8, 0xbdu8, 0x66u8,
+    0x01u8, 0x18u8, 0x39u8, 0x29u8, 0x6au8, 0x78u8, 0x9au8, 0x3bu8, 0xc0u8, 0x04u8, 0x5cu8,
+    0x8au8, 0x5fu8, 0xb4u8, 0x2cu8, 0x7du8, 0x1bu8, 0xd9u8, 0x98u8, 0xf5u8, 0x44u8, 0x49u8,
+    0x57u8, 0x9bu8, 0x44u8, 0x68u8, 0x17u8, 0xafu8, 0xbdu8, 0x17u8, 0x27u8, 0x3eu8, 0x66u8,
+    0x2cu8, 0x97u8, 0xeeu8, 0x72u8, 0x99u8, 0x5eu8, 0xf4u8, 0x26u8, 0x40u8, 0xc5u8, 0x50u8,
+    0xb9u8, 0x01u8, 0x3fu8, 0xadu8, 0x07u8, 0x61u8, 0x35u8, 0x3cu8, 0x70u8, 0x86u8, 0xa2u8,
+    0x72u8, 0xc2u8, 0x40u8, 0x88u8, 0xbeu8, 0x94u8, 0x76u8, 0x9fu8, 0xd1u8, 0x66u8, 0x50u8,
+]
+
 /// P-256 private-scalar range check `1 <= d < n` over a 32-byte secret scalar.
 @export("ct_p256_scalar_valid")
 pub fn ct_p256_scalar_valid(d: [u8]) -> bool {
@@ -969,6 +986,54 @@ pub fn ct_p384_shared(d: [u8], mut out: [u8]) -> u64 {
             let raw: [u8; 48] = s.expose()
             s.wipe()
             for i: u64 in 0..48 { out[i] = raw[i] }
+            std.mem.volatile_zero(mut raw)
+            1u64
+        }
+        .Err(_) => 0u64,
+    }
+}
+
+/// P-521 private-scalar range check `1 <= d < n` over a 66-byte secret scalar.
+@export("ct_p521_scalar_valid")
+pub fn ct_p521_scalar_valid(d: [u8]) -> bool {
+    assert d.len == 66u64
+    let da: [u8; 66] = [0u8; 66]
+    for i: u64 in 0..66 { da[i] = d[i] }
+    let ok = tls.p521_scalar_valid(da)
+    std.mem.volatile_zero(mut da)
+    ok
+}
+
+/// P-521 public-key derivation `d * G` over a 66-byte secret scalar into a 133-byte SEC1 point.
+@export("ct_p521_public")
+pub fn ct_p521_public(d: [u8], mut out: [u8]) -> u64 {
+    assert d.len == 66u64 && out.len == 133u64
+    let da: [u8; 66] = [0u8; 66]
+    for i: u64 in 0..66 { da[i] = d[i] }
+    // Restrict to 1 <= da < 2^520 < n (callers validate via p521_scalar_valid before p521_public).
+    da[0] = 0u8
+    da[65] = da[65] | 1u8
+    tls.p521_public_into(da, mut out)
+    std.mem.volatile_zero(mut da)
+    1u64
+}
+
+/// P-521 ECDH `d * G` over a 66-byte secret scalar and the concrete public generator G.
+@export("ct_p521_shared")
+pub fn ct_p521_shared(d: [u8], mut out: [u8]) -> u64 {
+    assert d.len == 66u64 && out.len == 66u64
+    let da: [u8; 66] = [0u8; 66]
+    for i: u64 in 0..66 { da[i] = d[i] }
+    // Restrict to 1 <= da < 2^520 < n (callers validate via p521_scalar_valid before p521_shared).
+    da[0] = 0u8
+    da[65] = da[65] | 1u8
+    let res = try tls.p521_shared(da, P521_GEN_UNCOMPRESSED)
+    std.mem.volatile_zero(mut da)
+    match res {
+        .Ok(s) => {
+            let raw: [u8; 66] = s.expose()
+            s.wipe()
+            for i: u64 in 0..66 { out[i] = raw[i] }
             std.mem.volatile_zero(mut raw)
             1u64
         }
@@ -1319,6 +1384,26 @@ pub fn main() -> () {
     let p384_out3: [u8; 48] = [0u8; 48]
     assert ct_p384_shared(d48_3, mut p384_out3) == 1u64
     assert !std.crypto.ct_eq(p384_out3, P384_GEN_UNCOMPRESSED[1..49])
+
+    // P-521 KAT in a closed block so its bindings leave `main`'s let chain. `main` sits near the
+    // seed compiler's per-definition size limit, so keep new checks here compact.
+    {
+        let d66: [u8; 66] = [0u8; 66]
+        assert !ct_p521_scalar_valid(d66)
+        d66[65] = 1u8
+        assert ct_p521_scalar_valid(d66)
+        let p521_pub: [u8; 133] = [0u8; 133]
+        assert ct_p521_public(d66, mut p521_pub) == 1u64
+        assert std.crypto.ct_eq(p521_pub, P521_GEN_UNCOMPRESSED)
+        let p521_out: [u8; 66] = [0u8; 66]
+        assert ct_p521_shared(d66, mut p521_out) == 1u64
+        assert std.crypto.ct_eq(p521_out, P521_GEN_UNCOMPRESSED[1..67])
+        d66[65] = 3u8
+        assert ct_p521_public(d66, mut p521_pub) == 1u64
+        assert !std.crypto.ct_eq(p521_pub, P521_GEN_UNCOMPRESSED)
+        assert ct_p521_shared(d66, mut p521_out) == 1u64
+        assert !std.crypto.ct_eq(p521_out, P521_GEN_UNCOMPRESSED[1..67])
+    }
 
     // TLS 1.3 HKDF-Expand-Label and Derive-Secret wrappers match direct calls and each other.
     let tls_s256: [u8; 32] = [0u8; 32]

@@ -15,6 +15,28 @@ test "the cipher suites are those of RFC 8446 §B.4, in the order offered" {
     assert CipherSuite.from_code(0) is Option.None
 }
 
+test "the default suite order leads with AES-GCM only where AES runs in hardware" {
+    let hw: [CipherSuite; 3] = default_suites_for(true)
+    assert hw[0] == CipherSuite.Aes128GcmSha256
+    assert hw[1] == CipherSuite.Aes256GcmSha384
+    assert hw[2] == CipherSuite.ChaCha20Poly1305Sha256
+    let sw: [CipherSuite; 3] = default_suites_for(false)
+    assert sw[0] == CipherSuite.ChaCha20Poly1305Sha256
+    assert sw[1] == CipherSuite.Aes128GcmSha256
+    assert sw[2] == CipherSuite.Aes256GcmSha384
+}
+
+test "default_suites offers every suite once, in the order this CPU's AES probe picks" {
+    let probe = std.crypto.AesGcmKey.new([0u8; 16])?
+    let hw: bool = probe.has_hw()
+    probe.wipe()
+    let d: [CipherSuite; 3] = default_suites()
+    let want: [CipherSuite; 3] = default_suites_for(hw)
+    assert d[0] == want[0] && d[1] == want[1] && d[2] == want[2]
+    for s in SUITES { assert d[0] == s || d[1] == s || d[2] == s }
+    assert d[0] != d[1] && d[0] != d[2] && d[1] != d[2]
+}
+
 test "a suite names its hash and its AEAD, and each knows its lengths" {
     assert CipherSuite.Aes128GcmSha256.hash() == HashAlg.Sha256
     assert CipherSuite.Aes256GcmSha384.hash() == HashAlg.Sha384
@@ -38,18 +60,24 @@ test "a suite names its hash and its AEAD, and each knows its lengths" {
     for s in SUITES { assert s.hash().len() <= 48 }
 }
 
-test "the groups are X25519 then secp256r1 (RFC 8446 §4.2.7)" {
+test "the groups are X25519, secp256r1, secp384r1, then secp521r1 (RFC 8446 §4.2.7)" {
     assert Group.X25519.code() == 0x001d
     assert Group.Secp256r1.code() == 0x0017
+    assert Group.Secp384r1.code() == 0x0018
+    assert Group.Secp521r1.code() == 0x0019
+    assert GROUPS.len == 4
     assert GROUPS[0] == Group.X25519
     assert GROUPS[1] == Group.Secp256r1
+    assert GROUPS[2] == Group.Secp384r1
+    assert GROUPS[3] == Group.Secp521r1
     assert Group.X25519.share_len() == 32
     assert Group.Secp256r1.share_len() == 65
-    for g in GROUPS { assert Group.from_code(g.code()) == Option.Some(g) }
-    assert Group.Secp384r1.code() == 0x0018
     assert Group.Secp384r1.share_len() == 97
-    // secp384r1, x448 and X25519MLKEM768 are not offered.
-    assert Group.from_code(0x0018) is Option.None
+    assert Group.Secp521r1.share_len() == 133
+    for g in GROUPS { assert Group.from_code(g.code()) == Option.Some(g) }
+    assert Group.from_code(0x0018) == Option.Some(Group.Secp384r1)
+    assert Group.from_code(0x0019) == Option.Some(Group.Secp521r1)
+    // x448 and X25519MLKEM768 are not offered.
     assert Group.from_code(0x001e) is Option.None
     assert Group.from_code(0x11ec) is Option.None
 }
@@ -57,6 +85,7 @@ test "the groups are X25519 then secp256r1 (RFC 8446 §4.2.7)" {
 test "the signature schemes are those of RFC 8446 §4.2.3 a handshake may use" {
     assert SigScheme.EcdsaP256Sha256.code() == 0x0403
     assert SigScheme.EcdsaP384Sha384.code() == 0x0503
+    assert SigScheme.EcdsaP521Sha512.code() == 0x0603
     assert SigScheme.Ed25519.code() == 0x0807
     assert SigScheme.RsaPssRsaeSha256.code() == 0x0804
     assert SigScheme.RsaPssRsaeSha384.code() == 0x0805
@@ -64,18 +93,20 @@ test "the signature schemes are those of RFC 8446 §4.2.3 a handshake may use" {
     assert SigScheme.RsaPssPssSha256.code() == 0x0809
     assert SigScheme.RsaPssPssSha384.code() == 0x080a
     assert SigScheme.RsaPssPssSha512.code() == 0x080b
+    assert SIG_SCHEMES.len == 10
     assert SIG_SCHEMES[0] == SigScheme.EcdsaP256Sha256
-    assert SIG_SCHEMES[8] == SigScheme.RsaPssPssSha512
+    assert SIG_SCHEMES[2] == SigScheme.EcdsaP521Sha512
+    assert SIG_SCHEMES[9] == SigScheme.RsaPssPssSha512
     for s in SIG_SCHEMES { assert SigScheme.from_code(s.code()) == Option.Some(s) }
     // RSASSA-PKCS1-v1_5 is offered for certificates and is no scheme of a handshake.
     assert SIG_CERT_ONLY[0] == 0x0401
     assert SIG_CERT_ONLY[1] == 0x0501
     assert SIG_CERT_ONLY[2] == 0x0601
     for code in SIG_CERT_ONLY { assert SigScheme.from_code(code) is Option.None }
-    // SHA-1 (rsa_pkcs1_sha1, ecdsa_sha1), P-521, Ed448, and nothing.
+    assert SigScheme.from_code(0x0603) == Option.Some(SigScheme.EcdsaP521Sha512)
+    // SHA-1 (rsa_pkcs1_sha1, ecdsa_sha1), Ed448, and nothing.
     assert SigScheme.from_code(0x0201) is Option.None
     assert SigScheme.from_code(0x0203) is Option.None
-    assert SigScheme.from_code(0x0603) is Option.None
     assert SigScheme.from_code(0x0808) is Option.None
     assert SigScheme.from_code(0) is Option.None
 }
@@ -83,6 +114,7 @@ test "the signature schemes are those of RFC 8446 §4.2.3 a handshake may use" {
 test "a scheme stands for one signature algorithm" {
     assert SigScheme.EcdsaP256Sha256.alg() == SigAlg.Ecdsa { hash: HashAlg.Sha256 }
     assert SigScheme.EcdsaP384Sha384.alg() == SigAlg.Ecdsa { hash: HashAlg.Sha384 }
+    assert SigScheme.EcdsaP521Sha512.alg() == SigAlg.Ecdsa { hash: HashAlg.Sha512 }
     assert SigScheme.Ed25519.alg() == SigAlg.Ed25519
     assert SigScheme.RsaPssRsaeSha256.alg() == SigAlg.RsaPss { hash: HashAlg.Sha256 }
     assert SigScheme.RsaPssRsaeSha384.alg() == SigAlg.RsaPss { hash: HashAlg.Sha384 }
@@ -99,6 +131,7 @@ test "a scheme takes exactly one kind of key (RFC 8446 §4.2.3)" {
     let none = std.bytes.Span { off: 0, len: 0 }
     let p256 = PublicKey.P256 { point: none }
     let p384 = PublicKey.P384 { point: none }
+    let p521 = PublicKey.P521 { point: none }
     let ed = PublicKey.Ed25519 { key: none }
     let rsae = PublicKey.Rsa { n: none, e: none, form: RsaForm.Rsae }
     let pss = PublicKey.Rsa { n: none, e: none, form: RsaForm.Pss }
@@ -107,8 +140,13 @@ test "a scheme takes exactly one kind of key (RFC 8446 §4.2.3)" {
     // An ECDSA scheme names its curve.
     assert SigScheme.EcdsaP256Sha256.takes(p256)
     assert !SigScheme.EcdsaP256Sha256.takes(p384)
+    assert !SigScheme.EcdsaP256Sha256.takes(p521)
     assert SigScheme.EcdsaP384Sha384.takes(p384)
     assert !SigScheme.EcdsaP384Sha384.takes(p256)
+    assert !SigScheme.EcdsaP384Sha384.takes(p521)
+    assert SigScheme.EcdsaP521Sha512.takes(p521)
+    assert !SigScheme.EcdsaP521Sha512.takes(p256)
+    assert !SigScheme.EcdsaP521Sha512.takes(p384)
     assert SigScheme.Ed25519.takes(ed)
     // rsa_pss_rsae takes an rsaEncryption key and rsa_pss_pss an id-RSASSA-PSS one.
     assert SigScheme.RsaPssRsaeSha256.takes(rsae)
@@ -124,6 +162,7 @@ test "a scheme takes exactly one kind of key (RFC 8446 §4.2.3)" {
         let n: u64 = 0
         if s.takes(p256) { n = n + 1 }
         if s.takes(p384) { n = n + 1 }
+        if s.takes(p521) { n = n + 1 }
         if s.takes(ed) { n = n + 1 }
         if s.takes(rsae) { n = n + 1 }
         if s.takes(pss) { n = n + 1 }
@@ -275,6 +314,70 @@ test "Secret48 redacts Show output, exposes bytes, and zeroes in place" {
     s.wipe()
 }
 
+test "Secret66 redacts Show output, exposes bytes, and zeroes in place" {
+    let raw: [u8; 66] = [0u8; 66]
+    for i: u64 in 0..66 { raw[i] = (i + 1).to_u8() }
+    let s = Secret66.from_array(raw)
+    let shown: str = ""
+    s.show(mut shown)
+    assert shown == "<REDACTED>"
+    let exposed: [u8; 66] = s.expose()
+    assert std.bytes.eq(exposed, raw)
+    s.zeroize()
+    for i: u64 in 0..66 { assert s.bytes[i] == 0 }
+    s.wipe()
+}
+
+test "SharedSecret supports from_slice, from_secret32/48/66, expose, slice, redaction, and zeroize" {
+    let empty = SharedSecret.from_slice([])
+    assert empty.slice().len == 0
+    let (eb, el) = empty.expose()
+    assert el == 0
+    for i: u64 in 0..80 { assert eb[i] == 0 }
+    empty.wipe()
+
+    let raw5: [u8; 5] = [1, 2, 3, 4, 5]
+    let from_sl = SharedSecret.from_slice(raw5)
+    let shown: str = ""
+    from_sl.show(mut shown)
+    assert shown == "<REDACTED>"
+    assert std.bytes.eq(from_sl.slice(), raw5)
+    let (sb, sl) = from_sl.expose()
+    assert sl == 5
+    for i: u64 in 5..80 { assert sb[i] == 0 }
+    from_sl.zeroize()
+    assert from_sl.len == 0
+    for i: u64 in 0..80 { assert from_sl.bytes[i] == 0 }
+    from_sl.wipe()
+
+    let raw80: [u8; 80] = [0u8; 80]
+    for i: u64 in 0..80 { raw80[i] = (0xa0 + i % 64).to_u8() }
+    let full = SharedSecret.from_slice(raw80)
+    assert full.slice().len == 80 && std.bytes.eq(full.slice(), raw80)
+    full.wipe()
+
+    let r32: [u8; 32] = [0u8; 32]
+    for i: u64 in 0..32 { r32[i] = (i + 10).to_u8() }
+    let s32 = SharedSecret.from_secret32(Secret32.from_array(r32))
+    assert s32.len == 32 && std.bytes.eq(s32.slice(), r32)
+    for i: u64 in 32..80 { assert s32.bytes[i] == 0 }
+    s32.wipe()
+
+    let r48: [u8; 48] = [0u8; 48]
+    for i: u64 in 0..48 { r48[i] = (i + 20).to_u8() }
+    let s48 = SharedSecret.from_secret48(Secret48.from_array(r48))
+    assert s48.len == 48 && std.bytes.eq(s48.slice(), r48)
+    for i: u64 in 48..80 { assert s48.bytes[i] == 0 }
+    s48.wipe()
+
+    let r66: [u8; 66] = [0u8; 66]
+    for i: u64 in 0..66 { r66[i] = (i + 30).to_u8() }
+    let s66 = SharedSecret.from_secret66(Secret66.from_array(r66))
+    assert s66.len == 66 && std.bytes.eq(s66.slice(), r66)
+    for i: u64 in 66..80 { assert s66.bytes[i] == 0 }
+    s66.wipe()
+}
+
 test "a client offers no ALPN unless it names some" {
     let plain = ClientConfig { server_name: ServerName.Dns { name: "example.test" }, roots: TrustStore.new() }
     assert plain.alpn.len() == 0
@@ -354,12 +457,21 @@ test "signing fails BadSignature on zeroized or wrong-length ServerKey" {
     assert_bad_sig_on_sign(p384, SigScheme.EcdsaP384Sha384)
     tls.internal.disarm_server_key(move p384)
 
+    let d521: [u8; 66] = [0; 66]
+    d521[65] = 1
+    let p521: ServerKey = ServerKey.p521(d521)?
+    p521.zeroize()
+    assert_bad_sig_on_sign(p521, SigScheme.EcdsaP521Sha512)
+    tls.internal.disarm_server_key(move p521)
+
     assert_bad_sig_raw(ServerKeyKind.Ed25519, [0u8; 31], SigScheme.Ed25519)
     assert_bad_sig_raw(ServerKeyKind.Ed25519, [0u8; 33], SigScheme.Ed25519)
     assert_bad_sig_raw(ServerKeyKind.P256, [0u8; 31], SigScheme.EcdsaP256Sha256)
     assert_bad_sig_raw(ServerKeyKind.P256, [0u8; 33], SigScheme.EcdsaP256Sha256)
     assert_bad_sig_raw(ServerKeyKind.P384, [0u8; 47], SigScheme.EcdsaP384Sha384)
     assert_bad_sig_raw(ServerKeyKind.P384, [0u8; 49], SigScheme.EcdsaP384Sha384)
+    assert_bad_sig_raw(ServerKeyKind.P521, [0u8; 65], SigScheme.EcdsaP521Sha512)
+    assert_bad_sig_raw(ServerKeyKind.P521, [0u8; 67], SigScheme.EcdsaP521Sha512)
 }
 
 test "ServerKey.matches returns false instead of trapping on out-of-bounds PublicKey spans" {
@@ -388,6 +500,13 @@ test "ServerKey.matches returns false instead of trapping on out-of-bounds Publi
     assert !p384.matches(PublicKey.P384 { point: oob_len }, tiny)
     assert !p384.matches(PublicKey.P384 { point: oob_wrap }, tiny)
     p384.wipe()
+
+    let d521: [u8; 66] = [0; 66]; d521[65] = 1
+    let p521: ServerKey = ServerKey.p521(d521)?
+    assert !p521.matches(PublicKey.P521 { point: oob_off }, tiny)
+    assert !p521.matches(PublicKey.P521 { point: oob_len }, tiny)
+    assert !p521.matches(PublicKey.P521 { point: oob_wrap }, tiny)
+    p521.wipe()
 
     let rsa_pem: Vec<u8> = std.bytes.of_str(RSRP_RSA2048_KEY)
     let rsa: ServerKey = ServerKey.from_pem(rsa_pem.view_of())?

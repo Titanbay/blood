@@ -66,10 +66,11 @@ priv fn srv_padding(src: [u8], body: HsReader) fails { RuleBroken } {
     }
 }
 
-@derive(Copy)
 priv struct ServerShares {
     priv x25519: Option<HsReader> = .None
     priv p256: Option<HsReader> = .None
+    priv p384: Option<HsReader> = .None
+    priv p521: Option<HsReader> = .None
 }
 
 /// RFC 8446 §4.2.8. Shares form an ordered subset of supported_groups. Keep one
@@ -105,6 +106,12 @@ priv fn srv_read_shares(src: [u8], body: HsReader, offered: HsReader, retrying: 
         } else if group == Group.Secp256r1.code() {
             if hs_left(share) != Group.Secp256r1.share_len() { fail RuleBroken { rule: .BadKeyShare } }
             shares.p256 = .Some(share)
+        } else if group == Group.Secp384r1.code() {
+            if hs_left(share) != Group.Secp384r1.share_len() { fail RuleBroken { rule: .BadKeyShare } }
+            shares.p384 = .Some(share)
+        } else if group == Group.Secp521r1.code() {
+            if hs_left(share) != Group.Secp521r1.share_len() { fail RuleBroken { rule: .BadKeyShare } }
+            shares.p521 = .Some(share)
         }
     }
     shares
@@ -205,6 +212,7 @@ priv struct ServerSchemes {
     priv ed25519: Option<SigScheme> = .None
     priv p256: Option<SigScheme> = .None
     priv p384: Option<SigScheme> = .None
+    priv p521: Option<SigScheme> = .None
     priv rsa: Option<SigScheme> = .None
 }
 
@@ -214,6 +222,7 @@ priv fn srv_record_scheme(mut schemes: ServerSchemes, scheme: SigScheme) {
         SigScheme.Ed25519 => if schemes.ed25519 is .None { schemes.ed25519 = .Some(scheme) }
         SigScheme.EcdsaP256Sha256 => if schemes.p256 is .None { schemes.p256 = .Some(scheme) }
         SigScheme.EcdsaP384Sha384 => if schemes.p384 is .None { schemes.p384 = .Some(scheme) }
+        SigScheme.EcdsaP521Sha512 => if schemes.p521 is .None { schemes.p521 = .Some(scheme) }
         SigScheme.RsaPssRsaeSha256 | SigScheme.RsaPssRsaeSha384 | SigScheme.RsaPssRsaeSha512 => {
             if schemes.rsa is .None { schemes.rsa = .Some(scheme) }
         }
@@ -226,6 +235,7 @@ priv fn srv_pick_scheme(kind: ServerKeyKind, schemes: ServerSchemes) -> Option<S
         ServerKeyKind.Ed25519 => schemes.ed25519
         ServerKeyKind.P256 => schemes.p256
         ServerKeyKind.P384 => schemes.p384
+        ServerKeyKind.P521 => schemes.p521
         ServerKeyKind.Rsa => schemes.rsa
     }
 }
@@ -321,25 +331,36 @@ priv fn srv_client_hello_matches(msg: [u8], exts_init: HsReader, expected: [u8])
     ok && pos == expected.len
 }
 
-/// Server preference among the suites the client actually offered.
-priv fn srv_choose_suite(cfg: SharedServerConfig, offered: [bool; 3]) -> CipherSuite fails { RuleBroken } {
-    let ranked: [CipherSuite] = if cfg.suites.len() == 0 { SUITES } else { cfg.suites }
-    for suite in ranked {
-        for i in 0..SUITES.len { if offered[i] && suite == SUITES[i] { return suite } }
+/// Whether the client offered `suite`, given `offered` indexed as `SUITES`.
+priv fn srv_suite_offered(offered: [bool; 3], suite: CipherSuite) -> bool {
+    for i in 0..SUITES.len { if offered[i] && suite == SUITES[i] { return true } }
+    false
+}
+
+/// Server preference among the suites the client actually offered: `ServerConfig.suites` when it
+/// names some; otherwise `default_suites()`, or `default_suites_for(false)` (ChaCha20 first) when
+/// the client's first suite is ChaCha20.
+priv fn srv_choose_suite(cfg: SharedServerConfig, offered: [bool; 3], client_prefers_chacha: bool) -> CipherSuite fails { RuleBroken } {
+    if cfg.suites.len() > 0 {
+        for suite in cfg.suites { if srv_suite_offered(offered, suite) { return suite } }
+    } else {
+        let ranked: [CipherSuite; 3] = if client_prefers_chacha { default_suites_for(false) } else { default_suites() }
+        for suite in ranked { if srv_suite_offered(offered, suite) { return suite } }
     }
     fail RuleBroken { rule: Rule.NoCommonSuite }
 }
 
 /// Pick the first configured share. Save the first mutually supported group for a
 /// HelloRetryRequest only if the client supplied no usable share.
-priv fn srv_choose_group(cfg: SharedServerConfig, supported_x: bool, supported_p: bool, shares: ServerShares) -> (Group, Option<HsReader>) fails { RuleBroken } {
+priv fn srv_choose_group(cfg: SharedServerConfig, supported_x: bool, supported_p: bool, supported_p384: bool, supported_p521: bool, shares: ServerShares) -> (Group, Option<HsReader>) fails { RuleBroken } {
     let configured: [Group] = if cfg.groups.len() == 0 { GROUPS } else { cfg.groups }
     let retry: Option<Group> = .None
     for group in configured {
         let (supported, share) = match group {
             .X25519 => (supported_x, shares.x25519)
             .Secp256r1 => (supported_p, shares.p256)
-            .Secp384r1 => (false, Option<HsReader>.None)
+            .Secp384r1 => (supported_p384, shares.p384)
+            .Secp521r1 => (supported_p521, shares.p521)
         }
         if !supported { continue }
         if share is .Some(_) { return (group, share) }
@@ -377,15 +398,29 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
     let psk_body: Option<HsReader> = .None
 
     let offered: [bool; 3] = [false; 3]
+    // The first suite of ours that the client offers says whether it leads with ChaCha20, which
+    // `srv_choose_suite` honours when no suites are configured.
+    let saw_known: bool = false
+    let client_prefers_chacha: bool = false
     while suites.at < suites.end {
         let code = hs_u16(mut suites, msg)?
-        for i in 0..SUITES.len { if SUITES[i].code() == code { offered[i] = true } }
+        for i in 0..SUITES.len {
+            if SUITES[i].code() == code {
+                offered[i] = true
+                if !saw_known {
+                    saw_known = true
+                    client_prefers_chacha = SUITES[i] == CipherSuite.ChaCha20Poly1305Sha256
+                }
+            }
+        }
     }
     let versions = false
     let tls13 = false
     let offered_groups: Option<HsReader> = .None
     let supported_x: bool = false
     let supported_p: bool = false
+    let supported_p384: bool = false
+    let supported_p521: bool = false
     let signatures: bool = false
     let schemes: ServerSchemes = ServerSchemes {}
     let share_body: Option<HsReader> = .None
@@ -416,6 +451,8 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
                     let group = hs_u16(mut list, msg)?
                     if group == Group.X25519.code() { supported_x = true }
                     if group == Group.Secp256r1.code() { supported_p = true }
+                    if group == Group.Secp384r1.code() { supported_p384 = true }
+                    if group == Group.Secp521r1.code() { supported_p521 = true }
                 }
             }
             .Some(.SignatureAlgorithms) => {
@@ -470,8 +507,8 @@ priv fn srv_read_client_hello(cfg: SharedServerConfig, msg: [u8], retry: Option<
     if !schemes.any { fail RuleBroken { rule: Rule.NoCommonSignature } }
     if psk_body is .Some(_) && !psk_modes { fail RuleBroken { rule: .MissingExtension } }
     if early_data && psk_body is .None { fail RuleBroken { rule: .IllegalParameter } }
-    let suite = srv_choose_suite(cfg, offered)?
-    let (group, share) = srv_choose_group(cfg, supported_x, supported_p, shares)?
+    let suite = srv_choose_suite(cfg, offered, client_prefers_chacha)?
+    let (group, share) = srv_choose_group(cfg, supported_x, supported_p, supported_p384, supported_p521, shares)?
     let save_fp: bool = retry is .None && share is .None
     let fingerprint: Vec<u8> = if save_fp { srv_client_hello_fingerprint(msg, exts_init, fp_ext_len)? } else { [] }
     let psk_fingerprint: Vec<u8> = match psk_body {

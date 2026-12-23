@@ -17,13 +17,14 @@
 namespace tls
 
 @derive(Eq, Show, Copy)
-pub enum Curve { P256, P384 }
+pub enum Curve { P256, P384, P521 }
 
 /// Bytes of a field element, and of a scalar.
 pub fn Curve.len(c: Curve) -> u64 {
     match c {
         Curve.P256 => 32
         Curve.P384 => 48
+        Curve.P521 => 66
     }
 }
 
@@ -31,6 +32,7 @@ pub fn Curve.len(c: Curve) -> u64 {
 /// `curve`: the right length, X and Y below the field prime, and y^2 = x^3 - 3x + b. A
 /// compressed or hybrid encoding and the point at infinity are not.
 pub fn ec_point_valid(curve: Curve, point: [u8]) -> bool {
+    if curve is Curve.P521 { return p521_point_valid(point) }
     match ec_point_read(ec_curve(curve), point) { .Some(pt) => { ec_wipe_point(move pt); true }, .None => false }
 }
 
@@ -252,10 +254,11 @@ priv const EC_P384: EcCurve = ec_curve_new(EcDomain {
     gy: [0x3617de4a96262c6f, 0x5d9e98bf9292dc29, 0xf8f41dbd289a147c, 0xe9da3113b5f0b8c0, 0x0a60b1ce1d7e819d, 0x7a431d7c90ea0e5f]
 })
 
-priv fn ec_curve(curve: Curve) -> EcCurve {
+priv fn ec_curve(curve: Curve) -> EcCurve requires !(curve is Curve.P521) {
     match curve {
         Curve.P256 => EC_P256
         Curve.P384 => EC_P384
+        Curve.P521 => { assert false; EC_P384 }
     }
 }
 
@@ -478,6 +481,7 @@ priv fn ec_sig_read(sig: [u8]) -> EcSig fails { BadDer } requires sig.len <= 0xf
 /// ECDSA verification (FIPS 186-5 §6.4.2) on the numbers themselves: `r` and `s` are
 /// big-endian magnitudes of at most `curve.len()` bytes. Everything here is public.
 priv fn ec_verify_raw(curve: Curve, point: [u8], digest: [u8], r: [u8], s: [u8]) -> bool {
+    if curve is Curve.P521 { return p521_verify_raw(point, digest, r, s) }
     let c: EcCurve = ec_curve(curve)
     let len: u64 = curve.len()
     if r.len > len || s.len > len { return false }

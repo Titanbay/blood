@@ -1,0 +1,955 @@
+namespace tls
+
+priv fn p521_hex66(s: str) -> [u8; 66] {
+    let v: Vec<u8> = hex(s)
+    assert v.len() == 66u64
+    let out: [u8; 66] = [0u8; 66]
+    for i: u64 in 0..66 { out[i] = v[i] }
+    out
+}
+
+priv fn p521_is_inf(p: P521Point) -> bool {
+    p521_fe_is_zero(p.x) == 1u64
+        && p521_fe_is_zero(p.z) == 1u64
+        && p521_fe_is_zero(p.y) == 0u64
+}
+
+priv fn p521_fe_limbs_in_bounds(a: [u64; 9]) -> bool {
+    for i: u64 in 0..8 {
+        if a[i] > P521_MASK58 { return false }
+    }
+    a[8] <= P521_MASK57
+}
+
+/// Draws nine limbs (`w0..w7` full 64-bit, `w8 <= 0x01ff`), so the value is below `2^521 < 2n`,
+/// and reduces it once mod `n` with `p521_n_trim`.
+priv fn p521_draw_scalar(mut t: std.Tape) -> [u64; 9] {
+    let w: [u64; 9] = [0u64; 9]
+    for i: u64 in 0..8 { w[i] = t.uint_span(0u64, std.u64.MAX) }
+    w[8] = t.uint_span(0u64, 0x01ffu64)
+    p521_n_trim(w)
+}
+
+/// Records `a` as big-endian hex on the tape. Called only from failing trials, so the formatting
+/// cost stays off the success path.
+priv fn p521_show_n(mut t: std.Tape, name: str, a: [u64; 9]) {
+    let be: [u8; 66] = [0u8; 66]
+    p521_n_store66(a, mut be)
+    t.show(name, std.enc.hex_str(be))
+}
+
+// Zero-allocation wrappers: `@budget` traps on any heap allocation. A budget stops inlining,
+// so each one is a private wrapper around the public primitive.
+
+@budget(max_heap_allocs: 0)
+priv fn p521_scalar_valid_zero_alloc(d: [u8; 66]) -> bool {
+    p521_scalar_valid(d)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p521_public_into_zero_alloc(d: [u8; 66], mut out: [u8]) requires out.len == 133 {
+    p521_public_into(d, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p521_shared_into_zero_alloc(d: [u8; 66], peer: [u8], mut out: Secret66) fails { BadKeyShare } {
+    p521_shared_into(d, peer, mut out)?
+}
+
+test "p521 SEC 2 constants and generator lie on y^2 = x^3 - 3x + b mod p" {
+    let b_be: [u8; 66] = p521_hex66("0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00")
+    let gx_be: [u8; 66] = p521_hex66("00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66")
+    let gy_be: [u8; 66] = p521_hex66("011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650")
+
+    assert p521_fe_eq(p521_fe_from_be(b_be), P521_B)
+    assert p521_fe_eq(p521_fe_from_be(gx_be), P521_GX)
+    assert p521_fe_eq(p521_fe_from_be(gy_be), P521_GY)
+    assert p521_fe_eq(p521_fe_triple(P521_B), P521_B3)
+
+    // Round-trip serialization
+    let rt: [u8; 66] = [0u8; 66]
+    p521_fe_to_be(P521_B, mut rt)
+    assert std.bytes.eq(rt, b_be)
+    p521_fe_to_be(P521_GX, mut rt)
+    assert std.bytes.eq(rt, gx_be)
+    p521_fe_to_be(P521_GY, mut rt)
+    assert std.bytes.eq(rt, gy_be)
+
+    // Verify Gy^2 == Gx^3 - 3*Gx + b (mod p)
+    let lhs: [u64; 9] = p521_fe_sqr(P521_GY)
+    let x3: [u64; 9] = p521_fe_mul(p521_fe_sqr(P521_GX), P521_GX)
+    let rhs: [u64; 9] = p521_fe_add(p521_fe_sub(x3, p521_fe_triple(P521_GX)), P521_B)
+    assert p521_fe_eq(lhs, rhs)
+}
+
+test "p521 field arithmetic canonicalization, edge cases, squaring, and Fermat inversion" {
+    let p_minus_1: [u64; 9] = p521_fe_sub(P521_FE_ZERO, P521_FE_ONE)
+    let two: [u64; 9] = [2u64, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    // Critical canonicalization p -> 0
+    let p_canon: [u64; 9] = p521_fe_canon(P521_P)
+    assert mont_eq(p_canon, P521_FE_ZERO, 9)
+    assert p521_fe_is_zero(P521_P) == 1u64
+    assert p521_fe_is_zero(P521_FE_ZERO) == 1u64
+    assert p521_fe_is_zero(P521_FE_ONE) == 0u64
+    assert p521_fe_is_zero(p_minus_1) == 0u64
+    assert p521_fe_eq(P521_P, P521_FE_ZERO)
+    assert !p521_fe_eq(p_minus_1, P521_FE_ZERO)
+
+    // Serialization canonicalizes p -> 0
+    let p_bytes: [u8; 66] = [0u8; 66]
+    p521_fe_to_be(P521_P, mut p_bytes)
+    for i: u64 in 0..66 { assert p_bytes[i] == 0u8 }
+
+    // 0 - 1 == p - 1, (p - 1) + 1 == 0, (p - 1)^2 == 1, p + p == 0, p * p == 0
+    assert p_minus_1[0] == P521_MASK58 - 1u64
+    for i: u64 in 1..8 { assert p_minus_1[i] == P521_MASK58 }
+    assert p_minus_1[8] == P521_MASK57
+    assert p521_fe_is_zero(p521_fe_add(p_minus_1, P521_FE_ONE)) == 1u64
+    assert p521_fe_eq(p521_fe_sqr(p_minus_1), P521_FE_ONE)
+    assert p521_fe_eq(p521_fe_mul(p_minus_1, p_minus_1), P521_FE_ONE)
+    assert p521_fe_is_zero(p521_fe_add(P521_P, P521_P)) == 1u64
+    assert p521_fe_is_zero(p521_fe_mul(P521_P, P521_P)) == 1u64
+    assert p521_fe_is_zero(p521_fe_sub(P521_FE_ZERO, P521_FE_ZERO)) == 1u64
+    assert p521_fe_is_zero(p521_fe_neg(P521_FE_ZERO)) == 1u64
+    assert p521_fe_eq(p521_fe_neg(P521_FE_ONE), p_minus_1)
+    assert p521_fe_eq(p521_fe_neg(p_minus_1), P521_FE_ONE)
+
+    // CT select
+    assert p521_fe_eq(p521_fe_select(1u64, P521_GX, P521_GY), P521_GX)
+    assert p521_fe_eq(p521_fe_select(0u64, P521_GX, P521_GY), P521_GY)
+
+    // Squaring matches multiplication and Fermat inverse satisfies a * a^-1 == 1
+    let elems: [[u64; 9]; 8] = [
+        P521_FE_ONE,
+        two,
+        P521_GX,
+        P521_GY,
+        P521_B,
+        p_minus_1,
+        [P521_MASK58, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 1u64 << 56],
+    ]
+    let inv: [u64; 9] = [0u64; 9]
+    for i: u64 in 0..8 {
+        let a: [u64; 9] = elems[i]
+        assert p521_fe_eq(p521_fe_sqr(a), p521_fe_mul(a, a))
+        p521_fe_inv(a, mut inv)
+        assert p521_fe_eq(p521_fe_mul(a, inv), P521_FE_ONE)
+        assert p521_fe_eq(p521_fe_add(a, p521_fe_neg(a)), P521_FE_ZERO)
+    }
+    // 0^-1 == 0
+    p521_fe_inv(P521_FE_ZERO, mut inv)
+    assert p521_fe_is_zero(inv) == 1u64
+    p521_fe_inv(P521_P, mut inv)
+    assert p521_fe_is_zero(inv) == 1u64
+
+    // Limb invariants and carry-cascade across all 9 limbs
+    let cascade_a: [u64; 9] = [
+        P521_MASK58, P521_MASK58, P521_MASK58, P521_MASK58, P521_MASK58,
+        P521_MASK58, P521_MASK58, P521_MASK58, P521_MASK57 - 1u64,
+    ]
+    let cascade_b: [u64; 9] = [1u64, 0, 0, 0, 0, 0, 0, 0, 1u64 << 56]
+    let cascade_sum: [u64; 9] = p521_fe_add(cascade_a, cascade_b)
+    assert p521_fe_limbs_in_bounds(cascade_sum)
+    assert p521_fe_limbs_in_bounds(p521_fe_add(P521_P, P521_P))
+    assert p521_fe_limbs_in_bounds(p521_fe_sub(P521_P, P521_FE_ZERO))
+    assert p521_fe_limbs_in_bounds(p521_fe_mul(P521_P, P521_P))
+    assert p521_fe_limbs_in_bounds(p521_fe_sqr(P521_P))
+    assert p521_fe_limbs_in_bounds(p521_fe_mul(p_minus_1, p_minus_1))
+    assert p521_fe_limbs_in_bounds(p521_fe_sqr(p_minus_1))
+    assert p521_fe_eq(p521_fe_sub(cascade_sum, cascade_b), cascade_a)
+}
+
+test "p521 order-n Montgomery constants, modular inverse, and n*G == O" {
+    // P521_N0INV * P521_N[0] == -1 mod 2^64
+    assert P521_N0INV.wrapping_mul(P521_N[0]) == std.u64.MAX
+    assert P521_N0INV == 0x1d2f5ccd79a995c7u64
+
+    // mont_mul(1, P521_N_RR) == P521_N_R
+    let one: [u64; 9] = [1u64, 0, 0, 0, 0, 0, 0, 0, 0]
+    let got_r: [u64; 9] = [0u64; 9]
+    p521_n_mul_into(one, P521_N_RR, mut got_r)
+    assert mont_eq(got_r, P521_N_R, 9)
+
+    // mont_mul(P521_N_R, 1) == 1 and mont_mul(P521_N_R, P521_N_R) == P521_N_R
+    let got_one: [u64; 9] = [0u64; 9]
+    p521_n_mul_into(P521_N_R, one, mut got_one)
+    assert mont_eq(got_one, one, 9)
+    let got_r2: [u64; 9] = [0u64; 9]
+    p521_n_mul_into(P521_N_R, P521_N_R, mut got_r2)
+    assert mont_eq(got_r2, P521_N_R, 9)
+
+    // p521_n_add / p521_n_trim edge cases
+    let n_minus_1: [u64; 9] = [0u64; 9]
+    p521_n_load66(p521_hex66("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386408"), mut n_minus_1)
+    assert mont_eq(p521_n_add(n_minus_1, one), [0u64; 9], 9)
+    assert mont_eq(p521_n_add(n_minus_1, n_minus_1), P521_N_MINUS_2, 9)
+    assert mont_eq(p521_n_trim(P521_N), [0u64; 9], 9)
+    assert mont_eq(p521_n_trim(n_minus_1), n_minus_1, 9)
+
+    // a * a^-1 == 1 mod n for several scalars
+    let test_scalars: [[u64; 9]; 4] = [
+        one,
+        [2u64, 0, 0, 0, 0, 0, 0, 0, 0],
+        n_minus_1,
+        [0xdeadbeefcafebabe, 0x0123456789abcdef, 0xfedcba9876543210, 0x1122334455667788,
+         0x99aabbccddeeff00, 0x13579bdf2468ace0, 0x0fedcba987654321, 0x55aa55aa55aa55aa, 0x123],
+    ]
+    let am: [u64; 9] = [0u64; 9]
+    let ainv: [u64; 9] = [0u64; 9]
+    let prod: [u64; 9] = [0u64; 9]
+    for i: u64 in 0..4 {
+        p521_n_mul_into(test_scalars[i], P521_N_RR, mut am)
+        p521_n_inv_into(am, mut ainv)
+        p521_n_mul_into(am, ainv, mut prod)
+        assert mont_eq(prod, P521_N_R, 9)
+    }
+    p521_n_inv_vt([0u64; 9], mut ainv)
+    assert mont_eq(ainv, [0u64; 9], 9)
+
+    // Complete RCB Alg 4 & Alg 6 exceptional cases: O+O, O+G, G+O, G+(-G), 2*O, 2*G
+    let inf: P521Point = p521_pt_inf()
+    let g: P521Point = p521_pt_gen()
+    let neg_g: P521Point = P521Point { guard: WipeGuard.new(), x: P521_GX, y: p521_fe_neg(P521_GY), z: P521_FE_ONE }
+    let out: P521Point = p521_pt_inf()
+
+    p521_pt_dbl(inf, mut out)
+    assert p521_is_inf(out)
+    p521_pt_add(inf, inf, mut out)
+    assert p521_is_inf(out)
+    p521_pt_add(g, neg_g, mut out)
+    assert p521_is_inf(out)
+    p521_pt_add(neg_g, g, mut out)
+    assert p521_is_inf(out)
+
+    p521_pt_add(inf, g, mut out)
+    let zi: [u64; 9] = [0u64; 9]
+    p521_fe_inv(out.z, mut zi)
+    assert p521_fe_eq(p521_fe_mul(out.x, zi), P521_GX)
+    assert p521_fe_eq(p521_fe_mul(out.y, zi), P521_GY)
+
+    p521_pt_add(g, inf, mut out)
+    p521_fe_inv(out.z, mut zi)
+    assert p521_fe_eq(p521_fe_mul(out.x, zi), P521_GX)
+    assert p521_fe_eq(p521_fe_mul(out.y, zi), P521_GY)
+
+    // 2*G via dbl and add match known affine 2*G
+    let g2_x_want: [u64; 9] = p521_fe_from_be(p521_hex66("00433c219024277e7e682fcb288148c282747403279b1ccc06352c6e5505d769be97b3b204da6ef55507aa104a3a35c5af41cf2fa364d60fd967f43e3933ba6d783d"))
+    let g2_y_want: [u64; 9] = p521_fe_from_be(p521_hex66("00f4bb8cc7f86db26700a7f3eceeeed3f0b5c6b5107c4da97740ab21a29906c42dbbb3e377de9f251f6b93937fa99a3248f4eafcbe95edc0f4f71be356d661f41b02"))
+    p521_pt_dbl(g, mut out)
+    p521_fe_inv(out.z, mut zi)
+    assert p521_fe_eq(p521_fe_mul(out.x, zi), g2_x_want)
+    assert p521_fe_eq(p521_fe_mul(out.y, zi), g2_y_want)
+    p521_pt_add(g, g, mut out)
+    p521_fe_inv(out.z, mut zi)
+    assert p521_fe_eq(p521_fe_mul(out.x, zi), g2_x_want)
+    assert p521_fe_eq(p521_fe_mul(out.y, zi), g2_y_want)
+
+    // Non-unit projective Z: dbl(2*G) == add(2*G, 2*G) == 4*G
+    let g4_dbl: P521Point = p521_pt_inf()
+    let g4_add: P521Point = p521_pt_inf()
+    p521_pt_dbl(out, mut g4_dbl)
+    p521_pt_add(out, out, mut g4_add)
+    let four_be: [u8; 66] = [0u8; 66]
+    four_be[65] = 4u8
+    let g4x: [u64; 9] = [0u64; 9]
+    let g4y: [u64; 9] = [0u64; 9]
+    p521_pt_mul(four_be, g, mut g4x, mut g4y)
+    p521_fe_inv(g4_dbl.z, mut zi)
+    assert p521_fe_eq(p521_fe_mul(g4_dbl.x, zi), g4x)
+    assert p521_fe_eq(p521_fe_mul(g4_dbl.y, zi), g4y)
+    p521_fe_inv(g4_add.z, mut zi)
+    assert p521_fe_eq(p521_fe_mul(g4_add.x, zi), g4x)
+    assert p521_fe_eq(p521_fe_mul(g4_add.y, zi), g4y)
+    p521_pt_wipe_drop(move g4_dbl)
+    p521_pt_wipe_drop(move g4_add)
+
+    // (n - 1) * G == -G and n * G == O
+    let nm1_be: [u8; 66] = p521_hex66("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386408")
+    let n_be: [u8; 66] = p521_hex66("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409")
+    let ax: [u64; 9] = [0u64; 9]
+    let ay: [u64; 9] = [0u64; 9]
+    p521_pt_mul(nm1_be, g, mut ax, mut ay)
+    assert p521_fe_eq(ax, P521_GX)
+    assert p521_fe_eq(ay, p521_fe_neg(P521_GY))
+
+    p521_pt_mul_proj(n_be, g, mut out)
+    assert p521_is_inf(out)
+
+    p521_pt_wipe_drop(move inf)
+    p521_pt_wipe_drop(move g)
+    p521_pt_wipe_drop(move neg_g)
+    p521_pt_wipe_drop(move out)
+}
+
+test "p521 scalar_valid accepts [1, n-1] and rejects boundary invalid scalars" {
+    let zero: [u8; 66] = [0u8; 66]
+    let one: [u8; 66] = [0u8; 66]
+    one[65] = 1u8
+    let nm1: [u8; 66] = p521_hex66("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386408")
+    let n_exact: [u8; 66] = p521_hex66("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409")
+    let n_plus_1: [u8; 66] = p521_hex66("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e9138640a")
+    let max_521: [u8; 66] = [0xffu8; 66]
+    max_521[0] = 0x01u8
+    let hi_02: [u8; 66] = [0u8; 66]
+    hi_02[0] = 0x02u8
+    let hi_02_lo_1: [u8; 66] = [0u8; 66]
+    hi_02_lo_1[0] = 0x02u8
+    hi_02_lo_1[65] = 0x01u8
+    let all_ff: [u8; 66] = [0xffu8; 66]
+
+    assert !p521_scalar_valid(zero)
+    assert p521_scalar_valid(one)
+    assert p521_scalar_valid(nm1)
+    assert !p521_scalar_valid(n_exact)
+    assert !p521_scalar_valid(n_plus_1)
+    assert !p521_scalar_valid(max_521)
+    assert !p521_scalar_valid(hi_02)
+    assert !p521_scalar_valid(hi_02_lo_1)
+    assert !p521_scalar_valid(all_ff)
+}
+
+test "p521 point_valid enforces strict SEC 1 uncompressed validation" {
+    let one: [u8; 66] = [0u8; 66]
+    one[65] = 1u8
+    let two: [u8; 66] = [0u8; 66]
+    two[65] = 2u8
+
+    let g_enc: [u8; 133] = [0u8; 133]
+    p521_public_into(one, mut g_enc)
+    let g2_enc: [u8; 133] = [0u8; 133]
+    p521_public_into(two, mut g2_enc)
+
+    assert p521_point_valid(g_enc)
+    assert p521_point_valid(g2_enc)
+
+    // Wrong lengths
+    assert !p521_point_valid([])
+    assert !p521_point_valid(g_enc[0..132])
+    let too_long: [u8; 134] = [0u8; 134]
+    for i: u64 in 0..133 { too_long[i] = g_enc[i] }
+    assert !p521_point_valid(too_long)
+
+    // Compressed prefixes (both 67-byte and 133-byte) and wrong tag
+    let comp67: [u8; 67] = [0u8; 67]
+    comp67[0] = 0x02u8
+    for i: u64 in 0..66 { comp67[1u64 + i] = g_enc[1u64 + i] }
+    assert !p521_point_valid(comp67)
+    comp67[0] = 0x03u8
+    assert !p521_point_valid(comp67)
+
+    let bad_tag: [u8; 133] = g_enc
+    bad_tag[0] = 0x02u8
+    assert !p521_point_valid(bad_tag)
+    bad_tag[0] = 0x03u8
+    assert !p521_point_valid(bad_tag)
+    bad_tag[0] = 0x06u8
+    assert !p521_point_valid(bad_tag)
+
+    // Unused top 7 bits set on x or y (even with valid low 521 bits of G)
+    let bad_x0: [u8; 133] = g_enc
+    bad_x0[1] = bad_x0[1] | 0x02u8
+    assert !p521_point_valid(bad_x0)
+    let bad_y0: [u8; 133] = g_enc
+    bad_y0[67] = bad_y0[67] | 0x02u8
+    assert !p521_point_valid(bad_y0)
+
+    // Non-canonical x == p with y == sqrt(b) (satisfies curve mod p, MUST be rejected!)
+    let sqrt_b: [u8; 66] = p521_hex66("012df13601594a883ef2d935e44bb90bf4d6619b74e52af7552f97769011c0719eb439cfab2a88d40fe59a2bed1f43557169a2d0a2ccd280c607b92bbf51ffe0b078")
+    let zero_sqrt_b: [u8; 133] = [0u8; 133]
+    zero_sqrt_b[0] = 0x04u8
+    for i: u64 in 0..66 { zero_sqrt_b[67u64 + i] = sqrt_b[i] }
+    assert p521_point_valid(zero_sqrt_b)
+
+    let x_eq_p: [u8; 133] = zero_sqrt_b
+    x_eq_p[1] = 0x01u8
+    for i: u64 in 2..67 { x_eq_p[i] = 0xffu8 }
+    assert !p521_point_valid(x_eq_p)
+
+    // Non-canonical y == p
+    let y_eq_p: [u8; 133] = g_enc
+    y_eq_p[67] = 0x01u8
+    for i: u64 in 68..133 { y_eq_p[i] = 0xffu8 }
+    assert !p521_point_valid(y_eq_p)
+
+    // Perturbed y (off curve) and (0, 0)
+    let perturbed: [u8; 133] = g_enc
+    perturbed[132] = perturbed[132] ^ 0x01u8
+    assert !p521_point_valid(perturbed)
+
+    let origin: [u8; 133] = [0u8; 133]
+    origin[0] = 0x04u8
+    assert !p521_point_valid(origin)
+}
+
+test "p521 ECDH commutativity, known answer, and failure-path zeroization" {
+    let d1: [u8; 66] = p521_hex66("00fad06daa62ba3b25d2fb40133da757205de67f5bb0018fee8c86e1b68c7e75cade896b8409165656a6903b3d5e18e7015e78c1c6ce395f84673a9d9c2e3f4b2f52")
+    let d2: [u8; 66] = p521_hex66("00010102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40")
+    let want_q1_x: [u8; 66] = p521_hex66("00025cd054b99ca04c911bcf0dad52d8d07862b7a83994776255d4921d9fb06926d2161fd95492dc3ec48306b59eec480acf5a30277e171aab854b57a3995abb6483")
+    let want_q1_y: [u8; 66] = p521_hex66("0088d0489781d618f8bff93fea24ed1bdf4815bd3143e48c18a142726e16c17d38bb3e19fb06c900133667b069c40e930fe38848304eef27388d2bed37af280ef51f")
+    let want_shared: [u8; 66] = p521_hex66("00871e964161d276e20cb921892487688a781892cac4aebb2af4ca8490effd8fa1d692641ab6eee7be698f8d189ba60653033b3edeee2eae2c8baf3b9d832bb54496")
+
+    let pub1_bytes = std.bytes.Bytes.new()
+    p521_public(d1, mut pub1_bytes)
+    let pub1: [u8] = pub1_bytes.view_of()
+    assert pub1.len == 133u64
+    assert pub1[0] == 0x04u8
+    assert std.bytes.eq(pub1[1..67], want_q1_x)
+    assert std.bytes.eq(pub1[67..133], want_q1_y)
+    assert p521_point_valid(pub1)
+
+    let pub2_bytes = std.bytes.Bytes.new()
+    p521_public(d2, mut pub2_bytes)
+    let pub2: [u8] = pub2_bytes.view_of()
+    assert p521_point_valid(pub2)
+
+    let s12: [u8; 66] = [0u8; 66]
+    let s21: [u8; 66] = [0u8; 66]
+    assert p521_ecdh_raw_into(d1, pub2, mut s12)
+    assert p521_ecdh_raw_into(d2, pub1, mut s21)
+    assert std.bytes.eq(s12, s21)
+    assert std.bytes.eq(s12, want_shared)
+
+    // Zeroize checks on p521_ecdh_raw_into failure paths
+    let out: [u8; 66] = [0xaau8; 66]
+    let off_curve: [u8; 133] = [0u8; 133]
+    off_curve[0] = 0x04u8
+    assert !p521_ecdh_raw_into(d1, off_curve, mut out)
+    for i: u64 in 0..66 { assert out[i] == 0u8 }
+
+    out = [0x55u8; 66]
+    assert !p521_ecdh_raw_into(d1, pub2[0..132], mut out)
+    for i: u64 in 0..66 { assert out[i] == 0u8 }
+
+    let bad_hi: [u8; 133] = [0u8; 133]
+    for i: u64 in 0..133 { bad_hi[i] = pub2[i] }
+    bad_hi[1] = bad_hi[1] | 0x02u8
+    out = [0x77u8; 66]
+    assert !p521_ecdh_raw_into(d1, bad_hi, mut out)
+    for i: u64 in 0..66 { assert out[i] == 0u8 }
+}
+
+test "p521_digest_to_n follows exact FIPS 186-5 521-bit bits2int rules" {
+    // Empty and 32-byte digests: zero-padded on left, no right-shift.
+    assert mont_eq(p521_digest_to_n([]), [0u64; 9], 9)
+    let d32: [u8; 32] = [0xa5u8; 32]
+    let e32_be: [u8; 66] = [0u8; 66]
+    p521_n_store66(p521_digest_to_n(d32), mut e32_be)
+    for i: u64 in 0..34 { assert e32_be[i] == 0u8 }
+    for i: u64 in 34..66 { assert e32_be[i] == 0xa5u8 }
+
+    // 64-byte SHA-512 digest: NO right-shift, zero-padded on left to 66 bytes.
+    let d64: [u8; 64] = [0xffu8; 64]
+    let e64: [u64; 9] = p521_digest_to_n(d64)
+    let e64_be: [u8; 66] = [0u8; 66]
+    p521_n_store66(e64, mut e64_be)
+    assert e64_be[0] == 0u8 && e64_be[1] == 0u8
+    for i: u64 in 2..66 { assert e64_be[i] == 0xffu8 }
+
+    // 65-byte digest: STILL no right-shift (520 bits <= 521).
+    let d65: [u8; 65] = [0xffu8; 65]
+    let e65: [u64; 9] = p521_digest_to_n(d65)
+    let e65_be: [u8; 66] = [0u8; 66]
+    p521_n_store66(e65, mut e65_be)
+    assert e65_be[0] == 0u8
+    for i: u64 in 1..66 { assert e65_be[i] == 0xffu8 }
+
+    // 66-byte digest: right-shifted by 7 bits!
+    // 0x80 || 0x00*65 -> 0x01 || 0x00*65 (bit 520 = 2^520 < n)
+    let d66_msb: [u8; 66] = [0u8; 66]
+    d66_msb[0] = 0x80u8
+    let e_msb_be: [u8; 66] = [0u8; 66]
+    p521_n_store66(p521_digest_to_n(d66_msb), mut e_msb_be)
+    assert e_msb_be[0] == 0x01u8
+    for i: u64 in 1..66 { assert e_msb_be[i] == 0u8 }
+
+    // 0x00*65 || 0x80 -> 1 (bit 7 shifted right by 7 -> bit 0)
+    let d66_bit7: [u8; 66] = [0u8; 66]
+    d66_bit7[65] = 0x80u8
+    let e_bit7: [u64; 9] = p521_digest_to_n(d66_bit7)
+    assert mont_eq(e_bit7, [1u64, 0, 0, 0, 0, 0, 0, 0, 0], 9)
+
+    // 0x00*65 || 0x7f -> 0 (low 7 bits dropped)
+    let d66_low7: [u8; 66] = [0u8; 66]
+    d66_low7[65] = 0x7fu8
+    assert mont_eq(p521_digest_to_n(d66_low7), [0u64; 9], 9)
+
+    // 66-byte digest >= n after 7-bit shift: 0xff*66 -> (2^521 - 1) mod n = p - n
+    let d66_ff: [u8; 66] = [0xffu8; 66]
+    let want_p_minus_n: [u8; 66] = p521_hex66("00000000000000000000000000000000000000000000000000000000000000000005ae79787c40d069948033feb708f65a2fc44a36477663b851449048e16ec79bf6")
+    let e_ff_be: [u8; 66] = [0u8; 66]
+    p521_n_store66(p521_digest_to_n(d66_ff), mut e_ff_be)
+    assert std.bytes.eq(e_ff_be, want_p_minus_n)
+
+    // Longer digest (> 66 bytes): ignores trailing bytes past byte 65
+    let d70: [u8; 70] = [0xffu8; 70]
+    d70[66] = 0x12u8; d70[67] = 0x34u8; d70[68] = 0x56u8; d70[69] = 0x78u8
+    let e70_be: [u8; 66] = [0u8; 66]
+    p521_n_store66(p521_digest_to_n(d70), mut e70_be)
+    assert std.bytes.eq(e70_be, want_p_minus_n)
+}
+
+test "p521 ECDSA sign and verify round-trip, x >= n lift, and tamper rejections" {
+    let d: [u8; 66] = p521_hex66("00fad06daa62ba3b25d2fb40133da757205de67f5bb0018fee8c86e1b68c7e75cade896b8409165656a6903b3d5e18e7015e78c1c6ce395f84673a9d9c2e3f4b2f52")
+    let k: [u8; 66] = p521_hex66("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123")
+    let digest: Vec<u8> = hex("39a5e04aaff7455d9850c605364f514c11324ce64016960d23d5dc57d3ffd8f49a739468ab8049bf18eef820cdb1ad6c9015f838556bc7fad4138b23fdf986c7")
+    let want_r: [u8; 66] = p521_hex66("01c700660db265d9f87729c913198eebf3043ee9288d2509cd90739077c4d0bbe7e59ba93b9512628b533206edd5875638457b2b8717d6d1d15493c8c234c7b27a13")
+    let want_s: [u8; 66] = p521_hex66("00eb34942d0df3bc723b7d44d1d19c42f957473b78e72e1a88cba0320bb470603dd5ce6fe860b95b7b7798350431d7ab3168cbb94bf4e55c1c965893cf43fb47ff13")
+
+    let pub_buf = std.bytes.Bytes.new()
+    p521_public(d, mut pub_buf)
+    let pub_pt: [u8] = pub_buf.view_of()
+
+    // Sign using p521_pt_mul + p521_digest_to_n + p521_scalar_sign
+    let g: P521Point = p521_pt_gen()
+    let rx_fe: [u64; 9] = [0u64; 9]
+    let ry_fe: [u64; 9] = [0u64; 9]
+    p521_pt_mul(k, g, mut rx_fe, mut ry_fe)
+    p521_pt_wipe_drop(move g)
+
+    let rx_be: [u8; 66] = [0u8; 66]
+    p521_fe_to_be(rx_fe, mut rx_be)
+    let r_raw: [u64; 9] = [0u64; 9]
+    p521_n_load66(rx_be, mut r_raw)
+    let r_n: [u64; 9] = p521_n_trim(r_raw)
+    let e_n: [u64; 9] = p521_digest_to_n(digest.view_of())
+    let s_n: [u64; 9] = [0u64; 9]
+    p521_scalar_sign(e_n, r_n, d, k, mut s_n)
+
+    let r_be: [u8; 66] = [0u8; 66]
+    let s_be: [u8; 66] = [0u8; 66]
+    p521_n_store66(r_n, mut r_be)
+    p521_n_store66(s_n, mut s_be)
+    assert std.bytes.eq(r_be, want_r)
+    assert std.bytes.eq(s_be, want_s)
+
+    // Verify full 66-byte r/s and leading-zero-stripped 65-byte s
+    assert p521_verify_raw(pub_pt, digest.view_of(), r_be, s_be)
+    assert p521_verify_raw(pub_pt, digest.view_of(), r_be, s_be[1..66])
+
+    // Tampered digest rejected
+    let bad_digest: Vec<u8> = digest.clone()
+    bad_digest[0] = bad_digest[0] ^ 0x01u8
+    assert !p521_verify_raw(pub_pt, bad_digest.view_of(), r_be, s_be)
+
+    // Tampered r rejected
+    let bad_r: [u8; 66] = r_be
+    bad_r[65] = bad_r[65] ^ 0x01u8
+    assert !p521_verify_raw(pub_pt, digest.view_of(), bad_r, s_be)
+
+    // Tampered s rejected
+    let bad_s: [u8; 66] = s_be
+    bad_s[65] = bad_s[65] ^ 0x01u8
+    assert !p521_verify_raw(pub_pt, digest.view_of(), r_be, bad_s)
+
+    // Wrong public point rejected (2*G instead of d*G)
+    let two: [u8; 66] = [0u8; 66]
+    two[65] = 2u8
+    let other_pub: [u8; 133] = [0u8; 133]
+    p521_public_into(two, mut other_pub)
+    assert !p521_verify_raw(other_pub, digest.view_of(), r_be, s_be)
+
+    // Out-of-range r/s rejected (0, n, >66 bytes)
+    let zero66: [u8; 66] = [0u8; 66]
+    let n_be: [u8; 66] = p521_hex66("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409")
+    let over67: [u8; 67] = [0u8; 67]
+    over67[66] = 1u8
+    assert !p521_verify_raw(pub_pt, digest.view_of(), zero66, s_be)
+    assert !p521_verify_raw(pub_pt, digest.view_of(), r_be, zero66)
+    assert !p521_verify_raw(pub_pt, digest.view_of(), n_be, s_be)
+    assert !p521_verify_raw(pub_pt, digest.view_of(), r_be, n_be)
+    assert !p521_verify_raw(pub_pt, digest.view_of(), over67, s_be)
+
+    // Verify x >= n lift case: Q = (n + 1, y) on curve, digest = 0 (u1 = 0), r = 1, s = 1 (u2 = 1)
+    let q_hi_x: [u8; 66] = p521_hex66("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e9138640a")
+    let q_hi_y: [u8; 66] = p521_hex66("015c0208e578fd60af518df71031fbef12ced63df0aebf52d4a67eb460f7907f4e77748ed5dfa44f49035bad05d07d119cae1e855c8a9723eaff862aa896fbae2a8d")
+    let q_hi: [u8; 133] = [0u8; 133]
+    q_hi[0] = 0x04u8
+    for i: u64 in 0..66 {
+        q_hi[1u64 + i] = q_hi_x[i]
+        q_hi[67u64 + i] = q_hi_y[i]
+    }
+    let zero_digest: [u8; 64] = [0u8; 64]
+    let one1: [u8; 1] = [1u8]
+    let two1: [u8; 1] = [2u8]
+    assert p521_point_valid(q_hi)
+    assert p521_verify_raw(q_hi, zero_digest, one1, one1)
+    assert !p521_verify_raw(q_hi, zero_digest, two1, one1)
+
+    // Empty r/s and high-byte r[0] == 0x02 rejected
+    assert !p521_verify_raw(pub_pt, digest.view_of(), [], s_be)
+    assert !p521_verify_raw(pub_pt, digest.view_of(), r_be, [])
+    let hi02: [u8; 66] = [0u8; 66]
+    hi02[0] = 0x02u8
+    assert !p521_verify_raw(pub_pt, digest.view_of(), hi02, s_be)
+
+    // Infinity case: Q = -G, e = 1, r = 1, s = 1 -> u1*G + u2*Q = G + (-G) = O -> must reject
+    let neg_g_enc: [u8; 133] = [0u8; 133]
+    let nm1_d: [u8; 66] = p521_hex66("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386408")
+    p521_public_into(nm1_d, mut neg_g_enc)
+    let one_digest: [u8; 64] = [0u8; 64]
+    one_digest[63] = 1u8
+    assert !p521_verify_raw(neg_g_enc, one_digest, one1, one1)
+
+    // Doubling case in verify: Q = G, e = r = s = (2*G).x (65 bytes, < n) -> u1 = u2 = 1 -> G + G = 2*G
+    let one_d: [u8; 66] = [0u8; 66]
+    one_d[65] = 1u8
+    let g_enc: [u8; 133] = [0u8; 133]
+    p521_public_into(one_d, mut g_enc)
+    let g2_x: [u8; 66] = p521_hex66("00433c219024277e7e682fcb288148c282747403279b1ccc06352c6e5505d769be97b3b204da6ef55507aa104a3a35c5af41cf2fa364d60fd967f43e3933ba6d783d")
+    assert p521_verify_raw(g_enc, g2_x[1..66], g2_x, g2_x)
+}
+
+test "RFC 6979 A.2.7 signs exact P-521 DER signatures and verifies via ecdsa_verify" {
+    let x: [u8; 66] = p521_hex66("00fad06daa62ba3b25d2fb40133da757205de67f5bb0018fee8c86e1b68c7e75caa896eb32f1f47c70855836a6d16fcc1466f6d8fbec67db89ec0c08b0e996b83538")
+    let ux: [u8; 66] = p521_hex66("01894550d0785932e00eaa23b694f213f8c3121f86dc97a04e5a7167db4e5bcd371123d46e45db6b5d5370a7f20fb633155d38ffa16d2bd761dcac474b9a2f5023a4")
+    let uy: [u8; 66] = p521_hex66("00493101c962cd4d2fddf782285e64584139c2f91b47f87ff82354d6630f746a28a0db25741b5b34a828008b22acc23f924faafbd4d33f81ea66956dfeaa2bfdfcf5")
+    let pub_pt: [u8; 133] = [0u8; 133]
+    p521_public_into(x, mut pub_pt)
+    assert pub_pt[0] == 0x04u8
+    assert std.bytes.eq(pub_pt[1..67], ux)
+    assert std.bytes.eq(pub_pt[67..133], uy)
+
+    // RFC 6979 A.2.7: SHA-512("sample") and SHA-512("test")
+    let sample_digest: Vec<u8> = hex("39a5e04aaff7455d9850c605364f514c11324ce64016960d23d5dc57d3ffd8f49a739468ab8049bf18eef820cdb1ad6c9015f838556bc7fad4138b23fdf986c7")
+    let sample_want_r: [u8; 66] = p521_hex66("00c328fafcbd79dd77850370c46325d987cb525569fb63c5d3bc53950e6d4c5f174e25a1ee9017b5d450606add152b534931d7d4e8455cc91f9b15bf05ec36e377fa")
+    let sample_want_s: [u8; 66] = p521_hex66("00617cce7cf5064806c467f678d3b4080d6f1cc50af26ca209417308281b68af282623eaa63e5b5c0723d8b8c37ff0777b1a20f8ccb1dccc43997f1ee0e44da4a67a")
+    let sample_sig: Vec<u8> = ecdsa_p521_sign(x, sample_digest.view_of())
+    // sample_want_r starts with 0x00 0xc3 (66B with sign pad); sample_want_s starts with 0x00 0x61 (65B).
+    // Long-form SEQUENCE: 0x30 0x81 0x87 (body = 135 >= 128), total = 138 bytes.
+    assert sample_sig.len() == 138u64
+    assert sample_sig[0] == 0x30u8 && sample_sig[1] == 0x81u8 && sample_sig[2] == 0x87u8
+    let sample_rs: EcSig = ec_sig_read(sample_sig.view_of())?
+    assert std.bytes.eq(span_bytes(sample_sig.view_of(), sample_rs.r), sample_want_r[1..66])
+    assert std.bytes.eq(span_bytes(sample_sig.view_of(), sample_rs.s), sample_want_s[1..66])
+    ecdsa_verify(Curve.P521, pub_pt, sample_digest.view_of(), sample_sig.view_of())?
+
+    let test_digest: Vec<u8> = hex("ee26b0dd4af7e749aa1a8ee3c10ae9923f618980772e473f8819a5d4940e0db27ac185f8a0e1d5f84f88bc887fd67b143732c304cc5fa9ad8e6f57f50028a8ff")
+    let test_want_r: [u8; 66] = p521_hex66("013e99020abf5cee7525d16b69b229652ab6bdf2affcaef38773b4b7d08725f10cdb93482fdcc54edcee91eca4166b2a7c6265ef0ce2bd7051b7cef945babd47ee6d")
+    let test_want_s: [u8; 66] = p521_hex66("01fbd0013c674aa79cb39849527916ce301c66ea7ce8b80682786ad60f98f7e78a19ca69eff5c57400e3b3a0ad66ce0978214d13baf4e9ac60752f7b155e2de4dce3")
+    let test_sig: Vec<u8> = ecdsa_p521_sign(x, test_digest.view_of())
+    assert test_sig.len() == 139u64
+    assert test_sig[0] == 0x30u8 && test_sig[1] == 0x81u8 && test_sig[2] == 0x88u8
+    let test_rs: EcSig = ec_sig_read(test_sig.view_of())?
+    assert std.bytes.eq(span_bytes(test_sig.view_of(), test_rs.r), test_want_r)
+    assert std.bytes.eq(span_bytes(test_sig.view_of(), test_rs.s), test_want_s)
+    ecdsa_verify(Curve.P521, pub_pt, test_digest.view_of(), test_sig.view_of())?
+
+    // Also test RFC 6979 A.2.7 SHA-256("sample") and SHA-384("sample")
+    let sha256_sample: Vec<u8> = hex("af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf")
+    let s256: Vec<u8> = ecdsa_p521_sign(x, sha256_sample.view_of())
+    let s256_want_r: [u8; 66] = p521_hex66("01511bb4d675114fe266fc4372b87682baecc01d3cc62cf2303c92b3526012659d16876e25c7c1e57648f23b73564d67f61c6f14d527d54972810421e7d87589e1a7")
+    let s256_want_s: [u8; 66] = p521_hex66("004a171143a83163d6df460aaf61522695f207a58b95c0644d87e52aa1a347916e4f7a72930b1bc06dbe22ce3f58264afd23704cbb63b29b931f7de6c9d949a7ecfc")
+    let s256_rs: EcSig = ec_sig_read(s256.view_of())?
+    assert std.bytes.eq(span_bytes(s256.view_of(), s256_rs.r), s256_want_r)
+    assert std.bytes.eq(span_bytes(s256.view_of(), s256_rs.s), s256_want_s[1..66])
+    ecdsa_verify(Curve.P521, pub_pt, sha256_sample.view_of(), s256.view_of())?
+
+    // Short-form DER (body < 128B) encoded with xw_open/xw_close + sign_der_integer and verified via ecdsa_verify.
+    let q_hi_x: [u8; 66] = p521_hex66("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e9138640a")
+    let q_hi_y: [u8; 66] = p521_hex66("015c0208e578fd60af518df71031fbef12ced63df0aebf52d4a67eb460f7907f4e77748ed5dfa44f49035bad05d07d119cae1e855c8a9723eaff862aa896fbae2a8d")
+    let q_hi: [u8; 133] = [0u8; 133]
+    q_hi[0] = 0x04u8
+    for i: u64 in 0..66 {
+        q_hi[1u64 + i] = q_hi_x[i]
+        q_hi[67u64 + i] = q_hi_y[i]
+    }
+    let zero_digest: [u8; 64] = [0u8; 64]
+    let one66: [u8; 66] = [0u8; 66]
+    one66[65] = 1u8
+    let short_buf = std.bytes.Bytes.with_capacity(139)
+    let short_body: u64 = xw_open(mut short_buf, DER_SEQUENCE)
+    sign_der_integer(mut short_buf, one66)
+    sign_der_integer(mut short_buf, one66)
+    xw_close(mut short_buf, short_body)
+    let short_sig: [u8] = short_buf.view_of()
+    assert short_sig.len == 8u64 && short_sig[0] == 0x30u8 && short_sig[1] == 0x06u8
+    let _ = ec_sig_read(short_sig)?
+    ecdsa_verify(Curve.P521, q_hi, zero_digest, short_sig)?
+
+    // Reject long-form header on a short body (non-minimal BER) and reject oversized >140B sig.
+    let bad_ber: [u8; 9] = [0x30, 0x81, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]
+    assert (try { ecdsa_verify(Curve.P521, q_hi, zero_digest, bad_ber)?; false } catch { BadSignature {} => true })
+    let too_big: [u8; 141] = [0u8; 141]
+    assert (try { ecdsa_verify(Curve.P521, q_hi, zero_digest, too_big)?; false } catch { BadSignature {} => true })
+}
+
+test "p521 DER boundary: body 127 uses short form, body 128 uses long form 0x81" {
+    let rb66: [u8; 66] = [0u8; 66]
+    rb66[0] = 0x01u8
+    let sb57: [u8; 57] = [0x7fu8; 57]
+    let b127 = std.bytes.Bytes.with_capacity(139)
+    let m127: u64 = xw_open(mut b127, DER_SEQUENCE)
+    sign_der_integer(mut b127, rb66)
+    sign_der_integer(mut b127, sb57)
+    xw_close(mut b127, m127)
+    // 2 + 66 + 2 + 57 = 127 bytes -> short form 0x30 0x7f
+    assert b127.len() == 129u64 && b127.byte(0) == 0x30u8 && b127.byte(1) == 0x7fu8
+    let _ = ec_sig_read(b127.view_of())?
+
+    let sb58: [u8; 58] = [0x7fu8; 58]
+    let b128 = std.bytes.Bytes.with_capacity(139)
+    let m128: u64 = xw_open(mut b128, DER_SEQUENCE)
+    sign_der_integer(mut b128, rb66)
+    sign_der_integer(mut b128, sb58)
+    xw_close(mut b128, m128)
+    // 2 + 66 + 2 + 58 = 128 bytes -> long form 0x30 0x81 0x80
+    assert b128.len() == 131u64 && b128.byte(0) == 0x30u8 && b128.byte(1) == 0x81u8 && b128.byte(2) == 0x80u8
+    let _ = ec_sig_read(b128.view_of())?
+}
+
+test "p521_shared and p521_shared_into return Secret66 and fail BadKeyShare for Secp521r1" {
+    let d1: [u8; 66] = p521_hex66("00fad06daa62ba3b25d2fb40133da757205de67f5bb0018fee8c86e1b68c7e75cade896b8409165656a6903b3d5e18e7015e78c1c6ce395f84673a9d9c2e3f4b2f52")
+    let d2: [u8; 66] = p521_hex66("00010102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40")
+    let want_shared: [u8; 66] = p521_hex66("00871e964161d276e20cb921892487688a781892cac4aebb2af4ca8490effd8fa1d692641ab6eee7be698f8d189ba60653033b3edeee2eae2c8baf3b9d832bb54496")
+    let pub2: [u8; 133] = [0u8; 133]
+    p521_public_into(d2, mut pub2)
+
+    let sec: Secret66 = p521_shared(d1, pub2)?
+    assert std.bytes.eq(sec.expose(), want_shared)
+    sec.wipe()
+
+    let slot: Secret66 = Secret66.from_array([0x55u8; 66])
+    try {
+        p521_shared_into(d1, pub2, mut slot)?
+    } catch {
+        err => { slot.wipe(); fail err }
+    }
+    assert std.bytes.eq(slot.expose(), want_shared)
+    slot.wipe()
+
+    let off_curve: [u8; 133] = [0u8; 133]
+    off_curve[0] = 0x04u8
+    let bad_ret: bool = try {
+        let s: Secret66 = p521_shared(d1, off_curve)?
+        s.wipe()
+        false
+    } catch { BadKeyShare { group } => group == Group.Secp521r1 }
+    assert bad_ret
+
+    let dirty: Secret66 = Secret66.from_array([0xaau8; 66])
+    let bad_into: bool = try {
+        p521_shared_into(d1, off_curve, mut dirty)?
+        false
+    } catch { BadKeyShare { group } => group == Group.Secp521r1 }
+    assert bad_into
+    for i: u64 in 0..66 { assert dirty.bytes[i] == 0u8 }
+    dirty.wipe()
+}
+
+test "ServerKey.p521 matches, signs, loads from SEC1 and PKCS#8, and verifies via PublicKey.P521" {
+    let d: [u8; 66] = p521_hex66("00fad06daa62ba3b25d2fb40133da757205de67f5bb0018fee8c86e1b68c7e75cade896b8409165656a6903b3d5e18e7015e78c1c6ce395f84673a9d9c2e3f4b2f52")
+    let pub_pt: [u8; 133] = [0u8; 133]
+    p521_public_into(d, mut pub_pt)
+    let p521_oid: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x23]
+    let ec_pub_oid: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+
+    // ServerKey.p521 + matches + scheme + sign + verify_signature
+    let key: ServerKey = ServerKey.p521(d)?
+    defer key.wipe()
+    assert key.kind() == ServerKeyKind.P521
+    assert key.scheme() == SigScheme.EcdsaP521Sha512
+    let pk = PublicKey.P521 { point: std.bytes.Span { off: 0, len: 133 } }
+    assert key.matches(pk, pub_pt)
+    assert !key.matches(PublicKey.P384 { point: std.bytes.Span { off: 0, len: 97 } }, pub_pt)
+    let msg: [u8] = "TLS 1.3, server CertificateVerify"
+    let sig: Vec<u8> = key.sign(msg)?
+    verify_signature(SigAlg.Ecdsa { hash: HashAlg.Sha512 }, pk, pub_pt, msg, sig.view_of())?
+
+    // Invalid scalar rejected by ServerKey.p521
+    let zero66: [u8; 66] = [0u8; 66]
+    let bad_key: bool = try {
+        let k = ServerKey.p521(zero66)?
+        k.wipe()
+        false
+    } catch {
+        ServerConfigError.UnsupportedKey => true
+        err => fail err
+    }
+    assert bad_key
+
+    // SEC1 ECPrivateKey with [0] secp521r1 OID and [1] 133-byte publicKey
+    let sec1 = std.bytes.Bytes.with_capacity(256)
+    let s1 = xw_open(mut sec1, DER_SEQUENCE)
+    xw_push(mut sec1, DER_INTEGER, [1u8])
+    xw_push(mut sec1, DER_OCTET_STRING, d)
+    let p0 = xw_open(mut sec1, der_context(0, true))
+    xw_push(mut sec1, DER_OID, p521_oid)
+    xw_close(mut sec1, p0)
+    let p1 = xw_open(mut sec1, der_context(1, true))
+    let bs = xw_open(mut sec1, DER_BIT_STRING)
+    sec1.push_byte(0u8)
+    sec1.push_bytes(pub_pt)
+    xw_close(mut sec1, bs)
+    xw_close(mut sec1, p1)
+    xw_close(mut sec1, s1)
+    let from_sec1: ServerKey = cfg_sec1_params(sec1.view_of(), true, Option.None)?
+    assert from_sec1.kind() == ServerKeyKind.P521 && from_sec1.matches(pk, pub_pt)
+    from_sec1.wipe()
+
+    // PKCS#8 v1 PrivateKeyInfo wrapping bare SEC1 (without [0] parameters)
+    let bare_sec1 = std.bytes.Bytes.with_capacity(128)
+    let bs1 = xw_open(mut bare_sec1, DER_SEQUENCE)
+    xw_push(mut bare_sec1, DER_INTEGER, [1u8])
+    xw_push(mut bare_sec1, DER_OCTET_STRING, d)
+    xw_close(mut bare_sec1, bs1)
+
+    let pkcs8 = std.bytes.Bytes.with_capacity(128)
+    let p8 = xw_open(mut pkcs8, DER_SEQUENCE)
+    xw_push(mut pkcs8, DER_INTEGER, [0u8])
+    let alg = xw_open(mut pkcs8, DER_SEQUENCE)
+    xw_push(mut pkcs8, DER_OID, ec_pub_oid)
+    xw_push(mut pkcs8, DER_OID, p521_oid)
+    xw_close(mut pkcs8, alg)
+    xw_push(mut pkcs8, DER_OCTET_STRING, bare_sec1.view_of())
+    xw_close(mut pkcs8, p8)
+    let from_p8: ServerKey = cfg_pkcs8(pkcs8.view_of())?
+    assert from_p8.kind() == ServerKeyKind.P521 && from_p8.matches(pk, pub_pt)
+    from_p8.wipe()
+}
+
+test "p521_n_inv_vt matches p521_n_inv_into across pseudorandom scalars" {
+    let proof: verify.Proof<()> = verify.check(
+        name: "p521_n_inv_vt_matches_ref",
+        seed: 0x5210_9e37_79b9_7f4au64,
+        trials: 16u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let sc: [u64; 9] = p521_draw_scalar(mut t)
+        if mont_eq(sc, [0u64; 9], 9) {
+            t.reject()
+            return false
+        }
+        let sc_mont: [u64; 9] = [0u64; 9]
+        p521_n_mul_into(sc, P521_N_RR, mut sc_mont)
+        let got_mont: [u64; 9] = [0u64; 9]
+        let want_mont: [u64; 9] = [0u64; 9]
+        p521_n_inv_vt(sc_mont, mut got_mont)
+        p521_n_inv_into(sc_mont, mut want_mont)
+        if !mont_eq(got_mont, want_mont, 9) {
+            t.show("stage", "inv_mismatch")
+            p521_show_n(mut t, "sc", sc)
+            p521_show_n(mut t, "got_mont", got_mont)
+            p521_show_n(mut t, "want_mont", want_mont)
+            return false
+        }
+        // Montgomery identity: sc_mont * inv_mont == R mod n (the constant `1` in Montgomery form).
+        let prod_mont: [u64; 9] = [0u64; 9]
+        p521_n_mul_into(sc_mont, got_mont, mut prod_mont)
+        if !mont_eq(prod_mont, P521_N_R, 9) {
+            t.show("stage", "mont_identity")
+            p521_show_n(mut t, "sc", sc)
+            p521_show_n(mut t, "prod_mont", prod_mont)
+            return false
+        }
+        // Plain identity: sc * inv == 1 mod n.
+        let prod: [u64; 9] = [0u64; 9]
+        p521_n_mul_into(sc, got_mont, mut prod)
+        if !mont_eq(prod, [1u64, 0, 0, 0, 0, 0, 0, 0, 0], 9) {
+            t.show("stage", "mul_identity")
+            p521_show_n(mut t, "sc", sc)
+            p521_show_n(mut t, "prod", prod)
+            return false
+        }
+        true
+    }
+    proof.assert_ok()
+}
+
+test "p521 ECDH commutativity holds across pseudorandom scalars and public points" {
+    let proof: verify.Proof<()> = verify.check(
+        name: "p521_ecdh_commutativity",
+        seed: 0x5210_ecdc_0ffe_e001u64,
+        trials: 4u64,
+        shrink_replays: 32u64,
+    ) { mut t =>
+        let a: [u64; 9] = p521_draw_scalar(mut t)
+        let b: [u64; 9] = p521_draw_scalar(mut t)
+        if mont_eq(a, [0u64; 9], 9) || mont_eq(b, [0u64; 9], 9) {
+            t.reject()
+            return false
+        }
+        let a_be: [u8; 66] = [0u8; 66]
+        let b_be: [u8; 66] = [0u8; 66]
+        p521_n_store66(a, mut a_be)
+        p521_n_store66(b, mut b_be)
+        if !p521_scalar_valid(a_be) || !p521_scalar_valid(b_be) {
+            t.show("stage", "scalar_valid")
+            p521_show_n(mut t, "a", a)
+            p521_show_n(mut t, "b", b)
+            return false
+        }
+        let pub_a: [u8; 133] = [0u8; 133]
+        let pub_b: [u8; 133] = [0u8; 133]
+        p521_public_into(a_be, mut pub_a)
+        p521_public_into(b_be, mut pub_b)
+        if !p521_point_valid(pub_a) || !p521_point_valid(pub_b) {
+            t.show("stage", "point_valid")
+            p521_show_n(mut t, "a", a)
+            p521_show_n(mut t, "b", b)
+            return false
+        }
+        // The inner `catch` wipes `sa` if `sb` fails; both handles are wiped on the success path.
+        let agreed: bool = try {
+            let sa: Secret66 = p521_shared(a_be, pub_b)?
+            let sb: Secret66 = try { p521_shared(b_be, pub_a)? } catch { err => { sa.wipe(); fail err } }
+            let xa: [u8; 66] = sa.expose()
+            let xb: [u8; 66] = sb.expose()
+            sa.wipe()
+            sb.wipe()
+            let same: bool = std.bytes.eq(xa, xb)
+            zeroize_bytes(mut xa)
+            zeroize_bytes(mut xb)
+            same
+        } catch {
+            BadKeyShare { .. } => false
+        }
+        // `false` is a shared-secret mismatch or a refused peer (unreachable once `point_valid` holds).
+        if !agreed {
+            t.show("stage", "shared_mismatch")
+            p521_show_n(mut t, "a", a)
+            p521_show_n(mut t, "b", b)
+            return false
+        }
+        true
+    }
+    proof.assert_ok()
+}
+
+test "p521 scalar_valid, public_into, and shared_into wrappers run with zero heap allocations" {
+    let d1: [u8; 66] = p521_hex66("00fad06daa62ba3b25d2fb40133da757205de67f5bb0018fee8c86e1b68c7e75cade896b8409165656a6903b3d5e18e7015e78c1c6ce395f84673a9d9c2e3f4b2f52")
+    let d2: [u8; 66] = p521_hex66("00010102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40")
+    let want_shared: [u8; 66] = p521_hex66("00871e964161d276e20cb921892487688a781892cac4aebb2af4ca8490effd8fa1d692641ab6eee7be698f8d189ba60653033b3edeee2eae2c8baf3b9d832bb54496")
+    let zero: [u8; 66] = [0u8; 66]
+    assert p521_scalar_valid_zero_alloc(d1)
+    assert !p521_scalar_valid_zero_alloc(zero)
+
+    let pub2: [u8; 133] = [0u8; 133]
+    p521_public_into_zero_alloc(d2, mut pub2)
+    assert p521_point_valid(pub2)
+
+    // Valid peer: the shared x-coordinate lands in the inline Secret66 slot.
+    let slot: Secret66 = Secret66.from_array([0x55u8; 66])
+    try {
+        p521_shared_into_zero_alloc(d1, pub2, mut slot)?
+    } catch {
+        err => { slot.wipe(); fail err }
+    }
+    let got: [u8; 66] = slot.expose()
+    assert std.bytes.eq(got, want_shared)
+    zeroize_bytes(mut got)
+    slot.wipe()
+
+    // Off-curve peer: refused with BadKeyShare, and the slot is zeroed before the error returns.
+    let off_curve: [u8; 133] = [0u8; 133]
+    off_curve[0] = 0x04u8
+    let dirty: Secret66 = Secret66.from_array([0xaau8; 66])
+    let refused: bool = try {
+        p521_shared_into_zero_alloc(d1, off_curve, mut dirty)?
+        false
+    } catch { BadKeyShare { group } => group == Group.Secp521r1 }
+    assert refused
+    for i: u64 in 0..66 { assert dirty.bytes[i] == 0u8 }
+    dirty.wipe()
+}

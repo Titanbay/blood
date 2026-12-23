@@ -70,3 +70,13 @@ test "parse_args rejects lone -expect-cipher-no-aes and preserves typed flag val
     bad_utf8.push(move inv)
     assert parse_args(bad_utf8.view_of()) is .Unimplemented { .. }
 }
+
+test "client curve and cipher gates accept only pkg/tls defaults (GROUPS and default_suites)" {
+    assert is_default_client_curves([0x001du16, 0x0017u16, 0x0018u16, 0x0019u16])
+    assert !is_default_client_curves([0x001du16, 0x0017u16])
+    assert !is_default_client_curves([0x001du16, 0x0017u16, 0x0018u16, 0x0019u16, 0x0019u16])
+    let want = tls.default_suites()
+    assert is_default_client_suites([want[0].code(), want[1].code(), want[2].code()])
+    assert !is_default_client_suites([want[0].code(), want[1].code()])
+    assert !is_default_client_suites([want[0].code(), want[0].code(), want[0].code()])
+}
