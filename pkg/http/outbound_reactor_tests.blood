@@ -3849,12 +3849,20 @@ priv fn open_tls_probe_sessions(server: tls.TlsServer, seed_tag: u8) -> Option<(
     let client_hs0 = tls.TlsHandshake.client(move config, sock_test_key(seed_tag), now)
     let client_hs1 = match client_hs0.step(mut server_to_client, mut client_to_server)? {
         .NeedMore(next) => next,
+        .VerifyPeerCertificate { decision, .. } | .VerifyConnection { decision, .. } => {
+            decision.abort()
+            return .None
+        },
+        .NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            return .None
+        },
         .Established { session, .. } => {
             session.abort()
             return .None
         },
     }
-    let server_hs0 = server.handshake(sock_test_key(seed_tag + 1))
+    let server_hs0 = server.handshake(sock_test_key(seed_tag + 1), now)
     let server_step = match try server_hs0.step(mut client_to_server, mut server_to_client) {
         .Ok(progress) => progress,
         .Err(err) => {
@@ -3864,6 +3872,11 @@ priv fn open_tls_probe_sessions(server: tls.TlsServer, seed_tag: u8) -> Option<(
     }
     let server_hs1 = match server_step {
         .NeedMore(next) => next,
+        .NeedHelloDecision { decision, .. } => {
+            decision.abort()
+            let _ = client_hs1.abort()
+            return .None
+        },
         .Established { session, .. } => {
             session.abort()
             let _ = client_hs1.abort()
@@ -3879,6 +3892,16 @@ priv fn open_tls_probe_sessions(server: tls.TlsServer, seed_tag: u8) -> Option<(
     }
     let client_session = match client_step {
         .Established { session, .. } => session,
+        .VerifyPeerCertificate { decision, .. } | .VerifyConnection { decision, .. } => {
+            decision.abort()
+            let _ = server_hs1.abort()
+            return .None
+        },
+        .NeedClientCertificate { decision, .. } => {
+            decision.abort()
+            let _ = server_hs1.abort()
+            return .None
+        },
         .NeedMore(next) => {
             let _ = next.abort()
             let _ = server_hs1.abort()
@@ -3894,6 +3917,11 @@ priv fn open_tls_probe_sessions(server: tls.TlsServer, seed_tag: u8) -> Option<(
     }
     let server_session = match server_done {
         .Established { session, .. } => session,
+        .NeedHelloDecision { decision, .. } => {
+            decision.abort()
+            client_session.abort()
+            return .None
+        },
         .NeedMore(next) => {
             let _ = next.abort()
             client_session.abort()
